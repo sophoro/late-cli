@@ -38,7 +38,12 @@ const configReferenceDocPath = "../../docs/config-reference.md"
 var docKeyRowRe = regexp.MustCompile(`^\|\s*` + "`" + `([^` + "`" + `]+)` + "`" + `\s*\|`)
 
 // requiredDocSections are the headings the reference promises at the top.
+// The merged tree carries both docs lines: the compaction-scoped reference
+// (Key reference / Context compaction / Nested schemas) and the upstream
+// precedence and strict-parsing sections.
 var requiredDocSections = []string{
+	"## Precedence",
+	"## Strict parsing",
 	"## Key reference",
 	"### Context compaction",
 	"## Nested schemas",

@@ -50,6 +50,20 @@ type BaseOrchestrator struct {
 	// that found nothing or failed simply stages no context. Guarded by mu;
 	// nil (the default) is the plain no-hook behavior.
 	retrievalHookFn func(context.Context)
+
+	// diagnosticsFn receives mid-session diagnostic lines when installed —
+	// main wires it to the live TUI so they surface as a warning toast
+	// instead of a raw fmt.Fprintf(os.Stderr, ...) that would paint text
+	// over the alt-screen. Guarded by its own diagMu rather than mu — the
+	// same reasoning as the plugin manager's diagMu: reportf must stay
+	// callable from code that (now or later) already holds mu, and a nested
+	// RLock on the same RWMutex can deadlock against a queued writer. The
+	// sink is always invoked with NO lock held. nil (the default) falls
+	// back to os.Stderr. Subagent orchestrators are separate
+	// BaseOrchestrator instances, so each child gets the sink installed
+	// too (cmd/late/main.go propagates it in the spawn runner).
+	diagnosticsFn func(msg string)
+	diagMu        sync.RWMutex
 }
 
 func NewBaseOrchestrator(id string, sess *session.Session, middlewares []common.ToolMiddleware, maxTurns int) *BaseOrchestrator {
@@ -63,7 +77,7 @@ func NewBaseOrchestrator(id string, sess *session.Session, middlewares []common.
 		middlewares: middlewares,
 		eventCh:     make(chan common.Event, 100),
 		ctx:         context.Background(),
-		stopCh:      make(chan struct{}),
+		stopCh:      make(chan struct{}, 1),
 		maxTurns:    maxTurns,
 		childSeq:    childSeq,
 	}
@@ -73,6 +87,33 @@ func (o *BaseOrchestrator) SetMiddlewares(middlewares []common.ToolMiddleware) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.middlewares = middlewares
+}
+
+// SetDiagnostics installs fn as this orchestrator's diagnostics sink: reportf
+// lines are routed to fn instead of os.Stderr, so a TUI session can surface
+// them as toasts without raw text painting over the alt-screen. Passing nil
+// removes the sink and restores the stderr fallback. Re-calling
+// SetDiagnostics replaces the previous sink — the LAST installed sink wins.
+// Must be called before the first run to apply to it (or any time; reads are
+// mutex-guarded, so installing mid-run is safe).
+func (o *BaseOrchestrator) SetDiagnostics(fn func(msg string)) {
+	o.diagMu.Lock()
+	defer o.diagMu.Unlock()
+	o.diagnosticsFn = fn
+}
+
+// reportf formats one diagnostic line and routes it to the installed
+// diagnostics sink, or — when no sink is installed — to os.Stderr with the
+// exact same format string, pinning the pre-sink behavior.
+func (o *BaseOrchestrator) reportf(format string, args ...any) {
+	o.diagMu.RLock()
+	fn := o.diagnosticsFn
+	o.diagMu.RUnlock()
+	if fn != nil {
+		fn(fmt.Sprintf(format, args...))
+		return
+	}
+	fmt.Fprintf(os.Stderr, format, args...)
 }
 
 func (o *BaseOrchestrator) SetContext(ctx context.Context) {
@@ -332,10 +373,10 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 	onEndTurn := func() {
 		o.RefreshContextSize(ctx)
 		o.mu.Lock()
-		usage := o.acc.Usage
+		usage, timings := o.acc.Usage, o.acc.Timings
 		o.acc.Reset()
 		o.mu.Unlock()
-		o.eventCh <- common.ContentEvent{ID: o.id, Usage: usage, Completed: true}
+		o.eventCh <- common.ContentEvent{ID: o.id, Usage: usage, Completed: true, Timings: timings}
 	}
 
 	res, err := executor.RunLoop(
@@ -357,6 +398,8 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 				ReasoningContent: accCopy.Reasoning,
 				ToolCalls:        accCopy.ToolCalls,
 				Usage:            accCopy.Usage,
+				Timings:          accCopy.Timings,
+				Progress:         accCopy.Progress,
 			}
 		},
 		func(ev common.RetryEvent) {
@@ -465,10 +508,10 @@ func (o *BaseOrchestrator) run() {
 		onEndTurn := func() {
 			o.RefreshContextSize(ctx)
 			o.mu.Lock()
-			usage := o.acc.Usage
+			usage, timings := o.acc.Usage, o.acc.Timings
 			o.acc.Reset()
 			o.mu.Unlock()
-			o.eventCh <- common.ContentEvent{ID: o.id, Usage: usage, Completed: true}
+			o.eventCh <- common.ContentEvent{ID: o.id, Usage: usage, Completed: true, Timings: timings}
 		}
 
 		// Build extra body
@@ -493,6 +536,8 @@ func (o *BaseOrchestrator) run() {
 					ReasoningContent: accCopy.Reasoning,
 					ToolCalls:        accCopy.ToolCalls,
 					Usage:            accCopy.Usage,
+					Timings:          accCopy.Timings,
+					Progress:         accCopy.Progress,
 				}
 			},
 			func(ev common.RetryEvent) {
@@ -571,6 +616,19 @@ func (o *BaseOrchestrator) run() {
 					common.LogErrorf("orchestrator", "rolling back unsupported-image user message: %v", popErr)
 				}
 				o.eventCh <- common.StatusEvent{ID: o.id, Status: "error", Error: fmt.Errorf("image_unsupported")}
+			} else if errors.Is(err, client.ErrContextExceeded) {
+				// Context exhaustion is NOT a rejected request body even
+				// though providers usually deliver it as a 400: the
+				// conversation, not the message, is what overflowed, and
+				// the executor's context guard has already run (or could
+				// not run) its compaction rounds before this terminal
+				// error surfaced. The plain-400 rollback below would
+				// delete the user's message — input that is still valid,
+				// only too large for the window — and would replace the
+				// typed guidance with the rollback wording, so the typed
+				// error flows through untouched and the TUI renders the
+				// context-limit card.
+				o.eventCh <- common.StatusEvent{ID: o.id, Status: "error", Error: err}
 			} else if isBadRequestStatusError(err) {
 				// The API rejected the request body even after the executor's bad-body
 				// retries. Roll the turn back so the session returns to its pre-submit
@@ -628,6 +686,13 @@ func (o *BaseOrchestrator) Cancel() {
 
 	if o.cancel != nil {
 		o.cancel()
+	}
+
+	children := make([]common.Orchestrator, len(o.children))
+	copy(children, o.children)
+
+	for _, child := range children {
+		child.Cancel()
 	}
 
 	select {
@@ -745,6 +810,9 @@ func (o *BaseOrchestrator) NextChildID(agentType string) (string, error) {
 func (o *BaseOrchestrator) AddChild(child common.Orchestrator) {
 	o.mu.Lock()
 	o.children = append(o.children, child)
+	if bChild, ok := child.(*BaseOrchestrator); ok {
+		bChild.parent = o
+	}
 	o.mu.Unlock()
 
 	o.eventCh <- common.ChildAddedEvent{

@@ -266,33 +266,40 @@ func (s *Session) PersistHistory() error {
 	return s.persistHistorySnapshot(snapshot, gen)
 }
 
-// AddToolResultMessage adds a tool response message to history.
-
-// AddToolResultMessage adds a tool response message to history.
-func (s *Session) AddToolResultMessage(toolCallID, content string) error {
+// appendMessage is the single path every Add* helper uses to record a
+// message: it stamps the message's receive time (RFC3339) unless the caller
+// supplied one, appends to history under historyMu, bumps the persistence
+// generation, and persists. The timestamp drives the optional [HH:MM:SS]
+// prefix in the TUI transcript; legacy history entries that predate the
+// field keep an empty Timestamp.
+func (s *Session) appendMessage(msg client.ChatMessage) error {
+	if msg.Timestamp == "" {
+		msg.Timestamp = time.Now().Format(time.RFC3339)
+	}
 	s.historyMu.Lock()
-	s.History = append(s.History, client.ChatMessage{
-		Role:       "tool",
-		ToolCallID: toolCallID,
-		Content:    client.TextContent(content),
-	})
+	s.History = append(s.History, msg)
 	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
 	s.historyMu.Unlock()
 	return s.saveAndNotify()
 }
 
+// AddToolResultMessage adds a tool response message to history.
+func (s *Session) AddToolResultMessage(toolCallID, content string) error {
+	return s.appendMessage(client.ChatMessage{
+		Role:       "tool",
+		ToolCallID: toolCallID,
+		Content:    client.TextContent(content),
+	})
+}
+
 // AddAssistantMessageWithTools adds an assistant message with tool calls.
 func (s *Session) AddAssistantMessageWithTools(content string, reasoning string, toolCalls []client.ToolCall) error {
-	s.historyMu.Lock()
-	s.History = append(s.History, client.ChatMessage{
+	return s.appendMessage(client.ChatMessage{
 		Role:             "assistant",
 		Content:          client.TextContent(content),
 		ReasoningContent: reasoning,
 		ToolCalls:        toolCalls,
 	})
-	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
-	s.historyMu.Unlock()
-	return s.saveAndNotify()
 }
 
 func (s *Session) GetToolDefinitions() []client.ToolDefinition {
@@ -313,33 +320,23 @@ func (s *Session) GetToolDefinitions() []client.ToolDefinition {
 
 // AddUserMessage adds a user message to history and persists it.
 func (s *Session) AddUserMessage(content string) error {
-	s.historyMu.Lock()
-	s.History = append(s.History, client.ChatMessage{Role: "user", Content: client.TextContent(content)})
-	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
-	s.historyMu.Unlock()
-	return s.saveAndNotify()
+	return s.appendMessage(client.ChatMessage{Role: "user", Content: client.TextContent(content)})
 }
 
-// AddMessage adds an arbitrary message to history and persists it.
+// AddMessage adds an arbitrary message to history and persists it. A caller
+// supplied Timestamp is preserved; otherwise the message is stamped like any
+// other add.
 func (s *Session) AddMessage(msg client.ChatMessage) error {
-	s.historyMu.Lock()
-	s.History = append(s.History, msg)
-	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
-	s.historyMu.Unlock()
-	return s.saveAndNotify()
+	return s.appendMessage(msg)
 }
 
 // AddAssistantMessage adds an assistant message to history and persists it.
 func (s *Session) AddAssistantMessage(content, reasoning string) error {
-	s.historyMu.Lock()
-	s.History = append(s.History, client.ChatMessage{
+	return s.appendMessage(client.ChatMessage{
 		Role:             "assistant",
 		Content:          client.TextContent(content),
 		ReasoningContent: reasoning,
 	})
-	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
-	s.historyMu.Unlock()
-	return s.saveAndNotify()
 }
 
 // PopLastUserMessage removes the trailing user message from history and
@@ -532,6 +529,8 @@ func (s *Session) StartStream(ctx context.Context, extraBody map[string]any, onC
 					ToolCalls:        toolCalls,
 					Usage:            chunk.Usage,
 					FinishReason:     finishReason,
+					Timings:          chunk.Timings,
+					Progress:         chunk.PromptProgress,
 				}
 
 				select {

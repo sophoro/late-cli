@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
@@ -84,7 +85,41 @@ type messageHookResultMsg struct {
 // StartPromptMsg submits a prompt as soon as the TUI is ready.
 type StartPromptMsg string
 
+// Update handles one message and then lets the info bar's turn timer see
+// whether any agent is busy, so it starts and freezes on the exact update in
+// which the work begins or ends.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	if nm, ok := next.(Model); ok {
+		nm.turn.observe(nm.hasActiveAgent(), time.Now())
+		return nm.autoOpenTodoPane(), cmd
+	}
+	return next, cmd
+}
+
+// autoOpenTodoPane opens the todos pane the first time the orchestrator has
+// todos, when the pane is armed (show-todo-pane unset) and the terminal is
+// wide enough. If the terminal is too narrow it stays armed, so widening the
+// window later opens it. Opening reflows the transcript to the narrower
+// width, exactly like /todos.
+func (m Model) autoOpenTodoPane() Model {
+	if !m.TodoPaneAuto || m.ShowTodoPane || m.Width < 85 || len(m.todoItems()) == 0 {
+		return m
+	}
+	m.TodoPaneAuto = false
+	m.ShowTodoPane = true
+	m.TodoPaneFocused = false
+	m.TodoScrollOffset = 0
+	for _, s := range m.AgentStates {
+		s.RenderedHistory = nil
+	}
+	m.updateLayout()
+	m.updateViewport()
+	m.screenDirty = true
+	return m
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := msg.(type) {
 	case transcriptFrameMsg:
 		return m.transcriptFrame()
@@ -99,8 +134,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	if m.Mode == ViewChat && !m.EscConfirmPending && !m.ShowFilePicker {
 		switch event := msg.(type) {
-		case tea.KeyReleaseMsg:
-			return m, nil
 		case tea.KeyPressMsg:
 			if m.ShowTodoPane && m.TodoPaneFocused {
 				break // Let the todo pane handle its navigation keys below.
@@ -166,15 +199,30 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
+	// Key releases carry no action anywhere in this UI: every key handler
+	// below dispatches on tea.KeyMsg — implemented by BOTH KeyPressMsg and
+	// KeyReleaseMsg — via String(), and a release carries the same String()
+	// as its press. On terminals that report release events (kitty keyboard
+	// protocol), unfiltered releases re-trigger whichever handler runs next:
+	// double-scrolling the todo pane, rewind, and commit-log views, and —
+	// worst — the esc release lands while EscConfirmPending is set (the
+	// chat-mode swallow further below is gated on !EscConfirmPending) and
+	// instantly cancels the "esc again to confirm" prompt before it can be
+	// answered. Nothing consumes KeyReleaseMsg, so drop it before any
+	// KeyMsg dispatch.
+	if _, ok := msg.(tea.KeyReleaseMsg); ok {
+		return m, nil
+	}
+
 	if _, ok := msg.(clearToastMsg); ok {
 		// Stale expiry tick: toasts overlap often (hook diagnostics fire in
-		// bursts, the 413 guidance toast lasts 8s), and a tea.Tick scheduled
-		// by the PREVIOUS toast can land while a NEWER toast is still alive.
-		// Clearing unconditionally let that old tick kill the new toast
-		// early. Every toast-set rewrites ToastExpireTime, so while "now" is
-		// still before that expiry, the arriving tick cannot be the one the
-		// current toast scheduled — ignore it; the current toast owns its
-		// own clear tick.
+		// bursts, and some guidance toasts — like the 413 one — stay up for
+		// 8s), and a tea.Tick scheduled by the PREVIOUS toast can land while
+		// a NEWER toast is still alive. Clearing unconditionally let that old
+		// tick kill the new toast early. Every toast-set rewrites
+		// ToastExpireTime, so while "now" is still before that expiry, the
+		// arriving tick cannot be the one the current toast scheduled —
+		// ignore it; the current toast owns its own clear tick.
 		if m.ToastMessage != "" && time.Now().UnixMilli() < m.ToastExpireTime {
 			return m, nil
 		}
@@ -191,8 +239,28 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 
 	// Global Key Handling (Ctrl+C, Ctrl+D)
 	if msg, ok := msg.(tea.KeyMsg); ok {
-		if msg.String() == "ctrl+c" || msg.String() == "ctrl+d" {
+		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
+		}
+		if msg.String() == "ctrl+d" {
+			if m.Mode == ViewChat && m.Input.Value() != "" {
+				m.QuitArmedUntil = 0
+			} else {
+				now := time.Now().UnixMilli()
+				if now < m.QuitArmedUntil {
+					return m, tea.Quit
+				}
+				m.QuitArmedUntil = now + 2000
+				m.ToastMessage = "Press Ctrl+D again to exit"
+				m.ToastWarning = false
+				m.ToastExpireTime = now + 2000
+				m.updateViewport()
+				return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
+					return clearToastMsg{}
+				})
+			}
+		} else {
+			m.QuitArmedUntil = 0
 		}
 		if msg.String() == "ctrl+o" {
 			if m.RunningPluginAction != "" {
@@ -227,6 +295,22 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		if msg.String() == "ctrl+t" && m.ShowTodoPane && m.Mode == ViewChat {
 			m.TodoPaneFocused = !m.TodoPaneFocused
 			return m, nil
+		}
+		if msg.String() == "ctrl+r" && m.Mode == ViewChat && !m.EscConfirmPending && !m.ShowFilePicker {
+			m.ShowToolOutput = !m.ShowToolOutput
+			for _, s := range m.AgentStates {
+				s.ToggledTools = nil
+			}
+			m.ToastMessage = "tool output collapsed"
+			if m.ShowToolOutput {
+				m.ToastMessage = "tool output expanded"
+			}
+			m.ToastWarning = false
+			m.ToastExpireTime = time.Now().UnixMilli() + 2000
+			m.updateViewport()
+			return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
+				return clearToastMsg{}
+			})
 		}
 	}
 	if _, ok := msg.(tea.PasteMsg); ok && m.RunningPluginAction != "" {
@@ -279,6 +363,26 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				m.TodoScrollOffset = maxOffset
 				return m, nil
 			}
+			// Typing must never be silently trapped while the pane holds
+			// focus: the first printable, non-nav key releases focus and —
+			// with no early return — falls through below so the same key
+			// reaches the chat input. j/k/g/G stay nav keys while focused
+			// (the switch above consumed them); every other printable
+			// character both unfocuses and types. bubbletea v2 populates
+			// Key.Text only for printable characters (the exact bytes the
+			// textarea inserts), so esc/ctrl/alt/pgup-style keystrokes never
+			// match here and keep the pane focused. Combining/dead-key
+			// sequences deliver multi-rune Text ("e"+U+0301 in one event) —
+			// any printable rune in it is typing, so release on the first.
+			if press, ok := keyMsg.(tea.KeyPressMsg); ok &&
+				press.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta|tea.ModHyper|tea.ModSuper) == 0 {
+				for _, r := range press.Text {
+					if !unicode.IsControl(r) {
+						m.TodoPaneFocused = false
+						break
+					}
+				}
+			}
 		}
 
 		if wheelMsg, ok := msg.(tea.MouseWheelMsg); ok {
@@ -296,6 +400,14 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 
 		if clickMsg, ok := msg.(tea.MouseClickMsg); ok {
 			mouse := clickMsg.Mouse()
+			// A left click outside the pane releases its focus but must not
+			// eat the click: no early return, so the click keeps its normal
+			// downstream work (transcript selection/copy, input placement).
+			if mouse.Button == tea.MouseLeft &&
+				m.TodoPaneFocused &&
+				mouse.X < m.Width-todoPaneWidth {
+				m.TodoPaneFocused = false
+			}
 			if mouse.Button == tea.MouseLeft &&
 				mouse.X >= m.Width-todoPaneWidth &&
 				mouse.Y >= 0 && mouse.Y < m.Viewport.Height() {
@@ -455,6 +567,29 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if msg, ok := msg.(fileIndexLoadedMsg); ok {
+		m.fileIdxLoading = false
+		if msg.root == m.projectRoot() {
+			m.fileIdx = newFileIndex(msg.root, msg.files)
+			m.updateAutocomplete()
+		}
+		return m, nil
+	}
+
+	// Tab and Enter complete the highlighted @file instead of moving the
+	// selection or submitting. Enter on an already-complete path still sends.
+	if key, ok := msg.(tea.KeyMsg); ok && m.ShowAutocomplete && m.AutocompleteKind == autocompleteFile && m.RunningPluginAction == "" {
+		switch key.String() {
+		case "tab":
+			return m.acceptFileCompletion(), nil
+		case "enter":
+			if query, _, ok := m.fileToken(); ok && m.AutocompleteIndex < len(m.AutocompleteItems) &&
+				m.AutocompleteItems[m.AutocompleteIndex].Name != "@"+quoteIfSpaced(query) {
+				return m.acceptFileCompletion(), nil
+			}
+		}
+	}
+
 	// Snapshot state before updateChat processes the key and potentially changes it
 	var stateBefore ValidationState
 	escBefore := false
@@ -542,6 +677,11 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 
 	// Update autocomplete state whenever the input changes
 	m.updateAutocomplete()
+	var fileIdxCmd tea.Cmd
+	if m.fileIndexNeeded() {
+		m.fileIdxLoading = true
+		fileIdxCmd = loadFileIndexCmd(m.projectRoot())
+	}
 
 	// Detect large pastes (input grew by > 50 chars in one update cycle)
 	currentLen := len(m.Input.Value())
@@ -602,6 +742,14 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			mouseMsg := clickMsg.Mouse()
 			if mouseMsg.Button == tea.MouseLeft {
 				if mouseMsg.Y >= 0 && mouseMsg.Y < m.Viewport.Height() {
+					// A click on a finished tool call's row expands or collapses it.
+					if m.Mode == ViewChat && !m.EscConfirmPending && !m.ShowFilePicker && !m.overTodoPane(mouseMsg.X) {
+						s := m.GetAgentState(m.Focused.ID())
+						if id, ok := s.Transcript.toolRows[s.Transcript.offset+mouseMsg.Y]; ok {
+							m.toggleToolDetail(s, id)
+							return m, nil
+						}
+					}
 					now := time.Now().UnixMilli()
 					if now-m.LastClickTime < 500 && m.LastClickX == mouseMsg.X && m.LastClickY == mouseMsg.Y {
 						m.LastClickTime = 0 // prevent triple click from double-triggering
@@ -698,7 +846,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	return m, tea.Batch(cmd, tiCmd, vpCmd, spCmd, fpCmd)
+	return m, tea.Batch(cmd, tiCmd, vpCmd, spCmd, fpCmd, fileIdxCmd)
 }
 
 func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
@@ -731,7 +879,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 						m.ToastExpireTime = time.Now().UnixMilli() + 3000
 						if m.AppConfig != nil {
 							m.AppConfig.Theme = info.ID
-							_ = config.SaveConfig(m.AppConfig)
+							if err := config.SaveConfig(m.AppConfig); err != nil {
+								// The theme IS applied for this session, but a
+								// degraded config (config.json existed but could
+								// not be read/parsed) makes SaveConfig refuse to
+								// overwrite it: say so instead of silently
+								// dropping the user's choice on the next start.
+								focusedState.StatusText = "settings changed but won't persist: " + err.Error()
+							}
 						}
 					}
 					clearCmd := tea.Tick(4*time.Second, func(t time.Time) tea.Msg {
@@ -1020,14 +1175,17 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			case "up":
 				m.AutocompleteIndex = max(0, m.AutocompleteIndex-1)
 				return m, nil
-			case "down", "tab":
+			case "down":
 				m.AutocompleteIndex = min(len(m.AutocompleteItems)-1, m.AutocompleteIndex+1)
 				return m, nil
+			case "tab":
+				return m.acceptAutocomplete(), nil // fill in, don't submit
 			case "enter":
 				m = m.acceptAutocomplete()
 				// Fall through to normal "enter" handling for submission
 			case "esc":
-				m.ShowAutocomplete = false
+				m.autocompleteDismissed = m.currentAutocompleteTrigger()
+				m.closeAutocomplete()
 				return m, nil
 			}
 		}
@@ -1164,6 +1322,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					return m, clearCmd
 				}
 				m.ShowTodoPane = !m.ShowTodoPane
+				m.TodoPaneAuto = false // the user has taken control
 				m.TodoPaneFocused = false
 				m.TodoScrollOffset = 0
 				for _, s := range m.AgentStates {
@@ -1195,6 +1354,65 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				focusedState.StatusText = "compacting context..."
 				m.updateViewport()
 				return m, m.startCompaction()
+			}
+			if cmd == "/infobar" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowInfoBar = !m.ShowInfoBar
+				m.updateLayout()
+				feedback := "info bar off"
+				if m.ShowInfoBar {
+					feedback = "info bar on"
+				}
+				// Persist best-effort, mirroring the theme-apply SaveConfig
+				// call sites; a save failure keeps the view toggle but is
+				// surfaced as status text.
+				if m.AppConfig != nil {
+					show := m.ShowInfoBar
+					m.AppConfig.ShowInfoBar = &show
+					if err := config.SaveConfig(m.AppConfig); err != nil {
+						focusedState.StatusText = "failed to save info bar setting"
+					}
+				}
+				m.ToastMessage = feedback
+				m.ToastWarning = false
+				m.ToastExpireTime = time.Now().UnixMilli() + 3000
+				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+					return clearToastMsg{}
+				})
+				m.updateViewport()
+				return m, clearCmd
+			}
+			if cmd == "/timestamps" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowTimestamps = !m.ShowTimestamps
+				feedback := "timestamps off"
+				if m.ShowTimestamps {
+					feedback = "timestamps on"
+				}
+				// Persist best-effort, mirroring the theme-apply SaveConfig
+				// call sites; a save failure keeps the view toggle but is
+				// surfaced as status text.
+				if m.AppConfig != nil {
+					m.AppConfig.ShowTimestamps = m.ShowTimestamps
+					if err := config.SaveConfig(m.AppConfig); err != nil {
+						focusedState.StatusText = "failed to save timestamps setting"
+					}
+				}
+				// The toggle changes how every cached block renders; mark
+				// the transcript dirty. The render pass also discards the
+				// block cache whenever the timestamps flag differs from
+				// the state it was rendered with.
+				m.refreshTranscript()
+				m.ToastMessage = feedback
+				m.ToastWarning = false
+				m.ToastExpireTime = time.Now().UnixMilli() + 3000
+				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+					return clearToastMsg{}
+				})
+				m.updateViewport()
+				return m, clearCmd
 			}
 			if cmd == "/model" {
 				m.Input.Reset()
@@ -1406,7 +1624,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.ToastExpireTime = time.Now().UnixMilli() + 3000
 					if m.AppConfig != nil {
 						m.AppConfig.Theme = info.ID
-						_ = config.SaveConfig(m.AppConfig)
+						if err := config.SaveConfig(m.AppConfig); err != nil {
+							// The theme IS applied for this session, but a
+							// degraded config (config.json existed but could
+							// not be read/parsed) makes SaveConfig refuse to
+							// overwrite it: say so instead of silently
+							// dropping the user's choice on the next start.
+							focusedState.StatusText = "settings changed but won't persist: " + err.Error()
+						}
 					}
 				}
 				clearCmd := tea.Tick(4*time.Second, func(t time.Time) tea.Msg {
@@ -1663,9 +1888,25 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 		// payloadRecoveryCmd runs the one-shot 413 recovery compaction (see
 		// maybePayloadRecoveryCompaction).
 		var payloadRecoveryCmd tea.Cmd
+		// spawnedToast briefly announces a new subagent. It is a toast rather
+		// than status text because the parent stays blocked on the subagent,
+		// so status text would sit in the bar for the subagent's whole run.
+		var spawnedToast tea.Cmd
+		// contextExceededToastCmd surfaces the context-exhaustion guidance —
+		// including the executor guard's compaction outcome ("auto-compacted
+		// (saved ~N tokens), retrying" or the unavailable/failed wording) —
+		// as a warning toast. No TUI-side compaction runs here: the
+		// executor's guard already did (or could not do) the work.
+		var contextExceededToastCmd tea.Cmd
 
 		switch event := msg.Event.(type) {
 		case common.ContentEvent:
+			s.Perf.observe(event, time.Now())
+			if isPrefillOnly(event) {
+				// Only prompt-evaluation progress: nothing is streaming yet, so the
+				// agent stays in its "thinking" state.
+				return m, nil
+			}
 			if s.RetryVerb != "" {
 				s.StatusText = ""
 				if s.RetryVerb == retryVerbRejectedByAPI {
@@ -1728,6 +1969,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 		case common.StatusEvent:
 			switch event.Status {
 			case "thinking":
+				s.Perf.begin(time.Now())
 				s.Transcript.generation++
 				s.Transcript.busy = false
 				if s.State != StateConfirmTool {
@@ -1749,6 +1991,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				s.StreamingStyledCache = ""
 				s.StreamingChunkCount = 0
 			case "closed":
+				s.Perf.abort()
 				s.State = StateIdle
 				s.StatusText = "Closed"
 				s.Closed = true
@@ -1765,6 +2008,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.updateViewport()
 				}
 			case "error":
+				s.Perf.abort()
 				s.State = StateIdle
 				if event.Error != nil && event.Error.Error() == "image_unsupported" {
 					s.StatusText = "Model does not support images"
@@ -1772,10 +2016,10 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				} else {
 					s.StatusText = fmt.Sprintf("Error: %v", event.Error)
 					s.Error = event.Error
-					// A 413 (payload too large) is actionable, not just
-					// fatal: the provider rejected the request body
-					// outright, so the error text itself carries the
-					// recovery guidance. The error box renders it above;
+					// A bare 413 (payload too large, byte level) is
+					// actionable, not just fatal: the provider rejected the
+					// request body outright, so the error text itself carries
+					// the recovery guidance. The error box renders it above;
 					// the warning toast repeats it where it stays readable
 					// for a few seconds.
 					if errors.Is(event.Error, client.ErrPayloadTooLarge) {
@@ -1787,6 +2031,24 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 						// history.
 						if event.ID == m.Root.ID() {
 							payloadRecoveryCmd = m.maybePayloadRecoveryCompaction(s)
+						}
+					}
+					// Context exhaustion (Phase B): the executor's guard
+					// already ran its compaction rounds before this event
+					// surfaced, so nothing is recovered here — but the
+					// error text carries the compaction outcome ("context
+					// limit hit — auto-compacted (saved ~N tokens), …" or
+					// the unavailable/failed wording) and the transcript
+					// error branch renders the dedicated context-limit
+					// card from it. Keep the warning toast for visibility.
+					if errors.Is(event.Error, client.ErrContextExceeded) {
+						eventError := event.Error
+						contextExceededToastCmd = func() tea.Msg {
+							return ToastMsg{
+								Text:     eventError.Error(),
+								Warning:  true,
+								Duration: 8 * time.Second,
+							}
 						}
 					}
 				}
@@ -1811,9 +2073,24 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			s.Transcript.busy = false
 			s.State = StateThinking
 			// The failure class decides the verb: an HTTP 400 is the API
-			// rejecting the request body, not a lost connection.
+			// rejecting the request body, not a lost connection. Context
+			// exhaustion is its own verb — the executor guard compacted
+			// history and the retry is immediate (event.Delay 0); the
+			// wrapped outcome ("… auto-compacted (saved ~N tokens) …")
+			// replaces the generic backoff tail.
 			retryVerb := retryVerbConnectionLost
 			var retryStatusErr *client.StatusError
+			if errors.Is(event.Err, client.ErrContextExceeded) {
+				retryVerb = strings.TrimSpace(strings.TrimPrefix(event.Err.Error(), client.ContextExceededGuidance))
+				s.StatusText = fmt.Sprintf("%s — retrying", retryVerb)
+				s.StreamingStyledCache = ""
+				s.StreamingChunkCount = 0
+				s.RetryVerb = retryVerbContextCompacted
+				if event.ID == m.Focused.ID() {
+					m.updateViewport()
+				}
+				break
+			}
 			if errors.As(event.Err, &retryStatusErr) && retryStatusErr.StatusCode == http.StatusBadRequest {
 				retryVerb = retryVerbRejectedByAPI
 			}
@@ -1831,6 +2108,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.updateViewport()
 			}
 		case common.RecoveryEvent:
+			s.Perf.recovered(time.Now())
 			// The retried attempt actually produced a response — announce it
 			// immediately instead of guessing on the next turn's thinking
 			// event (which may never come before content streams).
@@ -1838,11 +2116,16 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			s.State = StateThinking
 			if s.RetryVerb != "" {
 				s.StatusText = ""
-				if s.RetryVerb == retryVerbRejectedByAPI {
+				switch s.RetryVerb {
+				case retryVerbRejectedByAPI:
 					restoredToast = func() tea.Msg {
 						return ToastMsg{Text: "request accepted after retry", Duration: 2 * time.Second}
 					}
-				} else {
+				case retryVerbContextCompacted:
+					restoredToast = func() tea.Msg {
+						return ToastMsg{Text: "request accepted after context compaction", Duration: 2 * time.Second}
+					}
+				default:
 					restoredToast = func() tea.Msg {
 						return ToastMsg{Text: "connection regained", Duration: 2 * time.Second}
 					}
@@ -1857,9 +2140,16 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.updateViewport()
 			}
 		case common.ChildAddedEvent:
-			s.StatusText = "Subagent spawned"
+			label := "subagent"
+			if event.Child != nil {
+				label = formatAgentBreadcrumb(event.Child.ID())
+			}
+			spawnedToast = func() tea.Msg {
+				return ToastMsg{Text: label + " spawned · tab to view", Duration: 2 * time.Second}
+			}
 			m.updateViewport()
 		case common.StopRequestedEvent:
+			s.Perf.abort()
 			s.Transcript.generation++
 			s.Transcript.busy = false
 			s.PendingStop = false
@@ -1896,6 +2186,12 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 		if payloadToastCmd != nil {
 			eventCmds = append(eventCmds, payloadToastCmd)
 		}
+		if spawnedToast != nil {
+			eventCmds = append(eventCmds, spawnedToast)
+		}
+		if contextExceededToastCmd != nil {
+			eventCmds = append(eventCmds, contextExceededToastCmd)
+		}
 		if len(eventCmds) > 0 {
 			return m, tea.Batch(eventCmds...)
 		}
@@ -1903,6 +2199,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 	case ConfirmRequestMsg:
 		s := m.GetAgentState(msg.OrchestratorID)
 		s.State = StateConfirmTool
+		msg.preview = buildApprovalPreview(msg.ToolCall)
 		s.PendingConfirm = &msg
 		m.updateViewport()
 		return m, nil
@@ -2078,6 +2375,13 @@ func (m Model) submitMessage(input string) (Model, tea.Cmd) {
 	// another paste's placeholder token is never corrupted.
 	expandedInput := expandPastes(input, m.Pastes)
 
+	// While a tool approval is pending the agent is blocked on it, so a typed
+	// reply cannot be queued for later: it is the user's answer. Deny the call
+	// and hand the agent the reason instead of leaving the prompt unanswered.
+	if focusedState.State == StateConfirmTool && focusedState.PendingConfirm != nil {
+		return m.denyPendingWithReason(focusedState, expandedInput), nil
+	}
+
 	if m.MessageHook == nil {
 		// No plugin onMessageSend hooks registered — submit synchronously,
 		// unchanged from before hooks existed.
@@ -2116,6 +2420,25 @@ func (m Model) submitMessage(input string) (Model, tea.Cmd) {
 			submitted:     applyMessageHook(hook, expandedInput),
 		}
 	}
+}
+
+// denyPendingWithReason answers the focused agent's pending tool approval with
+// a denial that carries the user's own words, and clears the editor.
+func (m Model) denyPendingWithReason(state *AppState, reason string) Model {
+	state.PendingConfirm.ResultCh <- denyReasonPrefix + reason
+	state.PendingConfirm = nil
+	state.State = StateThinking
+
+	if len(m.InputHistory) == 0 || m.InputHistory[len(m.InputHistory)-1] != reason {
+		m.InputHistory = append(m.InputHistory, reason)
+	}
+	m.Pastes = make(map[string]string)
+	m.HistoryIndex = -1
+	m.HistoryWorking = ""
+	m.Input.Reset()
+	m.Input.SetValue("")
+	m.updateViewport()
+	return m
 }
 
 // finishSubmit performs the bookkeeping that follows a successful
@@ -2172,9 +2495,13 @@ func (m *Model) updateLayout() {
 			s.RenderedHistory = nil
 		}
 	}
-	vHeight := m.Height - (m.Input.Height() + 1) - StatusBarHeight - AppPadding
+	// Reserve one extra footer row while the info bar is shown
+	// (mirrors the StatusBarHeight reservation above).
+	infoH := m.infoBarHeight()
+
+	vHeight := m.Height - (m.Input.Height() + 1) - StatusBarHeight - AppPadding - infoH
 	if m.Mode == ViewModelPicker {
-		vHeight = m.Height - 3 - StatusBarHeight - AppPadding
+		vHeight = m.Height - 3 - StatusBarHeight - AppPadding - infoH
 	}
 
 	// Reserve space for autocomplete dropdown
@@ -2191,7 +2518,9 @@ func (m *Model) updateLayout() {
 
 	// Ensure file picker also respects the layout height to prevent pushing the status bar off-screen
 	// We subtract StatusBarHeight. If we have a 2-line picker status bar, we subtract 3.
-	fpHeight := m.Height - 3
+	// The info bar never renders while the picker is open, so infoBarHeight()
+	// contributes nothing in that mode.
+	fpHeight := m.Height - 3 - m.infoBarHeight()
 	if fpHeight < 1 {
 		fpHeight = 1
 	}
@@ -2203,10 +2532,21 @@ func (m *Model) updateLayout() {
 // updateAutocomplete checks if the input looks like a slash command and updates
 // the autocomplete dropdown items.
 func (m *Model) updateAutocomplete() {
+	// An @-mention at the cursor takes precedence: it can appear anywhere in
+	// the prompt, while slash commands only exist at its very start.
+	if m.updateFileAutocomplete() {
+		return
+	}
+
 	input := m.Input.Value()
 
 	// Only show autocomplete when input starts with "/" and has no space yet
 	if strings.HasPrefix(input, "/") && !strings.Contains(input, " ") {
+		if m.autocompleteDismissed == input {
+			m.closeAutocomplete()
+			return
+		}
+		m.autocompleteDismissed = ""
 		prefix := strings.ToLower(input)
 		var matches []CommandDef
 		for _, cmd := range AvailableCommands {
@@ -2231,7 +2571,12 @@ func (m *Model) updateAutocomplete() {
 			sort.Slice(matches, func(i, j int) bool {
 				return strings.ToLower(matches[i].Name) < strings.ToLower(matches[j].Name)
 			})
+			if m.AutocompleteKind != autocompleteCommand {
+				m.AutocompleteIndex = 0
+				m.AutocompleteOffset = 0
+			}
 			m.ShowAutocomplete = true
+			m.AutocompleteKind = autocompleteCommand
 			m.AutocompleteItems = matches
 			if m.AutocompleteIndex >= len(matches) {
 				m.AutocompleteIndex = 0
@@ -2241,14 +2586,27 @@ func (m *Model) updateAutocomplete() {
 		}
 	}
 
-	m.ShowAutocomplete = false
-	m.AutocompleteItems = nil
-	m.AutocompleteIndex = 0
-	m.AutocompleteOffset = 0
+	m.autocompleteDismissed = ""
+	m.closeAutocomplete()
+}
+
+// currentAutocompleteTrigger identifies what the open dropdown is completing,
+// so an esc can keep it closed until the user types something different.
+func (m Model) currentAutocompleteTrigger() string {
+	if query, _, ok := m.fileToken(); ok {
+		return "@" + query
+	}
+	return m.Input.Value()
 }
 
 // acceptAutocomplete replaces the current input with the selected command.
 func (m Model) acceptAutocomplete() Model {
+	if m.AutocompleteKind == autocompleteFile {
+		// Reached only when the mention is already complete (Enter on a
+		// finished path): close the list and let the message be submitted.
+		m.closeAutocomplete()
+		return m
+	}
 	if m.AutocompleteIndex >= 0 && m.AutocompleteIndex < len(m.AutocompleteItems) {
 		selected := m.AutocompleteItems[m.AutocompleteIndex].Name
 		m.Input.SetValue(selected + " ")

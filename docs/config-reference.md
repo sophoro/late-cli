@@ -1,13 +1,13 @@
 # config.json Reference
 
 The complete reference for Late's `config.json`: every accepted key, its type,
-its default, the CLI flag it mirrors where one exists, and what it does. The
-tables are kept in lockstep with the `Config` struct in
+its default, the CLI flag it mirrors where one exists, and what it does. Every
+key below is kept honest against the `Config` and `ModelSetting` structs in
 `internal/config/config.go` by a reflection test
 (`internal/config/docs_test.go`).
 
 For a guided setup read the [Quickstart](quickstart.md) first; this page is the
-exhaustive reference.
+exhaustive key reference.
 
 ## File location
 
@@ -19,24 +19,51 @@ exhaustive reference.
 
 A missing file is not an error: on first run Late writes a default config that
 enables every built-in tool. The file and its directory are permission-hardened
-to `0600` / `0700` on every load. Two naming conventions coexist: the compaction
-entries use kebab-case, while the older provider/tool entries use snake_case —
-both spellings are exactly as listed below.
+to `0600` / `0700` on every load. Config entries use snake_case for the
+provider/tool names and kebab-case for the newer per-model, supervision, and
+compaction entries — both spellings are exactly as listed below.
 
-## How values are parsed and validated
+## Precedence
 
-Late decodes `config.json` with `encoding/json`. What that means in practice:
+For every CLI-equivalent entry the resolution is:
 
-* **Wrong-typed values are fatal** — a string where a number is required aborts
-  startup with the decoder's error, and no TUI is launched.
-* **Unknown top-level keys are currently ignored** — a typo at the top level
-  silently does nothing. The one exception is the next rule, which covers the
-  section where hand-edited typos hurt most.
+> **explicitly passed flag > config.json > built-in default**
+
+A flag that was not passed never wins: Late records which flags were
+explicitly passed (`flag.Visit`) and defers to the config entry otherwise.
+
+Layered exceptions to that order:
+
+* Provider settings — the environment overrides config when set:
+  `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`,
+  `LATE_SUBAGENT_BASE_URL`, `LATE_SUBAGENT_API_KEY`, `LATE_SUBAGENT_MODEL`.
+  Within config, `late_subagent_*` wins over the legacy `subagent_*` entries,
+  which win over the main `openai_*` values.
+* `theme` — `--theme` flag > `LATE_THEME` env > config > bundled base theme.
+* `max_async_subagents` — `--max-async-subagents` flag > `LATE_MAX_ASYNC_SUBAGENTS` env > config > default.
+* The three `permission-mode` flags are mutually exclusive: pass at most one.
+* `compaction-backend` — a set config value WINS over the `JEV_API` env-based
+  backend resolution; env is only consulted when the entry is absent.
+* Booleans are plain JSON booleans here: `true`, `false`, or absent.
+
+## Strict parsing
+
+Late prefers a located error over silently accepting a typo'd config:
+
+* **Syntax errors** abort startup with the decoder's message.
+* **Wrong-typed values are fatal** — a string where a number is required
+  aborts startup with the decoder's error, and no TUI is launched. When
+  `config.json` exists but cannot be read or parsed, the run proceeds on
+  degraded defaults and refuses to persist them over your file.
+* **Unknown top-level keys are ignored** — the decoder skips them, so a typo
+  at the top level silently does nothing; it also takes no effect, which is
+  why this reference exists.
 * **Unknown keys inside `models[]` entries are fatal and located** — every
   entry's keys are validated against the known set (`id`, `url`, `key`,
-  `model`, `jev-autocompact-percent`), reporting an unknown key with its
-  1-based line and column, the entry's name (its `id`, else its `model`), and
-  a did-you-mean suggestion when a known key is within edit distance 3:
+  `model`, `context-size-tokens`, `jev-autocompact-percent`), reporting an
+  unknown key with its 1-based line and column, the entry's name (its `id`,
+  else its `model`), and a did-you-mean suggestion when a known key is within
+  edit distance 3:
 
   ```
   error in /Users/u/Library/Application Support/late/config.json at line 6, column 7: models[local] entry "urll" is not a valid entry key. Did you mean "url"?
@@ -46,10 +73,13 @@ Late decodes `config.json` with `encoding/json`. What that means in practice:
   error in /Users/u/Library/Application Support/late/config.json at line 12, column 7: models[frontier] entry "jev-autocompact_percent" is not a valid entry key. Did you mean "jev-autocompact-percent"?
   ```
 
+* **Permission problems** on the config file or its directory are surfaced at
+  startup.
 * **Value-range problems only warn** — a value that parses but is out of range
   (e.g. `compaction-threshold-percent: 400`, a `jev-autocompact-percent` of
-  `0.5`, an invalid `compaction-mode`) prints one `Warning:` line at startup
-  and falls back to that setting's default; it never aborts startup.
+  `0.5`, an invalid `permission-mode` or `compaction-mode`) prints one
+  `Warning:` line at startup and falls back to that setting's default; it
+  never aborts startup.
 
 Boolean entries are plain JSON `true`/`false` — no other spellings are
 accepted.
@@ -63,7 +93,7 @@ accepted.
   "models": [
     {
       "id": "local",
-      "url": "http://localhost:8080",
+      "url": "http://localhost:9931",
       "key": "",
       "model": "qwen3.6-35b-a3b"
     }
@@ -77,9 +107,10 @@ The compaction block (score cutoff, context percentages, gate knobs, offline
 backend, auto-compaction, retrieval) plus the provider block. Note that
 `"compaction-backend": "offline"` selects the deterministic scripted scorer for
 demos and tests — no API key, no network — and must never become a production
-default. The `frontier` model entry also carries a per-model
+default. The `frontier` model entry carries a per-model
 `jev-autocompact-percent` override: the agents routed to it auto-compact at
-70% of their window while every other agent uses the global 99%.
+70% of their window while every other agent uses the global 99%; the `local`
+entry declares its context window for a gateway that never advertises one.
 
 ```json
 {
@@ -100,15 +131,17 @@ default. The `frontier` model entry also carries a per-model
     },
     {
       "id": "local",
-      "url": "http://localhost:8080",
+      "url": "http://localhost:9931",
       "key": "",
-      "model": "qwen3.6-35b-a3b"
+      "model": "qwen3.6-35b-a3b",
+      "context-size-tokens": 32768
     }
   ],
   "agent_models": {
     "orchestrator": "frontier",
     "coder": "local"
   },
+  "save_subagent_histories": true,
 
   "compaction-mode": "enabled",
   "compaction-threshold": 0.65,
@@ -132,29 +165,40 @@ equivalent flag where one exists; Go's flag package accepts one or two dashes
 
 | Key | Type | Default | CLI flag | Description |
 | --- | --- | --- | --- | --- |
-| `models` | array | `[]` | — | Model registry for `/model` and `agent_models`; each entry is `{id, url, key, model, jev-autocompact-percent}` (see below). |
+| `models` | array | `[]` | — | Model registry for `/model` and `agent_models`; each entry is `{id, url, key, model, context-size-tokens, jev-autocompact-percent}` (see the nested schema below). |
 | `agent_models` | object | `{}` | — | Maps agent roles (`orchestrator`, `researcher`, `coder`, …) to a `models` entry `id` (or, legacy, its model name); persisted by `/model`. |
-| `openai_base_url` | string | `http://localhost:8080` | — | Base URL of the main OpenAI-compatible API; `OPENAI_BASE_URL` env overrides when set. |
+| `openai_base_url` | string | `http://localhost:9931` | — | Base URL of the main OpenAI-compatible API; `OPENAI_BASE_URL` env overrides when set. |
 | `openai_api_key` | string | `""` | — | API key for the main provider; `OPENAI_API_KEY` env overrides when set. |
 | `openai_model` | string | `""` | — | Main model id used when no `models`/`agent_models` routing applies; `OPENAI_MODEL` env overrides when set. |
+| `context-size-tokens` | number | `0` | — | Single-model fallback for the per-entry `models[].context-size-tokens`: declares the model's context window for setups without `agent_models` routing (the orchestrator and the subagent share it). `0`/unset = unknown (auto-discovery only). |
 | `late_subagent_base_url` | string | `""` (inherits main) | — | Dedicated subagent base URL; wins over the legacy `subagent_base_url`; `LATE_SUBAGENT_BASE_URL` env overrides when set. |
 | `late_subagent_api_key` | string | `""` (inherits main) | — | Dedicated subagent API key; wins over the legacy `subagent_api_key`; `LATE_SUBAGENT_API_KEY` env overrides when set. |
 | `late_subagent_model` | string | `""` (inherits main) | — | Dedicated subagent model; wins over the legacy `subagent_model`; `LATE_SUBAGENT_MODEL` env overrides when set. |
 
-### Supervision and preferences
+### Subagents
 
 | Key | Type | Default | CLI flag | Description |
 | --- | --- | --- | --- | --- |
-| `permission-mode` | string | `"ask-for-user-approval"` | `--ask-for-user-approval` / `--unsupervised` | How dangerous commands are supervised: `"ask-for-user-approval"` or `"unsupervised"`; a passed flag overrides config and the flags are mutually exclusive; an invalid value warns and falls back to the safe default. |
-| `save_subagent_histories` | boolean | `false` | `--save-subagent-histories` | Persist subagent conversation histories under `<sessions>/<session-id>/subagents/` (precedence: explicitly passed flag > per-session saved preference > this entry). |
-| `theme` | string | `""` | `--theme` | Plugin theme id (`plugin:name` or bare name); precedence `--theme` > `LATE_THEME` env > this entry > bundled base; persisted by `/themes`. |
-| `skills_dir` | string | `""` | — | Legacy entry, currently unused: skill discovery reads the platform skills directory (`~/.config/late/skills/` etc.) and project-local `.late/skills/`, not this value. |
+| `save_subagent_histories` | boolean | `false` | `--save-subagent-histories` | Persist subagent conversation histories under `<sessions>/<session-id>/subagents/`. |
+| `max_async_subagents` | number | `1` | `--max-async-subagents` | Maximum number of subagents running at the same time. `LATE_MAX_ASYNC_SUBAGENTS` env overrides the config value; the CLI flag wins over both. Values ≤ 0 fall back to the default. Above 1, `spawn_subagents` replaces `spawn_subagent` (unless disabled via `enabled_tools`). |
+
+### Supervision and retries
+
+| Key | Type | Default | CLI flag | Description |
+| --- | --- | --- | --- | --- |
+| `permission-mode` | string | `"ask-for-user-approval"` | `--ask-for-user-approval` / `--i-promise-i-have-backups-and-will-not-file-issues` / `--force-revaluate-dangerous-commands` | How dangerous commands are supervised: one of the three mode values, each also a CLI flag; the flags override config and are mutually exclusive. |
 
 ### Tools and output
 
 | Key | Type | Default | CLI flag | Description |
 | --- | --- | --- | --- | --- |
-| `enabled_tools` | object | all built-in tools `true` | — | Per-tool switches (see below); missing entries are filled from the defaults. |
+| `enabled_tools` | object | all built-in tools `true` | — | Per-tool switches (see the nested schema below); missing entries are filled from the defaults. |
+| `enabled_external_tools` | object | `{}` | — | External binaries exposed as tools to the agent. Keys are tool names; values are a path (executable file or PATH-resolved binary) or an object `{"path": "...", "description": "..."}` (see the nested schema below). |
+| `skills_dir` | string | `""` | — | Legacy entry, currently unused: skill discovery reads the platform skills directory (`~/.config/late/skills/` etc.) and project-local `.late/skills/`, not this value. |
+| `theme` | string | `""` | `--theme` | Plugin theme id (`plugin:name` or bare name); precedence `--theme` > `LATE_THEME` env > this entry > bundled base; persisted by `/themes`. |
+| `show-timestamps` | boolean | `false` | — | Show an `HH:MM:SS` timestamp on each transcript message (bottom-right of your prompt card, right-aligned under each reply); toggled and persisted by `/timestamps`. |
+| `show-info-bar` | boolean | `true` | — | Show the single-line info bar below the status bar (model, approval mode, todo progress, running subagents, turn time); toggled and persisted by `/infobar`. Set to `false` to hide it. |
+| `show-todo-pane` | boolean | unset | — | Unset: the todos side pane starts closed and opens by itself the first time todos are created. `true`: it starts open. `false`: it stays closed and never opens by itself. It stays closed on terminals narrower than 85 columns; `/todos` toggles it during a session. |
 
 ### Context compaction
 
@@ -194,6 +238,15 @@ Each element of the `models` array is an object:
 * `url` (string, required) — OpenAI-compatible base URL.
 * `key` (string, required, may be `""`) — API key; local servers need none.
 * `model` (string, required) — the model name the provider serves.
+* `context-size-tokens` (number, optional, default `0` = unknown) — declares
+  the model's context window in tokens for backends that never advertise it.
+  llama.cpp is auto-discovered (the `/props` and `/v1/models` probes read
+  `n_ctx`); generic OpenAI-compatible providers and truncating local gateways
+  return nothing, which leaves the context size unknown and the predictive
+  compaction heuristic dark. Set this to the model's real window (e.g.
+  `32768`) and late behaves as if the backend had advertised it: the
+  declared value OVERRIDES discovery (a probe result never clobbers it) and
+  also back-fills when discovery finds nothing. Values `<= 0` are ignored.
 * `jev-autocompact-percent` (number 1-100, optional, default = the global
   `jev-autocompact-percent`) — per-model override of the auto-compaction
   trigger: different models have different context sizes, so the percentage
@@ -204,9 +257,9 @@ Each element of the `models` array is an object:
   models[] key walk covers key names, not value ranges).
 
 Unknown keys inside an entry are a fatal located error (see
-[How values are parsed and validated](#how-values-are-parsed-and-validated)) —
-the same rule the decoder cannot apply at the top level, enforced where the
-typed decode would silently drop a hand-edited typo.
+[Strict parsing](#strict-parsing)) — the rule the decoder cannot apply at the
+top level, enforced where the typed decode would silently drop a hand-edited
+typo.
 
 ### `agent_models` values
 
@@ -218,7 +271,22 @@ model name.
 ### `enabled_tools` entries
 
 Keys are tool names, values booleans. Defaults (all `true`): `read_file`,
-`write_file`, `target_edit`, `spawn_subagent`, `bash`, `search_content`,
+`write_file`, `target_edit`, `spawn_subagent`, `spawn_subagents` (legacy alias `batch_spawn_subagents` also disables it when `false`), `bash`, `search_content`,
 `find_files`, `create_todos`, `list_todos`, `finish_todo`. Missing entries are
 merged from the defaults on load. When `compaction-mode` is `enabled`, the
 `expand` tool is additionally registered so elided originals stay retrievable.
+
+### `enabled_external_tools` entries
+
+Keys are tool names (sanitized to `[A-Za-z0-9_-]` at registration). Each value is one of two forms:
+
+* `"gofmt"` (string) — the executable path, or a bare name resolved via `PATH`.
+* `{"path": "./scripts/lint", "description": "Runs the project linter."}` (object) — `path` (string) as in the string form; `description` (string, optional) is shown to the model instead of the auto-generated `Execute the external binary ...` line, so the model knows what the tool does and which arguments it takes.
+
+## Internal fields
+
+The `Config` struct also carries fields with the `json:"-"` tag (e.g. the
+degraded-load marker): they are never serialized and are **not** config.json
+keys — using them as one is a no-op at load (unknown top-level keys are
+ignored; unknown keys inside a `models[]` entry are fatal, see
+[Strict parsing](#strict-parsing)).

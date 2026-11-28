@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
-
-	"late/internal/client"
 )
 
 // DiagnosticMsg carries mid-session diagnostics (hook timeouts, hook stderr,
@@ -120,9 +118,9 @@ func TestStaleTickDoesNotClearNewerDiagnosticToast(t *testing.T) {
 }
 
 // TestToastMsgReplacesDiagnosticToastWithoutStaleClear pins the same
-// guarantee across toast KINDS: the 8s 413-guidance ToastMsg can land while a
-// 6s diagnostic toast is alive, and the diagnostic's stale tick must not
-// truncate the guidance toast.
+// guarantee across toast KINDS: a long-lived ToastMsg can land while a 6s
+// diagnostic toast is alive, and the diagnostic's stale tick must not
+// truncate it.
 func TestToastMsgReplacesDiagnosticToastWithoutStaleClear(t *testing.T) {
 	m := NewModel(&mockOrchestrator{}, nil, nil)
 	m.SetSize(120, 30)
@@ -130,18 +128,19 @@ func TestToastMsgReplacesDiagnosticToastWithoutStaleClear(t *testing.T) {
 	updated, _ := m.Update(DiagnosticMsg{Text: "hook timed out"})
 	m = updated.(Model)
 
-	// 413 guidance arrives while the diagnostic toast is alive.
-	guidance := ToastMsg{Text: client.PayloadTooLargeGuidance, Warning: true, Duration: 8 * time.Second}
+	// A long-lived guidance toast arrives while the diagnostic toast is
+	// alive (e.g. a long guidance message that stays up for 8s).
+	guidance := ToastMsg{Text: "long-lived guidance toast", Warning: true, Duration: 8 * time.Second}
 	updated, _ = m.Update(guidance)
 	m = updated.(Model)
-	if m.ToastMessage != client.PayloadTooLargeGuidance {
-		t.Fatalf("ToastMessage = %q, want the 413 guidance", m.ToastMessage)
+	if m.ToastMessage != "long-lived guidance toast" {
+		t.Fatalf("ToastMessage = %q, want the guidance toast", m.ToastMessage)
 	}
 
 	// The diagnostic toast's stale 6s tick must not clear the guidance.
 	updated, _ = m.Update(clearToastMsg{})
 	m = updated.(Model)
-	if m.ToastMessage != client.PayloadTooLargeGuidance {
-		t.Fatalf("stale diagnostic tick truncated the 413 guidance toast: got %q", m.ToastMessage)
+	if m.ToastMessage != "long-lived guidance toast" {
+		t.Fatalf("stale diagnostic tick truncated the guidance toast: got %q", m.ToastMessage)
 	}
 }

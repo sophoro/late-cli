@@ -31,8 +31,10 @@ func NewReadFileTool() *ReadFileTool {
 	}
 }
 
-func (t *ReadFileTool) Name() string        { return "read_file" }
-func (t *ReadFileTool) Description() string { return "Read the content of a file" }
+func (t *ReadFileTool) Name() string { return "read_file" }
+func (t *ReadFileTool) Description() string {
+	return "Read the content of a file. Output lines use '<line_number>|<content>' with no extra space after '|'; everything after '|' is exact file content."
+}
 func (t *ReadFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
@@ -98,7 +100,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 
 	var sb strings.Builder
 	for _, l := range result {
-		lineStr := fmt.Sprintf("%d | %s\n", l.lineNum, l.content)
+		lineStr := fmt.Sprintf("%d|%s\n", l.lineNum, l.content)
 		if sb.Len()+len(lineStr) > maxReadFileChars {
 			sb.WriteString("... (output truncated)")
 			break
@@ -249,8 +251,10 @@ func (t *ShellTool) ValidateBashCommand(command string, cwd string) error {
 		if gateLevel == "enforce" {
 			return fmt.Errorf("bash refused: `%s` detected. Use the native `search_content` (for text inside files) or `find_files` (for finding files/directories) tools instead — they respect .gitignore, permission gates, and apply output caps.", extractCommand(command))
 		}
-		// "warn" level: log but allow through
-		fmt.Fprintf(os.Stderr, "[WARN] Consider using search_content or find_files instead of bash %s\n", extractCommand(command))
+		// "warn" level: log but allow through — routed through the
+		// diagnostics sink so a TUI session gets a toast instead of raw
+		// stderr painting over the alt-screen (see tool.SetDiagnostics).
+		reportf("[WARN] Consider using search_content or find_files instead of bash %s\n", extractCommand(command))
 	}
 
 	blocked, err, _ := t.analyzeBashCommand(command, cwd)
@@ -282,7 +286,7 @@ func (t *ShellTool) WrapError(ctx context.Context, err error) error {
 	if strings.Contains(strings.ToLower(orchestratorID), "coder") {
 		errorMsg = fmt.Sprintf("Do not use %s commands like `cat > file` or `echo > file` to write files. Use the native `write_file` or `target_edit` tools instead. %s", shellDisplayName(), err.Error())
 	} else {
-		errorMsg = fmt.Sprintf("You are an architect/planner agent. You cannot write files. To modify files, you must spawn a coder subagent using `spawn_subagent` tool. %s", err.Error())
+		errorMsg = fmt.Sprintf("You are an architect/planner agent. You cannot write files. To modify files, you must delegate to a coder subagent. %s", err.Error())
 	}
 
 	return fmt.Errorf("%s", errorMsg)
@@ -305,7 +309,10 @@ const maxReadFileChars = 32768
 const maxBashOutputChars = 32768
 
 // ShellTool executes host-native shell commands with security restrictions.
-type ShellTool struct{}
+type ShellTool struct {
+	HasWriteTools bool
+	Role          string
+}
 
 func shellDisplayName() string {
 	if runtime.GOOS == "windows" {
@@ -314,9 +321,36 @@ func shellDisplayName() string {
 	return "bash"
 }
 
+func allowedRedirectNote() string {
+	if runtime.GOOS == "windows" {
+		return "'2>&1' is allowed"
+	}
+	return "'2>&1' and '/dev/null' are allowed"
+}
+
 func (t ShellTool) Name() string { return "bash" }
 func (t ShellTool) Description() string {
-	return fmt.Sprintf("Execute a %s command.", shellDisplayName())
+	base := fmt.Sprintf(
+		"Execute a %s command (e.g., builds, tests, git, CLI tools). Do not use 'cd' — set the 'cwd' parameter instead. Do not use grep/rg/find — use search_content or find_files instead. ",
+		shellDisplayName(),
+	)
+	if t.HasWriteTools {
+		return base + fmt.Sprintf(
+			"Do not redirect output to files ('>'/'>>') — use write_file or target_edit instead (%s).",
+			allowedRedirectNote(),
+		)
+	}
+	if role := strings.TrimSpace(t.Role); role != "" {
+		return base + fmt.Sprintf(
+			"Do not write or redirect output to files ('>'/'>>') — file writes are forbidden in your current role as %s (%s).",
+			role,
+			allowedRedirectNote(),
+		)
+	}
+	return base + fmt.Sprintf(
+		"Do not write or redirect output to files ('>'/'>>') — file writes are forbidden in your current role (%s).",
+		allowedRedirectNote(),
+	)
 }
 func (t ShellTool) Parameters() json.RawMessage {
 	return json.RawMessage(fmt.Sprintf(`{
@@ -385,26 +419,8 @@ func (t ShellTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 		return "(binary output detected)", nil
 	}
 
-	outputStr := string(output)
-	truncated := false
-
-	// Limit by characters first
-	if len(outputStr) > maxBashOutputChars {
-		outputStr = outputStr[:maxBashOutputChars]
-		truncated = true
-	}
-
-	// Limit output to prevent memory exhaustion
-	lines := strings.Split(outputStr, "\n")
-	if len(lines) > maxBashOutputLines {
-		lines = lines[:maxBashOutputLines]
-		truncated = true
-	}
-
-	finalOutput := strings.Join(lines, "\n")
-	if truncated {
-		finalOutput += "\n... (output truncated)"
-	}
+	// Apply the shared output limits: character cap, line cap, truncation suffix.
+	finalOutput := limit_tool_output(output)
 
 	if err != nil {
 		sandwich := ""

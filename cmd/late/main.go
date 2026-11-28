@@ -107,6 +107,17 @@ func main() {
 		}
 	}
 	maxStreamRetries := flag.Int("max-stream-retries", maxStreamRetriesDefault, "Retries for LLM stream errors with backoff; 0 disables. Env: LATE_MAX_STREAM_RETRIES")
+	// LATE_LOOP_THRESHOLD optionally overrides the default loop-detection
+	// threshold; an explicit -loop-threshold flag wins over it.
+	loopThresholdDefault := executor.DefaultLoopThreshold
+	if v := os.Getenv("LATE_LOOP_THRESHOLD"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil {
+			loopThresholdDefault = parsed
+		} else {
+			fmt.Fprintf(os.Stderr, "Warning: ignoring invalid LATE_LOOP_THRESHOLD %q: %v\n", v, err)
+		}
+	}
+	loopThreshold := flag.Int("loop-threshold", loopThresholdDefault, "Warn, then stop, after this many identical tool-call turns in a row; 0 disables. Env: LATE_LOOP_THRESHOLD")
 	saveSubagentHistoriesReq := flag.Bool("save-subagent-histories", false, "Persist subagent histories to disk (overrides session and config).")
 	enableSqzReq := flag.Bool("enable-sqz", false, "Compress bash tool output with the external 'sqz' binary if available.")
 	appendSystemPromptReq := flag.String("append-system-prompt", "", "Append this text to the final system prompt.")
@@ -131,6 +142,7 @@ func main() {
 	compactionThresholdReq := flag.Float64("compaction-threshold", compaction.DefaultRelocationThreshold, "Score (0-1] below which tool-output segments are elided when -compaction-mode=enabled. Overrides config.json compaction-threshold; default 0.35.")
 	replayShadowReq := flag.String("replay-shadow", "", "Replay the default shadow log at the given comma-separated thresholds (e.g. 0.10,0.35,0.50): print the kept/relocated/tokens-saved/still-missed table plus the false-negative rate, then exit. Read-only; the TUI does not start.")
 	checkCompactionReq := flag.Bool("check-compaction", false, "Run the compaction preflight against the resolved System One backend — real requests checking (1) decisions answers and parse, (2) the gate relocates something from a real tool output, (3) a pointer expands back byte for byte — print the per-stage report and exit (0 pass, 1 fail; the TUI does not start). Pairs with -compaction-mode. With config.json compaction-backend \"offline\" the same three stages run against the deterministic local scripted scorer: no key, no network.")
+	maxAsyncSubagentsReq := flag.Int("max-async-subagents", 0, "Maximum number of concurrent subagents (default: 1, or from config)")
 
 	flag.Usage = func() {
 		writeHelp(os.Stderr, flag.CommandLine)
@@ -140,7 +152,9 @@ func main() {
 	tool.SetSqzEnabled(*enableSqzReq)
 
 	if *versionReq {
-		fmt.Printf("late %s\n", common.Version)
+		// Full one-line build identity: version + stamped commit/build
+		// date, degrading to the bare dev banner for a plain `go build`.
+		fmt.Println(common.VersionDisplay())
 		return
 	}
 
@@ -244,6 +258,20 @@ func main() {
 		}
 	}
 
+	// Load App configuration. A load error means the run proceeds with
+	// degraded defaults (LoadConfig already wraps the error with the exact
+	// config path); keep the message so the TUI status bar can surface it
+	// before backend discovery reports.
+	appConfig, err := appconfig.LoadConfig()
+	configLoadWarning := initialBootstrapStatus(err)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Failed to load app config: %v\n", err)
+	}
+	maxAsyncSubagents := appconfig.ResolveMaxAsyncSubagents(appConfig, *maxAsyncSubagentsReq)
+	// spawn_subagents replaces spawn_subagent when more than one subagent may run at once.
+	batchSpawnEnabled := *enableSubagentsReq && maxAsyncSubagents > 1 &&
+		appConfig != nil && appConfig.BatchSubagentsEnabled()
+
 	// Plugin command handler — dispatches before TUI startup
 	var pluginManager *plugin.PluginManager
 	cwd, _ := os.Getwd()
@@ -284,8 +312,13 @@ func main() {
 		systemPrompt = envPrompt
 	} else {
 		content, _ := assets.PromptsFS.ReadFile("prompts/instruction-orchestrator.md")
-		systemPrompt = string(content)
+		systemPrompt = common.ApplyOptionalSection(string(content), "batch", batchSpawnEnabled)
+		systemPrompt = common.ApplyOptionalSection(systemPrompt, "single", !batchSpawnEnabled)
 	}
+
+	systemPrompt = common.ReplacePlaceholders(systemPrompt, map[string]string{
+		"${{MAX_ASYNC_SUBAGENTS}}": fmt.Sprintf("%d", maxAsyncSubagents),
+	})
 
 	if *injectCWDReq {
 		cwd, err := os.Getwd()
@@ -407,11 +440,6 @@ func main() {
 			}
 		}
 	}
-	// Load App configuration
-	appConfig, err := appconfig.LoadConfig()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Failed to load app config: %v\n", err)
-	}
 	// Surface an invalid compaction-threshold-percent the same way the
 	// invalid permission-mode is reported: warn once and use the default.
 	if _, compactionWarning := appconfig.ResolveCompactionThreshold(appConfig); compactionWarning != "" {
@@ -428,10 +456,19 @@ func main() {
 	for _, modelWarning := range appConfig.AutocompactWarnings() {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", modelWarning)
 	}
+
 	enabledTools := make(map[string]bool)
 	if appConfig != nil {
 		for toolName, enabled := range appConfig.EnabledTools {
 			enabledTools[toolName] = enabled
+		}
+	}
+	enabledExternalTools := make(map[string]common.ExternalTool)
+	if appConfig != nil {
+		for name, externalTool := range appConfig.EnabledExternalTools {
+			if strings.TrimSpace(name) != "" && strings.TrimSpace(externalTool.Path) != "" {
+				enabledExternalTools[name] = externalTool
+			}
 		}
 	}
 
@@ -500,6 +537,12 @@ func main() {
 	}
 	resolvedSubagentConfig := appconfig.ResolveSubagentSettings(appConfig, resolvedOpenAIConfig)
 
+	// Resolve the todos side pane: closed until the first todos are created
+	// (then it opens by itself), unless config.json "show-todo-pane" says
+	// otherwise. Width handling happens in the TUI (see model.ShowTodoPane).
+	showTodoPane := appConfig.ResolveShowTodoPane()
+	autoOpenTodoPane := appConfig.AutoOpenTodoPane()
+
 	// Validate --suppress-thinking-words: only allowed in homogeneous setups
 	if err := validateSuppressThinkingWords(*suppressThinkingWordsReq, resolvedClientConfig.Model, resolvedSubagentConfig.Model, appConfig); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: --suppress-thinking-words is currently only supported when orchestrator and subagents use the same model: %v\n", err)
@@ -507,6 +550,24 @@ func main() {
 	}
 
 	c := client.NewClient(resolvedClientConfig)
+	// An explicit context-size-tokens declaration wins over discovery: it is
+	// applied BEFORE any request (and before DiscoverBackend can run) and
+	// the client never lets a probe result clobber it. Without it the
+	// context size stays -1 for providers that never advertise their window,
+	// and the predictive compaction heuristic stays dark. Declared on the
+	// root client; the subagent client below mirrors its own routed entry.
+	if appConfig != nil {
+		if setting, ok := appConfig.GetModelForAgent("orchestrator"); ok {
+			if ctxSize, ok := setting.ContextSizeOverride(); ok {
+				c.SetContextSize(ctxSize)
+			}
+		} else if appConfig.ContextSizeTokens > 0 {
+			// Single-model setups have no agent_models entry: the top-level
+			// declaration still reaches the client instead of being silently
+			// dropped.
+			c.SetContextSize(appConfig.ContextSizeTokens)
+		}
+	}
 
 	// Initialize Subagent Client
 	subagentClient := c
@@ -522,6 +583,18 @@ func main() {
 			LogitBias:    explicitSubagentLogitBias,
 			AppVersion:   common.Version,
 		})
+		if appConfig != nil {
+			if setting, ok := appConfig.GetModelForAgent("subagent"); ok {
+				if ctxSize, ok := setting.ContextSizeOverride(); ok {
+					subagentClient.SetContextSize(ctxSize)
+				}
+			} else if appConfig.ContextSizeTokens > 0 {
+				// Same single-model fallback as the root client: the
+				// subagent shares the declared window unless it has its
+				// own routed entry.
+				subagentClient.SetContextSize(appConfig.ContextSizeTokens)
+			}
+		}
 	}
 
 	// Flag overrides
@@ -555,7 +628,8 @@ func main() {
 	} else {
 		sess.SetSubagentMetadata(0, &saveSubagentHistories)
 	}
-	executor.RegisterTools(sess.Registry, mainTools)
+	executor.RegisterTools(sess.Registry, mainTools, "Orchestrator")
+	executor.RegisterExternalTools(sess.Registry, enabledExternalTools)
 
 	// Register MCP tools into the session registry.
 	// MCP tool names are now namespaced as "{server}__{tool}" (sanitized —
@@ -856,6 +930,26 @@ func main() {
 
 	// Create root orchestrator
 	// We'll add middlewares later once the program is started
+	// Context-exhaustion safeguard (Phase B): install the executor's
+	// programmatic compaction hook so a stream request the provider rejects
+	// (or truncates) for context exhaustion is recovered in-process — the
+	// executor compacts the ROOT session's history and retries the request,
+	// instead of surfacing the deterministic failure to the user.
+	//
+	// Upstream main has no history-compaction pipeline yet (see the
+	// compaction PR): there is nothing here that can shrink history, so the
+	// hook is installed as a typed failure. The executor's detection, the
+	// no-retry-waste classification, the finish_reason=length discriminator,
+	// and the guidance surface are all live; only the automatic SHRINK is
+	// inert, and the surfaced error says exactly why ("auto-compaction
+	// unavailable") instead of a bare failure. The compaction PR replaces
+	// this closure with one wrapping the history runner (mutating mode
+	// only), and recovery starts working with no executor change.
+	// Process-wide like every executor hook (root + subagents share it).
+	executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
+		return executor.CompactionReport{}, executor.ErrCompactionUnavailable
+	})
+
 	rootAgent := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess, nil, 0)
 
 	model := tui.NewModel(rootAgent, renderer, appConfig)
@@ -922,8 +1016,27 @@ func main() {
 			// expand tool's id space.
 			compactionStore = compaction.NewStore()
 		}
-		model.Compactor = historyCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
+		historyRunner := historyCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
 			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate)
+		model.Compactor = historyRunner
+		// Upstream's context-exhaustion safeguard (internal/executor/
+		// context_guard.go) expects the compaction port to install its
+		// history runner here so the executor can compact-and-retry once
+		// when a provider response names the token limit (or a turn ends
+		// with finish_reason=length). The executor-local CompactionReport
+		// mirrors the session's; a shadow-mode run reports ShadowOnly so
+		// the guard knows nothing was actually freed and surfaces the
+		// guidance instead of retry-storming. This is the token-level
+		// companion of the byte-level 413 one-shot below (which only fires
+		// for a bare 413 whose body does not name the limit).
+		executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
+			report, err := historyRunner(ctx)
+			return executor.CompactionReport{
+				TokensSaved:       report.TokensSaved,
+				MessagesCompacted: report.MessagesCompacted,
+				ShadowOnly:        report.ShadowOnly,
+			}, err
+		})
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
 		// compaction can actually shrink history: mode "enabled" (after the
 		// shadow fallback above, which downgrades to shadow when the
@@ -1011,7 +1124,18 @@ func main() {
 		model.SubagentInfo = resolvedSubagentConfig.Model
 	}
 	model.ShowCWD = *showCWDReq
+	// Set ShowTodoPane BEFORE the SetSize calls below: SetSize -> updateLayout
+	// reserves the side-pane width for terminals >= 85 cols and silently
+	// closes the pane again below that threshold — the same guard as the
+	// /todos command, without a startup toast. Users on narrow terminals
+	// can open it with /todos later, which shows the standard toast. If the
+	// size cannot be detected here, the initial WindowSizeMsg runs the same
+	// updateLayout path.
+	model.ShowTodoPane = showTodoPane
+	model.TodoPaneAuto = autoOpenTodoPane
 	model.LazyHistory = true
+
+	model.PermissionMode = permissionMode
 
 	pOpts := []tea.ProgramOption{
 		tea.WithFPS(tui.FrameRate),
@@ -1024,18 +1148,27 @@ func main() {
 		pOpts = append(pOpts, tea.WithWindowSize(w, h))
 	}
 
-	model.BootstrapStatus = "Starting..."
+	// A degraded app config surfaces as the initial status-bar text so the
+	// user sees it on the first paint; the async BootstrapStatusMsg traffic
+	// below replaces it as soon as backend discovery reports. "Starting..."
+	// only applies to a clean config load.
+	if configLoadWarning != "" {
+		model.BootstrapStatus = configLoadWarning
+	} else {
+		model.BootstrapStatus = "Starting..."
+	}
 	p := tea.NewProgram(model, pOpts...)
 
-	// diag is the mid-session diagnostics sink: compaction's mid-session
-	// warnings — the pipeline's one-time auth-poison note and the retrieval-
-	// skip notice — are delivered to the live TUI as DiagnosticMsg warning
-	// toasts instead of raw fmt.Fprintf(os.Stderr, ...) writes, which paint
-	// text over the alt-screen (duplicated footer rows, displaced agent-name
-	// line). The trailing newline the stderr formatting carries is trimmed
-	// here so the toast text is clean. Sources without a sink installed
-	// (CLI flows, pre-TUI bootstrap) still fall back to os.Stderr. Every
-	// diagnostic is ALSO appended to the durable critical-error log
+	// diag is the mid-session diagnostics sink: hook timeouts/errors, hook
+	// stderr, dropped-progress-event notices, and the compaction pipeline's
+	// one-time warnings (the auth-poison note, the retrieval-skip notice)
+	// are delivered to the live TUI as DiagnosticMsg warning toasts instead
+	// of raw fmt.Fprintf(os.Stderr, ...) writes, which paint text over the
+	// alt-screen (duplicated footer rows, displaced agent-name line). The
+	// trailing newline the stderr formatting carries is trimmed here so the
+	// toast text is clean. Sources without a sink installed (CLI flows,
+	// pre-TUI bootstrap) still fall back to os.Stderr. Every diagnostic is
+	// ALSO appended to the durable critical-error log
 	// (~/.local/share/late/late-errors.log): a toast disappears with the
 	// terminal, the file does not — best-effort, never fails the caller.
 	diag := func(msg string) {
@@ -1065,6 +1198,18 @@ func main() {
 	go func() {
 		// Set messenger first
 		p.Send(tui.SetMessengerMsg{Messenger: p})
+
+		// Install the diagnostics sink now that the program is live: every
+		// mid-session diagnostic source reports through the TUI instead of
+		// raw stderr (see diag above). Subagent orchestrators are separate
+		// instances created per spawn — the runner below installs the same
+		// sink on each child.
+		if pluginManager != nil {
+			pluginManager.SetDiagnostics(diag)
+		}
+		rootAgent.SetDiagnostics(diag)
+		tool.SetDiagnostics(diag)
+
 		if resumedSessionTitle != "" {
 			p.Send(tui.BootstrapStatusMsg{
 				Text:   resumedSessionTitle,
@@ -1079,6 +1224,7 @@ func main() {
 			ctx = context.WithValue(ctx, common.SkipConfirmationKey, true)
 		}
 		ctx = context.WithValue(ctx, common.MaxStreamRetriesKey, *maxStreamRetries)
+		ctx = context.WithValue(ctx, common.LoopThresholdKey, *loopThreshold)
 		rootAgent.SetContext(ctx)
 
 		// Set middlewares (see buildMiddlewares for ordering rationale).
@@ -1089,7 +1235,7 @@ func main() {
 
 		// Wait only in this background goroutine: the TUI remains usable while
 		// connections and discovery finish, but --prompt needs their results.
-		runBootstrap(p, mcpClient, config, c, subagentClient, sess, enabledTools, pluginManager, toolSync, *suppressThinkingWordsReq, explicitUserLogitBias, explicitSubagentLogitBias)
+		runBootstrap(p, mcpClient, config, c, subagentClient, sess, enabledTools, pluginManager, toolSync, *suppressThinkingWordsReq, explicitUserLogitBias, explicitSubagentLogitBias, configLoadWarning)
 
 		if *promptReq != "" {
 			p.Send(tui.StartPromptMsg(*promptReq))
@@ -1168,6 +1314,12 @@ func main() {
 					bo.SetRetrievalHook(retrievalHookFor(bo.Session()))
 				}
 			}
+			// Diagnostics sink: the child is its own BaseOrchestrator
+			// instance, so without this its mid-session diagnostics would
+			// fall back to raw os.Stderr and paint text over the alt-screen.
+			if bo, ok := child.(*orchestrator.BaseOrchestrator); ok {
+				bo.SetDiagnostics(diag)
+			}
 
 			res, err := child.Execute("")
 			if err != nil {
@@ -1181,9 +1333,16 @@ func main() {
 			return fmt.Sprintf("The subagent successfully completed its task. Final result:\n\n%s", res), nil
 		}
 
-		sess.Registry.Register(tool.SpawnSubagentTool{
-			Runner: runner,
-		})
+		if batchSpawnEnabled {
+			sess.Registry.Register(tool.SpawnSubagentsTool{
+				Runner:        runner,
+				MaxConcurrent: maxAsyncSubagents,
+			})
+		} else {
+			sess.Registry.Register(tool.SpawnSubagentTool{
+				Runner: runner,
+			})
+		}
 	}
 
 	if _, err := p.Run(); err != nil {
@@ -1433,6 +1592,18 @@ func deriveEffectiveSessionID(historyPath string) string {
 	}
 	return id
 }
+
+// initialBootstrapStatus decides what the TUI status bar shows before the
+// async backend-discovery messages arrive. A failed app-config load returns
+// the "config error: ..." warning (the error already names the exact config
+// path); a clean load returns "" so the caller falls back to "Starting...".
+func initialBootstrapStatus(loadErr error) string {
+	if loadErr != nil {
+		return fmt.Sprintf("config error: %v", loadErr)
+	}
+	return ""
+}
+
 func newModelClient(ctx context.Context, setting appconfig.ModelSetting, enableImages bool, logitBias map[string]int) *client.Client {
 	c := client.NewClient(client.Config{
 		BaseURL:      setting.URL,
@@ -1442,6 +1613,14 @@ func newModelClient(ctx context.Context, setting appconfig.ModelSetting, enableI
 		LogitBias:    logitBias,
 		AppVersion:   common.Version,
 	})
+	// An explicit context-size-tokens declaration must be applied BEFORE
+	// DiscoverBackend: the setter marks the value explicit, so discovery
+	// still identifies the backend but never overwrites the declared
+	// window. Applied after the (harmless) constructor either way — the
+	// guard inside DiscoverBackend makes the ordering race-free.
+	if ctxSize, ok := setting.ContextSizeOverride(); ok {
+		c.SetContextSize(ctxSize)
+	}
 	c.DiscoverBackend(ctx)
 	return c
 }
@@ -1934,7 +2113,7 @@ func ForwardOrchestratorEvents(p *tea.Program, o common.Orchestrator) {
 // runBootstrap runs startup work (MCP connections and LLM backend discovery)
 // concurrently in the background so the TUI renders immediately. It streams live
 // animated status updates into the UI and completes when all tasks finish.
-func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, c *client.Client, subagentClient *client.Client, sess *session.Session, enabledTools map[string]bool, pluginManager *plugin.PluginManager, toolSync *pluginToolSync, suppressThinkingWords bool, explicitUserLogitBias, explicitSubagentLogitBias map[string]int) {
+func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, c *client.Client, subagentClient *client.Client, sess *session.Session, enabledTools map[string]bool, pluginManager *plugin.PluginManager, toolSync *pluginToolSync, suppressThinkingWords bool, explicitUserLogitBias, explicitSubagentLogitBias map[string]int, configLoadWarning string) {
 	var (
 		wg             sync.WaitGroup
 		mu             sync.Mutex
@@ -2103,11 +2282,26 @@ func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, 
 		summary = strings.Join(parts, " • ")
 	}
 
-	sendMsg(tui.BootstrapStatusMsg{
+	sendMsg(finalBootstrapStatus(summary, warn, configLoadWarning, logitBiasToast))
+}
+
+func finalBootstrapStatus(summary string, warn bool, configLoadWarning string, logitBiasToast *tui.ToastMsg) tui.BootstrapStatusMsg {
+	nextToast := logitBiasToast
+	if configLoadWarning != "" {
+		nextToast = &tui.ToastMsg{
+			Text:     configLoadWarning,
+			Warning:  true,
+			Duration: 10 * time.Second,
+		}
+		if logitBiasToast != nil {
+			nextToast.Text += " • " + logitBiasToast.Text
+		}
+	}
+	return tui.BootstrapStatusMsg{
 		Text:        summary,
 		Warning:     warn,
 		Active:      false,
 		RefreshView: true,
-		NextToast:   logitBiasToast,
-	})
+		NextToast:   nextToast,
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/session"
+	"late/internal/tool"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -412,5 +413,55 @@ func TestRunLoop_PreCancelledContextDoesNotInvokeStartTurn(t *testing.T) {
 	}
 	if startTurnCalled {
 		t.Fatal("onStartTurn was invoked despite cancelled context")
+	}
+}
+
+func TestStreamAccumulatorKeepsLatestTimingsAndProgress(t *testing.T) {
+	var acc StreamAccumulator
+	acc.Append(common.StreamResult{Progress: &client.PromptProgress{Total: 100, Processed: 40}})
+	acc.Append(common.StreamResult{Content: "a"}) // carries neither: must not erase what we know
+	if acc.Progress == nil || acc.Progress.Processed != 40 {
+		t.Fatalf("progress = %+v", acc.Progress)
+	}
+	acc.Append(common.StreamResult{Content: "b", Timings: client.Timings{PredictedPerSecond: 42}})
+	acc.Append(common.StreamResult{Content: "c"})
+	if acc.Timings.PredictedPerSecond != 42 {
+		t.Errorf("timings = %+v", acc.Timings)
+	}
+
+	acc.Reset()
+	if acc.Progress != nil || acc.Timings != (client.Timings{}) {
+		t.Errorf("Reset must clear speed data: %+v %+v", acc.Progress, acc.Timings)
+	}
+}
+
+func TestRegisterTools_ShellToolCapabilities(t *testing.T) {
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:0"})
+	histPath := filepath.Join(t.TempDir(), "history.json")
+
+	sessOrch := session.New(c, histPath, nil, "", false)
+	RegisterTools(sessOrch.Registry, map[string]bool{"bash": true}, "Orchestrator")
+	orchBash, ok := sessOrch.Registry.Get("bash").(*tool.ShellTool)
+	if !ok {
+		t.Fatalf("expected *tool.ShellTool registered for Orchestrator, got %T", sessOrch.Registry.Get("bash"))
+	}
+	if orchBash.HasWriteTools {
+		t.Error("expected HasWriteTools == false for Orchestrator")
+	}
+	if orchBash.Role != "Orchestrator" {
+		t.Errorf("expected Role == %q, got %q", "Orchestrator", orchBash.Role)
+	}
+
+	sessCoder := session.New(c, histPath, nil, "", false)
+	RegisterTools(sessCoder.Registry, map[string]bool{"bash": true, "write_file": true}, "Coder")
+	coderBash, ok := sessCoder.Registry.Get("bash").(*tool.ShellTool)
+	if !ok {
+		t.Fatalf("expected *tool.ShellTool registered for Coder, got %T", sessCoder.Registry.Get("bash"))
+	}
+	if !coderBash.HasWriteTools {
+		t.Error("expected HasWriteTools == true for Coder")
+	}
+	if coderBash.Role != "Coder" {
+		t.Errorf("expected Role == %q, got %q", "Coder", coderBash.Role)
 	}
 }

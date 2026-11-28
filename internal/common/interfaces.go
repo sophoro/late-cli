@@ -57,6 +57,11 @@ type ContentEvent struct {
 	ToolCalls        []client.ToolCall
 	Usage            client.Usage
 	Completed        bool // Assistant message has been saved to history.
+
+	// Timings and Progress are the latest speed numbers the server reported
+	// for this stream (llama.cpp); zero / nil when the backend sends none.
+	Timings  client.Timings
+	Progress *client.PromptProgress
 }
 
 func (e ContentEvent) OrchestratorID() string { return e.ID }
@@ -137,6 +142,7 @@ const (
 	ToolApprovalKey      contextKey = "tool_approval"
 	MaxStreamRetriesKey  contextKey = "max_stream_retries"
 	MaxBadBodyRetriesKey contextKey = "max_bad_body_retries"
+	LoopThresholdKey     contextKey = "loop_threshold"
 )
 
 // MainAgentID is the orchestrator ID of the root/main agent.

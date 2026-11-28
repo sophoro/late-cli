@@ -27,7 +27,7 @@ Late 将规划与执行分离：**主编排器（Lead Orchestrator）**仅保留
   - 不能直接编辑文件（在物理层面上未注册 `write_file` 和 `target_edit` 工具）。
   - 拦截破坏性的 shell 操作（包括输出重定向 `>`）。
   - 被要求不得直接进行大范围的代码库扫描；将探索发现的任务委托给研究员（Researcher）。
-- **子智能体调度：** 通过 `spawn_subagent` 将原子化的实现步骤分发给专门的工作智能体。
+- **子智能体调度：** 通过 `spawn_subagent`（顺序执行），或在 `max_async_subagents` 大于 1 时由 `spawn_subagents` 替代（支持传入单个顺序任务或多个并发任务），将原子化的实现步骤分发给专门的工作智能体。
 
 ### 研究员 (Researcher)
 - **角色：** 只读的代码库探索者和代码上下文研究员。
@@ -48,10 +48,10 @@ Late 将规划与执行分离：**主编排器（Lead Orchestrator）**仅保留
 ## 执行流程
 
 1. **用户请求：** 用户提交功能请求、重构或错误修复。
-2. **上下文探索（可选）：** 对于非简单的任务，编排器会调用 `spawn_subagent`（类型：`researcher`）来检查代码库并报告约束条件、相关文件和代码模式。
+2. **上下文探索（可选）：** 对于非简单的任务，编排器会调用 `spawn_subagent`（`max_async_subagents > 1` 时为 `spawn_subagents`，类型：`researcher`）来检查代码库并报告约束条件、相关文件和代码模式。
 3. **计划制定：** 编排器综合调查结果，并通过 `write_implementation_plan` 将正式的计划写入 `./implementation_plan.md`。
 4. **里程碑追踪：** 编排器使用 `create_todos` 注册原子化的阶段任务。
-5. **工作委托：** （获得批准后）编排器调用 `spawn_subagent`（类型：`coder`）来执行单个原子步骤。
+5. **工作委托：** （获得批准后）编排器调用 `spawn_subagent`（类型：`coder`）来执行单个原子步骤，或在 `max_async_subagents > 1` 时使用 `spawn_subagents`（单条目用于顺序步骤，多条目用于并发执行互不依赖的独立步骤）。
 6. **隔离执行：** 程序员在私有上下文中检查指定文件、应用修改并运行验证命令。
 7. **结构化交接：** 程序员返回所做更改、测试结果或阻塞问题的结构化摘要。其临时上下文随后被销毁。
 8. **验证与推进：** 编排器评估结果，通过 `finish_todo` 将任务标记为完成，然后继续下一步。
@@ -74,7 +74,7 @@ Late 将规划与执行分离：**主编排器（Lead Orchestrator）**仅保留
 
 - **物理工具命名空间裁剪：**
   - 写入工具（`write_file`、`target_edit`）不会注册在编排器的工具注册表中。
-  - 在构建子智能体注册表时，规划和委托工具（`spawn_subagent`、`write_implementation_plan`、`create_todos`、`list_todos`、`finish_todo`）会被省略。
+  - 在构建子智能体注册表时，规划和委托工具（`spawn_subagent`、`spawn_subagents`、`batch_spawn_subagents`、`write_implementation_plan`、`create_todos`、`list_todos`、`finish_todo`）会被省略。
 - **Shell 级别的强制执行：**
   - Shell 命令会经过 AST 和策略引擎的处理。阻止 Shell 输出重定向（`>`），以防止编排器通过 shell 脚本变相写入文件。
   - 搜索命令（`grep`、`find`、`rg`）会被拦截，并指引使用能够感知 `.gitignore` 的原生搜索工具。
@@ -113,7 +113,7 @@ Late 将规划与执行分离：**主编排器（Lead Orchestrator）**仅保留
 
 ## llama.cpp 集成
 
-- **自动发现：** 默认指向 `http://localhost:8080`。当连接到 `llama-server` 时，Late 会自动查询 `/props` 或 `/models` 以配置上下文长度，无需用户手动设置。
+- **自动发现：** 默认指向 `http://localhost:9931`。当连接到 `llama-server` 时，Late 会自动查询 `/props` 或 `/models` 以配置上下文长度，无需用户手动设置。
 - **经验性 Logit 偏置（Empirical Logit Biasing）：** Late 实现了依赖于模型的 logit 抑制，该机制受 EMNLP 2025 研究启发。该研究在其评估设置中显示，冗余推理 token 可减少 27%–51%，且不会损失准确率。Late 会在采样层面对重复的自我反思 token（如 "Wait..."、"Hmm"）施加惩罚。
 - **模型相关调优：** Logit 偏置映射会根据检测到的模型架构和分词器进行自适应调整。
 
@@ -135,6 +135,14 @@ Late 将每次 LLM 流式调用包裹在两个相互独立的重试层级中，�
 
 - **历史净化（History sanitization）：** 每次请求前会修复在工具执行中途被打断的历史——为悬空的助手 `tool_calls` 合成对应的工具结果。只有发往 API 的请求副本会被修复，已保存的历史保持不变。
 - **终态 400 回滚：** 如果 API 在无效请求体重试之后仍然拒绝请求体，最后一条用户消息会被回滚，且回滚结果在所有情况下都会持久化——包括回滚导致历史为空的情况（过期的历史文件会从磁盘删除，同时保留 `.meta.json` 文件以便 `--continue` 仍能定位该会话）——使会话回到提交前的状态，而不是陷入阻塞。
+
+---
+
+## 循环检测
+
+`executor.RunLoop` 会防止模型重复自身。每个发出工具调用的轮次结束后，它会计算一个签名：对每个调用的工具名、规范化参数（JSON 重新序列化，因此键顺序和空白不影响结果）及其结果做 SHA-256。把结果纳入签名意味着相同命令但输出不同会被视为有进展。
+
+系统会在最近 `2 × N` 个签名的窗口中（`N` 为 `-loop-threshold` / `LATE_LOOP_THRESHOLD`，默认 5）检查周期为 1（`A,A,…`）或周期为 2（`A,B,A,B,…`）的重复，分别覆盖最近 `N` 或 `2N` 轮。首次检测到时，会向历史追加一条一次性的 `[Loop detected …]` 用户消息；如果紧接着的下一轮仍然重复，`RunLoop` 返回 `ErrRepeatedToolCalls`，在 TUI 中表现为普通的错误状态。任何偏差都会重置检测器。只跟踪包含工具调用的轮次：没有工具调用的重复文本或推理不会被检测。阈值设为 `0` 可禁用该功能。
 
 ---
 

@@ -94,9 +94,9 @@ func NewSubagentOrchestrator(
 	// Inherit all tools from parent (including MCP tools)
 	if parent != nil && parent.Registry() != nil {
 		for _, t := range parent.Registry().All() {
-			// Skip spawn_subagent and write_implementation_plan to prevent recursion/confusion
+			// Skip subagent spawning and planning tools to prevent recursion/confusion
 			name := t.Name()
-			if name == "spawn_subagent" || name == "write_implementation_plan" ||
+			if name == "spawn_subagent" || name == "spawn_subagents" || name == "batch_spawn_subagents" || name == "write_implementation_plan" ||
 				name == "create_todos" || name == "list_todos" || name == "finish_todo" {
 				continue
 			}
@@ -117,7 +117,11 @@ func NewSubagentOrchestrator(
 	for _, name := range []string{"create_todos", "list_todos", "finish_todo"} {
 		delete(subagentTools, name)
 	}
-	executor.RegisterTools(sess.Registry, subagentTools)
+	role := config.Name
+	if role == "" {
+		role = agentType
+	}
+	executor.RegisterTools(sess.Registry, subagentTools, formatRoleName(role))
 
 	// 3. Construct Initial Context. Unreadable ctx_files are NAMED, not
 	// silently skipped: a dropped entry used to leave "Context Files:" with
@@ -143,7 +147,6 @@ func NewSubagentOrchestrator(
 		return nil, fmt.Errorf("failed to add initial message: %w", err)
 	}
 
-	// 4. Create Orchestrator
 	mws := parent.Middlewares()
 
 	if messenger != nil {
@@ -170,4 +173,16 @@ func FormatToolConfirmPrompt(tc client.ToolCall) string {
 		args = string(pretty)
 	}
 	return fmt.Sprintf("Execute **%s**:\n\n```json\n%s\n```", tc.Function.Name, args)
+}
+
+func formatRoleName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	b := name[0]
+	if b >= 'a' && b <= 'z' {
+		return string(b-'a'+'A') + name[1:]
+	}
+	return name
 }

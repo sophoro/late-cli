@@ -24,7 +24,7 @@ curl -sfL https://raw.githubusercontent.com/mlhher/late-cli/main/install.sh | ba
 
 ## 本地模型：零配置
 
-Late 会自动寻找运行在 `localhost:8080` 上的兼容 OpenAI 的 `llama-server`。
+Late 会自动寻找运行在 `localhost:9931` 上的兼容 OpenAI 的 `llama-server`。
 
 正常使用 GGUF 模型启动 `llama-server`，然后在你的项目中启动 Late：
 
@@ -33,7 +33,7 @@ cd your-project
 late
 ```
 
-就是这样。如果 `llama-server` 已经在 `:8080`（其默认端口）上运行，Late 会在不需要任何配置的情况下自动连接。
+就是这样。如果 `llama-server` 已经在 `:9931`（其默认端口）上运行，Late 会在不需要任何配置的情况下自动连接。
 
 ---
 
@@ -75,7 +75,7 @@ late
 2. `config.json`
 3. Late 默认值
 
-对于在 `localhost:8080` 上运行的标准本地 `llama-server`，你不需要创建配置文件。
+对于在 `localhost:9931` 上运行的标准本地 `llama-server`，你不需要创建配置文件。
 
 ### 工具授权模式（`permission-mode`）
 
@@ -115,13 +115,13 @@ late
     },
     {
       "id": "local-qwen",
-      "url": "http://localhost:8080",
+      "url": "http://localhost:9931",
       "key": "",
       "model": "qwen3.6-35b-a3b"
     },
     {
       "id": "local-gemma",
-      "url": "http://localhost:8080",
+      "url": "http://localhost:9931",
       "key": "",
       "model": "gemma-4-e4b"
     }
@@ -148,6 +148,7 @@ Late 将编排器和活动中的子智能体展示在同一个终端界面中。
 | ------------------- | ---------------------------------------------------- |
 | `Tab`               | 在编排器和活动中的子智能体之间切换 |
 | `Ctrl+O`            | 附加文件                                        |
+| `Ctrl+R` / 点击     | 展开或折叠工具输出（全部 / 单个调用）          |
 | `Esc` / `Ctrl+G`    | 停止当前正在运行的智能体                     |
 | `/model`            | 更改编排器或 Worker 的模型                 |
 | `/rewind`           | 回溯到对话中更早的状态       |
@@ -155,9 +156,11 @@ Late 将编排器和活动中的子智能体展示在同一个终端界面中。
 | `/compose`          | 在你的 `$EDITOR` 中编写长指令         |
 | `Ctrl+D` / `Ctrl+C` | 退出                                                 |
 
-在任何时候输入 `/` 即可打开命令选择器。
+在任何时候输入 `/` 即可打开命令选择器（`Tab` 补全高亮的命令以便继续输入参数，`Enter` 直接执行）。
 
 当 Late 创建子智能体时，它们会在工作期间显示在独立的标签页中，并在完成任务后消失。
+
+每个已完成的工具调用都会在同一行显示结果：编辑显示 `✓ +3 -1`，失败的命令显示 `✗ exit 1 · FAIL`，被你拒绝的调用显示 `⊘ denied`。点击该行（或按 `Ctrl+R` 展开全部）即可查看详情：编辑的差异、命令的输出，或子智能体的完整报告。子智能体完成后其标签页会关闭，但其报告仍可在编排器的对话记录中通过这种方式查看。
 
 ---
 
@@ -171,6 +174,10 @@ Late 将编排器和活动中的子智能体展示在同一个终端界面中。
 * 对于当前会话；
 * 对于当前项目；
 * 全局允许。
+
+提示会显示即将发生的操作：对于 shell 命令，显示命令及其工作目录；对于文件编辑和写入，显示带行号的逐行差异。提示还会列出 `s`、`p`、`g` 除本次调用外还会信任的内容，例如 `go test (flags: -race)`。
+
+要拒绝，请按 `n`。如果想在拒绝的同时告诉智能体原因，请直接输入你的回复并按 `Enter`：智能体会同时收到拒绝和你的说明，从而改变做法，而不是自行猜测。
 
 只读操作通常会自动处理。
 
@@ -333,6 +340,29 @@ Late 的原生搜索工具会自动遵守你项目的 `.gitignore`，通过排�
 
 设置为 `0`（或负值）会完全禁用流式重试。运行 `late -h` 可查看所有标志。
 
+## 循环检测
+
+小模型或采样参数不当的模型有时会陷入无限重复同一个工具调用。Late 会监控每一轮的工具调用**及其结果**：
+
+* 如果最近 N 轮完全相同（调用相同、输出相同），或在两个相同的轮次之间交替（A、B、A、B……），Late 会注入一次性警告，要求模型改变思路或向你求助。
+* 如果警告之后模型仍继续重复，运行将停止并提示模型一直在重复相同的工具调用。会话保持完好，发送新消息即可继续。
+* 调用或输出发生任何变化都视为有进展并重置检测器，因此编辑后重新运行构建不会被误判。
+
+阈值 N 按 CLI 标志 > 环境变量 > 内置默认值 的优先级解析：
+
+* `--loop-threshold <n>` — 连续出现多少个相同轮次后发出警告（默认：5）
+* `LATE_LOOP_THRESHOLD` — 环境变量，在未传入标志时生效
+
+设置为 `0`（或负值）会禁用循环检测。
+
+**如果本地模型经常循环**，请先检查服务端设置，这通常是原因所在：
+
+* **温度过低。** 过低的值（如 0.1）很容易导致循环，MoE 模型尤其如此。请使用模型推荐的采样参数（如 Qwen：temperature 0.6–1.0、top-p 0.95、top-k 20）。
+* **上下文平移 / “Truncate Middle”。** 静默丢弃上下文会让模型困惑。建议使用“达到上限即停止”，并增大上下文。
+* **未启用 KV 缓存量化。** Q8（或 Q4）KV 缓存可以在相同显存下容纳大得多的上下文。
+
+对于非编码用途（尤其是搭配自定义系统提示词时），你也可以参考 [Minh Nhat Nguyen et al., ICLR 2025: Turning Up the Heat: Min-p Sampling for Creative and Coherent LLM Outputs](https://arxiv.org/abs/2407.01082) 中关于采样设置的建议。
+
 ---
 
 ## 常用标志 (Common Flags)
@@ -351,7 +381,9 @@ Late 的原生搜索工具会自动遵守你项目的 `.gitignore`，通过排�
 | `--append-system-prompt "..."` | 在系统 prompt 附加文本（如：额外指令） |
 | `--enable-images` | 将模型视为支持图像（适用于非 llama.cpp 的服务器） |
 | `--save-subagent-histories` | 将子智能体的对话记录持久化到磁盘 |
+| `--max-async-subagents <n>` | 同时运行的子智能体数量上限（默认：1）。环境变量：`LATE_MAX_ASYNC_SUBAGENTS` |
 | `--max-stream-retries <n>` | 每次 LLM 流式调用的最大重试次数，采用叠加抖动的指数退避（默认：10）；`0` 表示禁用流式重试。环境变量：`LATE_MAX_STREAM_RETRIES` |
+| `--loop-threshold <n>` | 连续出现这么多个相同的工具调用轮次后先警告、再停止（默认：5）；`0` 表示禁用。环境变量：`LATE_LOOP_THRESHOLD` |
 | `--ask-for-user-approval` | 要求对危险命令进行用户批准（默认值；覆盖 `config.json` 中的 `permission-mode`） |
 | `--i-promise-i-have-backups-and-will-not-file-issues` | 运行所有工具而不需要用户确认（覆盖 `config.json` 中的 `permission-mode`） |
 

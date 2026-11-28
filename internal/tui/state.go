@@ -49,6 +49,10 @@ const (
 const (
 	StatusBarHeight = 2
 	AppPadding      = 0
+	// InfoBarHeight is the extra footer row reserved when the info bar is
+	// shown (toggled via /infobar). The info bar is a borderless single
+	// line rendered below the status bar.
+	InfoBarHeight = 1
 )
 
 // CommandDef defines a slash command and its description.
@@ -61,6 +65,7 @@ type CommandDef struct {
 var AvailableCommands = []CommandDef{
 	{Name: "/compose", Description: "Compose a message with an editor"},
 	{Name: "/help", Description: "Show help and shortcuts"},
+	{Name: "/infobar", Description: "Toggle the info bar"},
 	{Name: "/jev-compact-context", Description: "Compact the conversation context with Jev"},
 	{Name: "/log", Description: "View git commit log"},
 	{Name: "/model", Description: "Select AI model for agents"},
@@ -68,6 +73,7 @@ var AvailableCommands = []CommandDef{
 	{Name: "/quit", Description: "Exit the application"},
 	{Name: "/rewind", Description: "Rewind conversation history"},
 	{Name: "/themes", Description: "List and switch themes"},
+	{Name: "/timestamps", Description: "Toggle message timestamps"},
 	{Name: "/todos", Description: "Toggle live todo progress pane"},
 }
 
@@ -94,8 +100,9 @@ type RenderBlock struct {
 // common.RetryEvent branch (the same verb the retry status line computes) so
 // the recovery toast can match the class of the failure that was retried.
 const (
-	retryVerbConnectionLost = "connection lost"
-	retryVerbRejectedByAPI  = "request rejected by the API"
+	retryVerbConnectionLost   = "connection lost"
+	retryVerbRejectedByAPI    = "request rejected by the API"
+	retryVerbContextCompacted = "context limit hit — history auto-compacted, retrying"
 )
 
 // RewindEntry represents a user message that can be rewound to.
@@ -117,7 +124,8 @@ type AppState struct {
 	TokenCount           int      // Estimated token count for current streaming content
 	CumulativeTokenCount int      // Total tokens accumulated across entire session (all messages)
 	Usage                client.Usage
-	LastRenderTime       int64 // Unix milliseconds of the last render during streaming
+	Perf                 perfState // inference speed of the current or last model call
+	LastRenderTime       int64     // Unix milliseconds of the last render during streaming
 
 	// Streaming render cache: paragraph-chunked incremental rendering
 	StreamingStyledCache string // Fully assembled + styled output of all completed paragraphs
@@ -169,6 +177,10 @@ type AppState struct {
 	// next turn) rather than spinning a compact→retry→413 loop. /new clears
 	// it together with AutocompactDisarmed.
 	PayloadRecoveryUsed bool
+
+	// ToggledTools holds the tool calls whose expansion differs from the
+	// global ShowToolOutput setting; a click on a call's row flips its entry.
+	ToggledTools map[string]bool
 }
 
 // CompactionRunner runs one full-history context-compaction pass on the
@@ -213,6 +225,7 @@ type Model struct {
 	AttachedFiles    []string
 	ShowFilePicker   bool
 	ShowTodoPane     bool
+	TodoPaneAuto     bool // opens the pane once todos exist; any manual /todos toggle disarms it
 	TodoPaneFocused  bool
 	TodoScrollOffset int
 
@@ -243,6 +256,20 @@ type Model struct {
 	// tests set it directly.
 	CompactionApplies bool
 
+	// Info bar (toggled via /infobar, persisted as config show-info-bar).
+	// A view-level setting, not per-agent. PermissionMode is the resolved
+	// config.PermissionMode* value, set once from cmd/late/main.go. turn
+	// times the current or last user turn across all agents.
+	ShowInfoBar    bool
+	PermissionMode string
+	turn           *turnTimer
+
+	// Timestamps (toggled via /timestamps, persisted as config
+	// show-timestamps). A view-level setting, not per-agent: when set,
+	// every rendered transcript block that carries a message timestamp is
+	// prefixed with its [HH:MM:SS] render of the recorded receive time.
+	ShowTimestamps bool
+
 	// Double-click copy & Toast tracking
 	LastClickX      int
 	LastClickY      int
@@ -250,6 +277,7 @@ type Model struct {
 	ToastMessage    string
 	ToastExpireTime int64
 	ToastWarning    bool
+	QuitArmedUntil  int64
 	BootstrapStatus string
 
 	// Model and config info (set from main.go after creation)
@@ -258,6 +286,12 @@ type Model struct {
 	CWD          string // Current working directory, shown in status bar
 	ShowCWD      bool   // Whether to show current working directory in status bar
 	GitBranch    string // Current git branch name, if in a git repo
+
+	// ShowToolOutput expands the detail of every finished tool call (ctrl+r).
+	ShowToolOutput bool
+	// reportCache holds Markdown-rendered subagent reports, which are costly to
+	// rebuild on every transcript frame. It is keyed by theme, width and call.
+	reportCache map[string]string
 
 	// Configuration
 	AppConfig              *config.Config
@@ -296,6 +330,14 @@ type Model struct {
 	AutocompleteItems  []CommandDef
 	AutocompleteIndex  int
 	AutocompleteOffset int
+	AutocompleteKind   autocompleteKind
+
+	// @file completion state (see filecomplete.go).
+	autocompleteQuery     string     // file query the open dropdown was ranked for
+	autocompleteSig       string     // query + index generation, to skip redundant re-ranking
+	autocompleteDismissed string     // trigger the user closed with esc; stays closed until it changes
+	fileIdx               *fileIndex // project files for @ completion; nil until the first scan lands
+	fileIdxLoading        bool
 
 	// Plugin-provided slash commands (registered at startup from plugins)
 	PluginCommands []string // each entry should include leading slash, e.g. "/query"
@@ -358,6 +400,16 @@ func (m *Model) GetAgentState(id string) *AppState {
 	}
 	m.AgentStates[id] = s
 	return s
+}
+
+// infoBarHeight returns the number of extra footer rows the info bar
+// occupies right now. It mirrors the status bar's own visibility rule: the
+// bar is hidden while the file picker is open, so no row is reserved.
+func (m *Model) infoBarHeight() int {
+	if m.ShowInfoBar && !m.ShowFilePicker {
+		return InfoBarHeight
+	}
+	return 0
 }
 
 func (m *Model) hasActiveAgent() bool {
@@ -496,14 +548,15 @@ type BootstrapStatusMsg struct {
 	NextToast   *ToastMsg
 }
 
-// DiagnosticMsg carries a mid-session diagnostic line into the TUI update
-// loop as a warning toast. It replaces the raw fmt.Fprintf(os.Stderr, ...)
-// writes that would paint text over the alt-screen: without this sink those
-// lines garble the footer status line and visually replace the agent-name
-// row. The compaction pipeline's warning sink (Pipeline.SetWarningSink) and
-// the retrieval-skip warning route here through main's diag closure when the
-// program is live; without a sink installed they fall back to os.Stderr
-// (CLI flows, tests).
+// DiagnosticMsg carries a mid-session diagnostic line (hook timeouts/errors,
+// hook stderr, dropped-progress-event notices, the compaction pipeline's
+// one-time warnings) into the TUI update loop as a warning toast. It replaces
+// the raw fmt.Fprintf(os.Stderr, ...) writes that used to paint text over the
+// alt-screen: without this sink those lines garbled the footer status line and
+// visually replaced the agent-name row. The orchestrators and the plugin
+// manager route their diagnostics here via SetDiagnostics when the program is
+// live; without a sink installed they fall back to os.Stderr (CLI flows,
+// tests).
 type DiagnosticMsg struct {
 	Text string
 }

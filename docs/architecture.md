@@ -27,7 +27,7 @@ Late splits planning from execution: the **Lead Orchestrator** retains only high
   - Cannot directly edit files (`write_file` and `target_edit` are physically unregistered).
   - Destructive shell operations are blocked (including output redirection `>`).
   - Instructed not to perform broad direct codebase scans; delegates discovery to the Researcher.
-- **Subagent Spawning:** Dispatches atomic implementation steps to specialized workers via `spawn_subagent`.
+- **Subagent Spawning:** Dispatches atomic implementation steps to specialized workers sequentially via `spawn_subagent`, or via `spawn_subagents` (which replaces `spawn_subagent` when `max_async_subagents` is above 1 and accepts one or multiple concurrent tasks).
 
 ### Researcher
 - **Role:** Read-only codebase explorer and contextual investigator.
@@ -48,10 +48,10 @@ Late splits planning from execution: the **Lead Orchestrator** retains only high
 ## Execution Flow
 
 1. **User Request:** User submits a feature request, refactor, or bugfix.
-2. **Context Discovery (Optional):** For non-trivial tasks, the Orchestrator invokes `spawn_subagent` (type: `researcher`) to inspect the codebase and report constraints, relevant files, and patterns.
+2. **Context Discovery (Optional):** For non-trivial tasks, the Orchestrator invokes `spawn_subagent` (or `spawn_subagents` when `max_async_subagents > 1`, type: `researcher`) to inspect the codebase and report constraints, relevant files, and patterns.
 3. **Plan Formulation:** The Orchestrator synthesizes findings and writes a formal plan to `./implementation_plan.md` via `write_implementation_plan`.
 4. **Milestone Tracking:** The Orchestrator registers atomic phases using `create_todos`.
-5. **Worker Delegation:** (If approved:) The Orchestrator invokes `spawn_subagent` (type: `coder`) for an individual atomic step.
+5. **Worker Delegation:** (If approved:) The Orchestrator invokes `spawn_subagent` (type: `coder`) for an individual atomic step, or `spawn_subagents` (when `max_async_subagents > 1`) with 1 entry for a sequential step or multiple entries for concurrent execution of independent steps.
 6. **Isolated Execution:** The Coder inspects designated files, applies modifications, and runs validation commands within its private context.
 7. **Structured Handoff:** The Coder returns a structured summary of applied changes, test results, or blocking issues. Its ephemeral scratchpad is terminated.
 8. **Verification & Advancement:** The Orchestrator evaluates the result, marks the task complete via `finish_todo`, and proceeds to the next step.
@@ -74,7 +74,7 @@ Unlike systems where subagent delegation is merely prompt-recommended or optiona
 
 - **Physical Tool Namespace Pruning:**
   - Write tools (`write_file`, `target_edit`) are not registered in the Orchestrator's tool registry.
-  - Planning and delegation tools (`spawn_subagent`, `write_implementation_plan`, `create_todos`, `list_todos`, `finish_todo`) are omitted when constructing subagent registries.
+  - Planning and delegation tools (`spawn_subagent`, `spawn_subagents`, `batch_spawn_subagents`, `write_implementation_plan`, `create_todos`, `list_todos`, `finish_todo`) are omitted when constructing subagent registries.
 - **Shell-Level Enforcement:**
   - Shell commands pass through an AST and policy engine. Shell output redirection (`>`) is blocked, preventing orchestrator workarounds to write files via shell scripts.
   - Search commands (`grep`, `find`, `rg`) are gated with directions to use native `.gitignore`-aware search tools.
@@ -113,7 +113,8 @@ Unlike systems where subagent delegation is merely prompt-recommended or optiona
 
 ## llama.cpp Integration
 
-- **Automatic Discovery:** Defaults to `http://localhost:8080`. When connected to `llama-server`, Late automatically queries `/props` or `/models` to configure context lengths without manual user setup.
+- **Automatic Discovery:** Defaults to `http://localhost:9931`. When connected to `llama-server`, Late automatically queries `/props` or `/models` to configure context lengths without manual user setup.
+- **Live Inference Stats:** For llama.cpp backends the request also asks for `timings_per_token` and `return_progress`, so the status bar can show prompt evaluation progress (`prompt 64% · 5.2k t/s`), the live generation speed and the time to first token (`42.3 t/s · ttft 0.8s`). Other backends still get the time to first token, plus an average speed once the call completes (from the token count the server reports). The chip is hidden on terminals narrower than 90 columns.
 - **Empirical Logit Biasing:** Late implements model-dependent logit suppression inspired by EMNLP 2025 research showing 27%–51% reductions in redundant reasoning tokens without accuracy loss in the evaluated settings. It penalizes repetitive self-reflection tokens ("Wait...", "Hmm") at the sampling layer.
 - **Model-Dependent Tuning:** Logit bias maps adapt based on detected model architecture and tokenizers.
 
@@ -135,6 +136,14 @@ When retries are exhausted, two guarantees keep the session usable:
 
 - **History sanitization:** Per request, histories interrupted mid-tool-run are repaired — dangling assistant `tool_calls` receive synthesized tool results. Only the outgoing request copy is repaired; the saved history is untouched.
 - **Terminal 400 rollback:** If the API still rejects the request body after bad-body retries, the last user message is rolled back, with the rollback persisted in all cases — including when the rollback empties the history (the stale history file is removed from disk; the `.meta.json` sidecar is kept so `--continue` scoping still finds the session) — returning the session to its pre-submit state instead of leaving it blocked.
+
+---
+
+## Loop Detection
+
+`executor.RunLoop` guards against a model repeating itself. After each turn that issues tool calls, it computes a signature: a SHA-256 over every call's tool name, canonicalized arguments (JSON re-marshaled, so key order and whitespace do not matter) and its result. Folding the result in means the same command with different output counts as progress.
+
+A small window of the last `2 × N` signatures (`N` = `-loop-threshold` / `LATE_LOOP_THRESHOLD`, default 5) is checked for period-1 (`A,A,…`) or period-2 (`A,B,A,B,…`) repetition over the last `N` or `2N` turns. On the first detection a one-time `[Loop detected …]` user message is appended to the history; if the very next turn repeats again, `RunLoop` returns `ErrRepeatedToolCalls`, which surfaces as a normal error status in the TUI. Any deviation resets the detector. Only tool-call turns are tracked: repeated text or reasoning without tool calls is not detected. A threshold of `0` disables the feature.
 
 ---
 

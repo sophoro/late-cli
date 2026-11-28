@@ -34,6 +34,7 @@ var knownModelEntryKeys = map[string]bool{
 	"key":                     true,
 	"model":                   true,
 	"jev-autocompact-percent": true,
+	"context-size-tokens":     true,
 }
 
 // maxSuggestionDistance is the largest Levenshtein distance still considered

@@ -604,7 +604,7 @@ func TestResolveSaveSubagentHistories(t *testing.T) {
 func TestConfig_GetModelForAgent(t *testing.T) {
 	cfg := &Config{
 		Models: []ModelSetting{
-			{URL: "http://localhost:8080", Key: "key-1", Model: "model-1"},
+			{URL: "http://localhost:9931", Key: "key-1", Model: "model-1"},
 			{URL: "http://localhost:9090", Key: "key-2", Model: "model-2"},
 		},
 		AgentModels: map[string]string{
@@ -633,6 +633,40 @@ func TestConfig_GetModelForAgent(t *testing.T) {
 			}
 			if ok && got.Model != tt.wantModel {
 				t.Errorf("GetModelForAgent(%q) got model = %q, want %q", tt.agentType, got.Model, tt.wantModel)
+			}
+		})
+	}
+}
+
+func TestConfig_ResolveShowTodoPane(t *testing.T) {
+	closed := false
+	open := true
+
+	var absentEntry Config
+	if err := json.Unmarshal([]byte(`{"theme":"late"}`), &absentEntry); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		cfg       *Config
+		wantStart bool
+		wantAuto  bool
+	}{
+		{"nil config: closed, opens by itself", nil, false, true},
+		{"absent entry: closed, opens by itself", &absentEntry, false, true},
+		{"zero-value config: closed, opens by itself", &Config{}, false, true},
+		{"explicit false: closed, never opens by itself", &Config{ShowTodoPane: &closed}, false, false},
+		{"explicit true: open from the start", &Config{ShowTodoPane: &open}, true, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.ResolveShowTodoPane(); got != tt.wantStart {
+				t.Errorf("ResolveShowTodoPane() = %v, want %v", got, tt.wantStart)
+			}
+			if got := tt.cfg.AutoOpenTodoPane(); got != tt.wantAuto {
+				t.Errorf("AutoOpenTodoPane() = %v, want %v", got, tt.wantAuto)
 			}
 		})
 	}
@@ -1262,6 +1296,354 @@ func TestConfig_PermissionModeJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_EnabledExternalToolsForms(t *testing.T) {
+	configRoot := t.TempDir()
+	setUserConfigEnv(t, configRoot)
+	configPath := lateConfigPath(t)
+
+	content := `{
+		"enabled_external_tools": {
+			"gofmt": "gofmt",
+			"linter": {
+				"path": "./scripts/lint",
+				"description": "Runs the project linter."
+			},
+			"orphan": {
+				"description": "missing path"
+			}
+		}
+	}`
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+
+	if got := cfg.EnabledExternalTools["gofmt"]; got.Path != "gofmt" || got.Description != "" {
+		t.Fatalf("plain-string entry = %#v, want path %q and empty description", got, "gofmt")
+	}
+	if got := cfg.EnabledExternalTools["linter"]; got.Path != "./scripts/lint" || got.Description != "Runs the project linter." {
+		t.Fatalf("object entry = %#v, want both path and description", got)
+	}
+	if got := cfg.EnabledExternalTools["orphan"]; got.Path != "" {
+		t.Fatalf("object without path = %#v, want empty path", got)
+	}
+}
+
+func TestSaveConfig_PreservesEnabledExternalToolsShape(t *testing.T) {
+	configRoot := t.TempDir()
+	setUserConfigEnv(t, configRoot)
+	configPath := lateConfigPath(t)
+
+	initial := `{
+		"enabled_external_tools": {
+			"gofmt": "gofmt",
+			"linter": {
+				"path": "./scripts/lint",
+				"description": "Runs the project linter."
+			}
+		}
+	}`
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig() error = %v", err)
+	}
+
+	saved, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	var raw struct {
+		EnabledExternalTools map[string]json.RawMessage `json:"enabled_external_tools"`
+	}
+	if err := json.Unmarshal(saved, &raw); err != nil {
+		t.Fatalf("Unmarshal saved config error = %v", err)
+	}
+
+	var gofmtVal string
+	if err := json.Unmarshal(raw.EnabledExternalTools["gofmt"], &gofmtVal); err != nil || gofmtVal != "gofmt" {
+		t.Fatalf("saved gofmt entry = %s, want plain string %q", raw.EnabledExternalTools["gofmt"], "gofmt")
+	}
+
+	var linterMap map[string]string
+	if err := json.Unmarshal(raw.EnabledExternalTools["linter"], &linterMap); err != nil {
+		t.Fatalf("saved linter entry = %s, want JSON object: %v", raw.EnabledExternalTools["linter"], err)
+	}
+	if linterMap["path"] != "./scripts/lint" || linterMap["description"] != "Runs the project linter." {
+		t.Fatalf("saved linter keys = %#v, want lowercase path and description", linterMap)
+	}
+	if _, hasPascal := linterMap["Path"]; hasPascal {
+		t.Fatalf("saved linter entry has unexpected PascalCase keys: %#v", linterMap)
+	}
+}
+func TestResolveMaxAsyncSubagents(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     *Config
+		flagVal int
+		env     map[string]string
+		want    int
+	}{
+		{
+			name:    "flag takes highest priority",
+			cfg:     &Config{MaxAsyncSubagents: 4},
+			flagVal: 6,
+			env:     map[string]string{"LATE_MAX_ASYNC_SUBAGENTS": "8"},
+			want:    6,
+		},
+		{
+			name:    "env takes priority over config when flag is 0",
+			cfg:     &Config{MaxAsyncSubagents: 4},
+			flagVal: 0,
+			env:     map[string]string{"LATE_MAX_ASYNC_SUBAGENTS": "8"},
+			want:    8,
+		},
+		{
+			name:    "config used when flag is 0 and env is empty",
+			cfg:     &Config{MaxAsyncSubagents: 4},
+			flagVal: 0,
+			env:     map[string]string{},
+			want:    4,
+		},
+		{
+			name:    "default used when nothing is set",
+			cfg:     nil,
+			flagVal: 0,
+			env:     map[string]string{},
+			want:    DefaultMaxAsyncSubagents,
+		},
+		{
+			name:    "invalid env value falls back to config",
+			cfg:     &Config{MaxAsyncSubagents: 5},
+			flagVal: 0,
+			env:     map[string]string{"LATE_MAX_ASYNC_SUBAGENTS": "not-a-number"},
+			want:    5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ResolveMaxAsyncSubagentsWithEnv(tt.cfg, tt.flagVal, func(key string) (string, bool) {
+				val, ok := tt.env[key]
+				return val, ok
+			})
+			if got != tt.want {
+				t.Fatalf("ResolveMaxAsyncSubagentsWithEnv() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_DegradationGuard covers the config degradation guard: a
+// config.json that cannot be parsed or read yields the fallback default
+// together with an error naming the exact file path and a Degraded flag
+// that makes SaveConfig refuse to overwrite the user's file. A valid file
+// (including unknown extra keys, which must keep parsing permissively)
+// loads non-degraded and saves normally. A missing file (fresh install) is
+// covered by TestLoadConfig_MissingFileCreatesDefault and stays
+// non-degraded.
+func TestLoadConfig_DegradationGuard(t *testing.T) {
+	cases := []struct {
+		name          string
+		configContent string
+		wantErr       bool
+		wantPathInErr bool
+		wantDegraded  bool
+		// roundTripModel: non-empty for savable configs — SaveConfig must
+		// succeed and the model must survive a save/reload round trip.
+		roundTripModel string
+	}{
+		{
+			name:           "valid config parses without degradation",
+			configContent:  `{"enabled_tools":{"bash":true},"openai_model":"gpt-test"}`,
+			wantErr:        false,
+			wantDegraded:   false,
+			roundTripModel: "gpt-test",
+		},
+		{
+			name:          "trailing comma is a parse error naming the path",
+			configContent: `{"enabled_tools":{"bash":true},}`,
+			wantErr:       true,
+			wantPathInErr: true,
+			wantDegraded:  true,
+		},
+		{
+			name:          "wrong-typed field is a parse error naming the path",
+			configContent: `{"theme":123}`,
+			wantErr:       true,
+			wantPathInErr: true,
+			wantDegraded:  true,
+		},
+		{
+			name:           "unknown extra field parses permissively",
+			configContent:  `{"totally-new-option":123}`,
+			wantErr:        false,
+			wantDegraded:   false,
+			roundTripModel: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configRoot := t.TempDir()
+			setUserConfigEnv(t, configRoot)
+			configPath := lateConfigPath(t)
+
+			if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(configPath, []byte(tc.configContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := LoadConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("LoadConfig() expected an error, got nil")
+				}
+				if tc.wantPathInErr && !strings.Contains(err.Error(), configPath) {
+					t.Fatalf("LoadConfig() error = %q, want it to contain the config path %q", err.Error(), configPath)
+				}
+			} else if err != nil {
+				t.Fatalf("LoadConfig() error = %v, want nil", err)
+			}
+			if cfg == nil {
+				t.Fatal("LoadConfig() returned nil config")
+			}
+			if cfg.Degraded != tc.wantDegraded {
+				t.Fatalf("cfg.Degraded = %v, want %v", cfg.Degraded, tc.wantDegraded)
+			}
+
+			if !tc.wantDegraded {
+				if err := SaveConfig(cfg); err != nil {
+					t.Fatalf("SaveConfig() error = %v, want nil for a non-degraded config", err)
+				}
+				if tc.roundTripModel != "" {
+					reloaded, err := LoadConfig()
+					if err != nil {
+						t.Fatalf("LoadConfig() after save error = %v", err)
+					}
+					if reloaded.OpenAIModel != tc.roundTripModel {
+						t.Fatalf("round-tripped OpenAIModel = %q, want %q", reloaded.OpenAIModel, tc.roundTripModel)
+					}
+					if reloaded.Degraded {
+						t.Fatal("reloaded config after a normal save must not be degraded")
+					}
+				}
+				return
+			}
+
+			before, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saveErr := SaveConfig(cfg)
+			if saveErr == nil {
+				t.Fatal("SaveConfig() expected a refusal error for a degraded config, got nil")
+			}
+			if !strings.Contains(saveErr.Error(), "refusing to save config") {
+				t.Fatalf("SaveConfig() error = %q, want it to mention refusing to save", saveErr.Error())
+			}
+			after, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatalf("SaveConfig() modified a degraded config's file:\nbefore: %s\nafter:  %s", before, after)
+			}
+		})
+	}
+}
+
+// TestConfig_DegradedNotSerialized pins that the runtime-only Degraded flag
+// never leaks into config.json (json:"-").
+func TestConfig_DegradedNotSerialized(t *testing.T) {
+	data, err := json.Marshal(&Config{Degraded: true})
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if _, ok := raw["Degraded"]; ok {
+		t.Fatalf("Degraded must not be serialized, got %s", data)
+	}
+}
+
+func TestConfig_BatchSubagentsEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{
+			name: "nil config",
+			cfg:  nil,
+			want: false,
+		},
+		{
+			name: "nil enabled tools",
+			cfg:  &Config{},
+			want: false,
+		},
+		{
+			name: "default config enables spawn_subagents",
+			cfg: func() *Config {
+				c := defaultConfig()
+				return &c
+			}(),
+			want: true,
+		},
+		{
+			name: "explicit spawn_subagents false disables",
+			cfg: &Config{EnabledTools: map[string]bool{
+				"spawn_subagents": false,
+			}},
+			want: false,
+		},
+		{
+			name: "legacy batch_spawn_subagents false disables even if spawn_subagents true",
+			cfg: &Config{EnabledTools: map[string]bool{
+				"spawn_subagents":       true,
+				"batch_spawn_subagents": false,
+			}},
+			want: false,
+		},
+		{
+			name: "legacy batch_spawn_subagents true enables",
+			cfg: &Config{EnabledTools: map[string]bool{
+				"batch_spawn_subagents": true,
+			}},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.BatchSubagentsEnabled(); got != tt.want {
+				t.Fatalf("BatchSubagentsEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestResolveAutocompact mirrors TestResolveCompactionThreshold: the switch
 // is a plain boolean (absent = disabled) and the percentage validates 1-100,
 // with 0 (unset) meaning the default and anything else warning and falling
@@ -1520,5 +1902,3 @@ func TestConfig_AutocompactWarnings(t *testing.T) {
 		t.Fatalf("nil config = %#v, want nil", got)
 	}
 }
-
-

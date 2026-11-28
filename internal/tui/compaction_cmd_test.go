@@ -21,18 +21,8 @@ import (
 // expand tool through it (cmd/late/main.go passes it as session.ElideStore).
 var _ session.ElideStore = (*compaction.Store)(nil)
 
-// pressEnter delivers a terminal Enter keypress to m and returns the
-// resulting model. Private copy: the helper lives in an excluded
-// feature's test file on the source branch.
-func pressEnter(t *testing.T, m Model) Model {
-	t.Helper()
-	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	next, ok := updated.(Model)
-	if !ok {
-		t.Fatalf("Update returned %T, want tui.Model", updated)
-	}
-	return next
-}
+// pressEnter is defined in infobar_test.go (same package): Enter-keypress
+// delivery shared between the info-bar and compaction command tests.
 
 // unknownCtxOrchestrator reports an unknown context size (ContextSize -1)
 // so the auto-compaction trigger path can be exercised without a real

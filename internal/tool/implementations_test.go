@@ -37,7 +37,7 @@ func TestReadFileTool_PartialRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expected := "2 | line2\n3 | line3\n4 | line4\n"
+	expected := "2|line2\n3|line3\n4|line4\n"
 	if result != expected {
 		t.Errorf("Expected:\n%q\nGot:\n%q", expected, result)
 	}
@@ -126,6 +126,27 @@ func TestReadFileTool_OutputTruncation(t *testing.T) {
 
 	if !strings.Contains(result, "... (output truncated)") {
 		t.Error("Expected output to contain truncation message")
+	}
+}
+
+func TestReadFileTool_PreservesLeadingIndentation(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.ToSlash(filepath.Join(tmpDir, "indent.ts"))
+	content := "  two\n    four\n\ttab\n"
+	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := NewReadFileTool()
+	args := json.RawMessage(`{"path": "` + filePath + `", "start_line": 1, "end_line": 3}`)
+	result, err := tool.Execute(context.Background(), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expected := "1|  two\n2|    four\n3|\ttab\n"
+	if result != expected {
+		t.Errorf("Expected:\n%q\nGot:\n%q", expected, result)
 	}
 }
 
@@ -798,8 +819,64 @@ func TestBashTool_WrapError(t *testing.T) {
 	otherErr := fmt.Errorf("some other error")
 	ctx := context.WithValue(context.Background(), common.OrchestratorIDKey, "planner")
 	wrappedOtherErr := tool.WrapError(ctx, otherErr)
-	expectedOtherStr := "You are an architect/planner agent. You cannot write files. To modify files, you must spawn a coder subagent using `spawn_subagent` tool. some other error"
+	expectedOtherStr := "You are an architect/planner agent. You cannot write files. To modify files, you must delegate to a coder subagent. some other error"
 	if wrappedOtherErr.Error() != expectedOtherStr {
 		t.Errorf("Expected wrapped non-cd error to match %q, got %q", expectedOtherStr, wrappedOtherErr.Error())
 	}
+}
+
+func TestShellTool_Description(t *testing.T) {
+	t.Run("with write tools", func(t *testing.T) {
+		desc := (ShellTool{HasWriteTools: true, Role: "Coder"}).Description()
+		for _, want := range []string{"cwd", "search_content", "find_files", "write_file", "target_edit", "'2>&1'"} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("expected description to contain %q, got %q", want, desc)
+			}
+		}
+		if strings.Contains(desc, "forbidden in your current role") {
+			t.Errorf("did not expect role-forbidden text when HasWriteTools is true, got %q", desc)
+		}
+		if runtime.GOOS != "windows" && !strings.Contains(desc, "'/dev/null'") {
+			t.Errorf("expected non-Windows description to allow '/dev/null', got %q", desc)
+		}
+	})
+
+	t.Run("without write tools as Orchestrator", func(t *testing.T) {
+		desc := (ShellTool{HasWriteTools: false, Role: "Orchestrator"}).Description()
+		if !strings.Contains(desc, "forbidden in your current role as Orchestrator") {
+			t.Errorf("expected Orchestrator role wording, got %q", desc)
+		}
+		for _, forbidden := range []string{"write_file", "target_edit"} {
+			if strings.Contains(desc, forbidden) {
+				t.Errorf("did not expect %q when HasWriteTools is false, got %q", forbidden, desc)
+			}
+		}
+	})
+
+	t.Run("without write tools as Researcher", func(t *testing.T) {
+		desc := (ShellTool{HasWriteTools: false, Role: "Researcher"}).Description()
+		if !strings.Contains(desc, "forbidden in your current role as Researcher") {
+			t.Errorf("expected Researcher role wording, got %q", desc)
+		}
+		for _, forbidden := range []string{"write_file", "target_edit"} {
+			if strings.Contains(desc, forbidden) {
+				t.Errorf("did not expect %q when HasWriteTools is false, got %q", forbidden, desc)
+			}
+		}
+	})
+
+	t.Run("zero value without role", func(t *testing.T) {
+		desc := (ShellTool{}).Description()
+		if !strings.Contains(desc, "forbidden in your current role (") {
+			t.Errorf("expected generic role wording without dangling 'as ', got %q", desc)
+		}
+		if strings.Contains(desc, "as ") {
+			t.Errorf("did not expect dangling 'as ' when Role is empty, got %q", desc)
+		}
+		for _, forbidden := range []string{"write_file", "target_edit"} {
+			if strings.Contains(desc, forbidden) {
+				t.Errorf("did not expect %q on zero-value ShellTool, got %q", forbidden, desc)
+			}
+		}
+	})
 }
