@@ -1031,11 +1031,7 @@ func main() {
 		// for a bare 413 whose body does not name the limit).
 		executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
 			report, err := historyRunner(ctx)
-			return executor.CompactionReport{
-				TokensSaved:       report.TokensSaved,
-				MessagesCompacted: report.MessagesCompacted,
-				ShadowOnly:        report.ShadowOnly,
-			}, err
+			return toExecutorCompactionReport(report), err
 		})
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
 		// compaction can actually shrink history: mode "enabled" (after the
@@ -1512,6 +1508,20 @@ func formatReplayTable(rows []compaction.ReplayRow, ffr float64) string {
 	tw.Flush()
 	fmt.Fprintf(&b, "\nfalse-negative rate: %.1f%%\n", ffr*100)
 	return b.String()
+}
+
+// toExecutorCompactionReport maps a session history-compaction report onto
+// the executor context-guard port (internal/executor/context_guard.go).
+// ShadowOnly in particular must survive the trip: a report-only run frees
+// nothing, and a guard that lost the flag would spend a retry round
+// re-sending the identical over-limit request. Kept as a named function so
+// the seam test (compaction_seam_test.go) pins the mapping directly.
+func toExecutorCompactionReport(r session.CompactionReport) executor.CompactionReport {
+	return executor.CompactionReport{
+		TokensSaved:       r.TokensSaved,
+		MessagesCompacted: r.MessagesCompacted,
+		ShadowOnly:        r.ShadowOnly,
+	}
 }
 
 // historyCompactionRunner adapts the live session for the TUI's
