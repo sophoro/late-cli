@@ -7,14 +7,44 @@ Usage: late-podman [--image IMAGE] [--exec COMMAND] [--rebuild] [-e VAR[=VAL]] [
 
 Run Late in a rootless Podman container with the current directory mounted at
 /workspace. The image must be Linux, glibc-based, and contain bash plus the
-development tools required by the project.
+development tools required by the project. The Late binary is taken from
+./bin/late when present (what 'make build' produces), otherwise from PATH.
+
+A local Podman installation and a remote Podman service (podman-remote, a
+podman client using a machine/socket/SSH URI) are both supported.
 
 Options:
   --image IMAGE    OCI image to run (otherwise read .late/podman-image)
   --exec COMMAND   Run a Bash command before Late (may be specified repeatedly)
   -e, --env VAR    Set or forward environment variable (may be specified repeatedly)
   --rebuild        Force rebuild of devcontainer image and re-run setup commands
+  --resync         Ignore cached sync state and copy everything again (remote only)
+  --url URL        Podman service URI (CONTAINER_HOST), e.g. ssh://user@host/run/podman/podman.sock
+  --connection N   Named Podman system connection (CONTAINER_CONNECTION)
   -h, --help       Show this help
+
+Environment:
+  PODMAN_BIN               Client binary to use (default: podman, else podman-remote)
+  LATE_PODMAN_REMOTE       force|disable: override remote detection (default: auto)
+  LATE_PODMAN_SYNC         auto|full|in|out|none: workspace copying (remote only)
+  LATE_PODMAN_SYNC_IMAGE   Image used to copy files on the service host
+  LATE_PODMAN_KEEP_DC_MOUNTS
+                           Apply devcontainer.json mounts even over a connection
+  LATE_PODMAN_SKIP_BIND_PROBE
+                           Assume this machine's directories are not shared
+
+When the Podman service runs on another host, directories of this machine are
+not visible to it, so the workspace is kept in a named volume on the service
+host and copied in before the run and back afterwards:
+
+  late-podman-ws-<workspace>      /workspace, synchronised in both directions
+  late-podman-config-<workspace>  /root/.config/late, copied from this machine
+
+Whole-directory mounts cannot replace a single-file mount, so the late binary is
+baked into a small image derived from the image above (cached by image and
+binary hash). When late is a launcher script, the Linux binary next to it is
+copied along as well. Runs that need to talk to a service on this machine must
+reach it through the service host's address instead of localhost.
 
 When no image is configured, an interactive prompt offers to save the selected
 image in .late/podman-image.
@@ -26,8 +56,38 @@ die() {
     exit 1
 }
 
+notice() {
+    printf 'late-podman: %s\n' "$*" >&2
+}
+
+# Client binary: PODMAN_BIN wins, then podman, then podman-remote.
+podman_bin=${PODMAN_BIN:-}
+if [[ -z "$podman_bin" ]]; then
+    if command -v podman >/dev/null 2>&1; then
+        podman_bin=podman
+    elif command -v podman-remote >/dev/null 2>&1; then
+        podman_bin=podman-remote
+    fi
+fi
+[[ -n "$podman_bin" ]] || die "Podman is required but neither podman nor podman-remote was found in PATH"
+
+url=${CONTAINER_HOST:-}
+connection=${CONTAINER_CONNECTION:-}
+
+# Global options have to precede the subcommand, so they are kept apart from the
+# arguments. The array is filled once --url and --connection have been parsed.
+podman_global=()
+
+podman() {
+    local status=0
+    # "command" so that a client named podman does not call this function again.
+    command "$podman_bin" "${podman_global[@]}" "$@" || status=$?
+    return $status
+}
+
 image=""
 rebuild=false
+resync=false
 startup_command=""
 cli_env=()
 late_args=()
@@ -89,6 +149,30 @@ while (($#)); do
             rebuild=true
             shift
             ;;
+        --resync)
+            resync=true
+            shift
+            ;;
+        --url)
+            (($# >= 2)) || die "--url requires an argument"
+            url=$2
+            shift 2
+            ;;
+        --url=*)
+            url=${1#*=}
+            [[ -n "$url" ]] || die "--url requires an argument"
+            shift
+            ;;
+        --connection)
+            (($# >= 2)) || die "--connection requires an argument"
+            connection=$2
+            shift 2
+            ;;
+        --connection=*)
+            connection=${1#*=}
+            [[ -n "$connection" ]] || die "--connection requires an argument"
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -106,14 +190,61 @@ while (($#)); do
 done
 
 [[ $(uname -s) == Linux ]] || die "only Linux hosts are supported"
-command -v podman >/dev/null 2>&1 || die "Podman is required but was not found in PATH"
+command -v "$podman_bin" >/dev/null 2>&1 || die "$podman_bin was not found in PATH"
 
-late_binary=$(command -v late 2>/dev/null || true)
-[[ -n "$late_binary" && -x "$late_binary" ]] || die "the late binary was not found in PATH"
-late_binary=$(readlink -f "$late_binary")
+# Rebuild the global options now that --url and --connection are parsed.
+podman_global=()
+[[ -z "$url" ]] || podman_global+=(--url "$url")
+[[ -z "$connection" ]] || podman_global+=(--connection "$connection")
+
+if ! podman version >/dev/null 2>&1; then
+    if [[ -n "$url" || -n "$connection" ]]; then
+        die "cannot reach the Podman service; check --url/--connection"
+    fi
+    die "cannot reach the Podman service; check the active podman system connection or start podman machine"
+fi
+
+# Prefer the freshly built ./bin/late of a repo checkout (what 'make build'
+# produces) over whatever 'late' happens to be in PATH, so iterating on the
+# code and running it through late-podman does not require an install step.
+if [[ -f "$PWD/bin/late" && -x "$PWD/bin/late" ]]; then
+    late_binary=$(readlink -f "$PWD/bin/late")
+    notice "note: using ./bin/late ($late_binary) instead of PATH"
+else
+    late_binary=$(command -v late 2>/dev/null || true)
+    [[ -n "$late_binary" && -x "$late_binary" ]] || die "the late binary was not found in PATH (and no ./bin/late in the current directory; build one with 'make build')"
+    late_binary=$(readlink -f "$late_binary")
+fi
+
+# A launcher script named late usually runs a sibling binary by name, which the
+# container would not find on its PATH. Ship that binary along as well.
+is_elf() {
+    [[ -s "$1" ]] && head -c 4 "$1" | grep -q ELF
+}
+
+late_siblings=()
+if ! is_elf "$late_binary"; then
+    machine=$(uname -m)
+    case "$machine" in
+        x86_64) machine=amd64 ;;
+        aarch64 | arm64) machine=arm64 ;;
+    esac
+    late_dir=$(dirname "$late_binary")
+    # Try the name for this machine first, then any other Linux binary.
+    for sibling in "$late_dir"/late-linux-"$machine" "$late_dir"/late-linux-* "$late_dir"/late-*; do
+        [[ -f "$sibling" && -x "$sibling" ]] || continue
+        sibling=$(readlink -f "$sibling")
+        [[ "$sibling" == "$late_binary" ]] && continue
+        is_elf "$sibling" || continue
+        late_siblings+=("$sibling")
+        notice "note: $(basename "$late_binary") is a launcher script; also copying $(basename "$sibling")"
+        break
+    done
+fi
 
 workspace=$(pwd -P)
 image_file="$workspace/.late/podman-image"
+state_dir="$workspace/.late/podman"
 devcontainer_env=()
 devcontainer_mounts=()
 devcontainer_post_create=""
@@ -138,6 +269,24 @@ hash_string() {
     printf '%s' "$1" | compute_hash
 }
 
+# A snapshot of the tree: files by size and date, links by target, directories
+# by name. Cheap enough to take before every run, and enough to notice edits,
+# additions and deletions. Directory dates are left out on purpose: they change
+# whenever a file is added or removed, which would defeat the comparison. The
+# private state directory is excluded because it holds the marker itself.
+tree_manifest() {
+    (cd "$1" && find . -mindepth 1 \
+        ! -path './.late/podman' ! -path './.late/podman/*' \
+        \( -type f -printf '%P|f|%s|%T@\n' \) -o \
+        \( -type l -printf '%P|l|%l\n' \) -o \
+        \( -type d -printf '%P|d\n' \) -o \
+        -printf '%P|o\n' 2>/dev/null | LC_ALL=C sort) | compute_hash
+}
+
+# The private state directory is never copied: it holds the sync markers, and
+# copying them would make every run look like a change.
+sync_excludes=(--exclude=./.late/podman)
+
 find_devcontainer_file() {
     local root="$1"
     if [[ -f "$root/.devcontainer/devcontainer.json" ]]; then
@@ -155,6 +304,110 @@ find_devcontainer_file() {
     elif [[ -f "$root/.late/devcontainer.local.json" ]]; then
         printf '%s\n' "$root/.late/devcontainer.local.json"
     fi
+}
+
+remote_mode=false
+remote_reason="local"
+case "${LATE_PODMAN_REMOTE:-auto}" in
+    force)
+        remote_mode=true
+        remote_reason="LATE_PODMAN_REMOTE=force"
+        ;;
+    disable|local)
+        ;;
+    *)
+        if podman info --format '{{.Host.ServiceIsRemote}}' 2>/dev/null | grep -qi true; then
+            remote_mode=true
+            remote_reason="the Podman service is not running on this machine"
+        elif [[ "$podman_bin" == *-remote ]]; then
+            # podman-remote always talks to a socket, which may still be local.
+            if podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null | grep -q .; then
+                remote_mode=true
+                remote_reason="Podman is used through a service socket"
+            fi
+        fi
+        ;;
+esac
+
+# How much of the workspace is copied when the service is remote.
+sync_mode=${LATE_PODMAN_SYNC:-auto}
+case "$sync_mode" in
+    auto | full | in | out | none) ;;
+    *) die "LATE_PODMAN_SYNC must be auto, full, in, out or none" ;;
+esac
+
+workspace_volume="late-podman-ws-${clean_name}"
+config_volume="late-podman-config-${clean_name}"
+sync_image=""
+
+# sync_helper: an image with tar, used for the copying runs. The image to be run
+# usually has one; a small public image is the fallback.
+sync_helper() {
+    [[ -n "$sync_image" ]] && return 0
+    local candidate
+    if [[ -n "${LATE_PODMAN_SYNC_IMAGE:-}" ]]; then
+        sync_image=$LATE_PODMAN_SYNC_IMAGE
+    else
+        sync_image=$base_image
+    fi
+    if podman run --rm --entrypoint sh "$sync_image" -c 'command -v tar >/dev/null' 2>/dev/null; then
+        return 0
+    fi
+    for candidate in docker.io/library/busybox:latest docker.io/library/alpine:latest; do
+        if podman run --rm --entrypoint sh "$candidate" -c 'command -v tar >/dev/null' 2>/dev/null ||
+            { podman pull "$candidate" >/dev/null 2>&1 &&
+                podman run --rm --entrypoint sh "$candidate" -c 'command -v tar >/dev/null' 2>/dev/null; }; then
+            sync_image=$candidate
+            return 0
+        fi
+    done
+    die "neither $base_image nor a small helper image provides tar, which is needed to copy files to the Podman service"
+}
+
+# ensure_remote_volume VOLUME: create it unless it already exists.
+ensure_remote_volume() {
+    podman volume exists "$1" 2>/dev/null && return 0
+    podman volume create "$1" >/dev/null
+}
+
+# sync_in VOLUME LABEL DIR...: mirror DIR... into VOLUME, wiping it first so
+# that deletions on this machine are deletions there as well.
+sync_in() {
+    local volume=$1 label=$2
+    shift 2
+    local dir status=0
+    echo "=> Copying ${label} to the Podman service..."
+    sync_helper "$base_image"
+    ensure_remote_volume "$volume"
+    {
+        for dir in "$@"; do
+            tar -cf - "${sync_excludes[@]}" -C "$dir" .
+        done |
+            podman run --rm -i --user 0 --mount "type=volume,source=$volume,dst=/late-sync" --workdir / \
+                --entrypoint sh "$sync_image" -c '
+                    set -e
+                    find /late-sync -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+                    tar -xf - -C /late-sync
+                '
+    } || status=$?
+    ((status == 0)) || die "failed to copy $label to the Podman service"
+}
+
+# sync_out VOLUME LABEL DIR: bring everything the run produced back.
+# File dates are preserved, so unchanged files keep their timestamps.
+sync_out() {
+    local volume=$1 label=$2 target=$3
+    local status=0
+    echo "=> Copying ${label} back to this machine..."
+    sync_helper "$base_image"
+    podman run --rm --user 0 --mount "type=volume,source=$volume,dst=/late-sync" --workdir / \
+        --entrypoint tar "$sync_image" -cf - -C /late-sync . 2>/dev/null |
+        tar -xf - --no-same-owner -C "$target" || status=$?
+    if ((status != 0)); then
+        notice "warning: could not copy $label back; the contents of the $volume volume are newer"
+        return 1
+    fi
+    return 0
 }
 
 devcontainer_file=$(find_devcontainer_file "$workspace")
@@ -353,16 +606,16 @@ if [[ -z "$cli_image" && -n "${dc_dockerfile:-}" ]]; then
         dc_df_path="$workspace/$dc_dockerfile"
     fi
     [[ -f "$dc_df_path" ]] || die "Dockerfile not found: $dc_dockerfile"
-    
+
     dc_ctx_path="$devcontainer_dir"
     if [[ -n "${dc_context:-}" ]]; then
         dc_ctx_path="$devcontainer_dir/$dc_context"
     fi
-    
+
     image="localhost/late-devcontainer-${clean_name}:latest"
     build_hash_file="$workspace/.late/build-hash"
     build_hash=$(compute_hash "$dc_df_path" "$devcontainer_file" 2>/dev/null || true)
-    
+
     if [[ "$rebuild" == true ]]; then
         need_build=true
     elif ! podman image exists "$image" 2>/dev/null; then
@@ -407,6 +660,140 @@ if [[ -z "$image" ]]; then
     fi
 fi
 
+base_image=$image
+config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}
+
+# What the service host can read of this machine. A machine may share every
+# path, none of them, or only some, so each one is asked separately.
+shared_workspace=true
+shared_late_binary=true
+shared_config=true
+
+if [[ "$remote_mode" == true ]]; then
+    # The probe and the copying runs need the image on the service host, so make
+    # sure it is there before anything runs quietly.
+    if ! podman image exists "$base_image" 2>/dev/null; then
+        echo "=> Pulling $base_image on the Podman service..."
+        podman pull "$base_image" >/dev/null || die "could not pull $base_image on the Podman service"
+    fi
+
+    # A bind mount source is looked up on the service host, so mounting a
+    # directory and finding a known entry in it shows whether both machines see
+    # the same files. One container per directory: a source that the service
+    # cannot resolve makes the whole container fail, not just that mount. The
+    # answer is built from two pieces so that echoing the command line cannot
+    # look like an answer.
+    path_shared() {
+        local dir=$1 marker=$2 found=""
+        [[ -d "$dir" ]] || return 1
+        found=$(podman run --rm \
+            --mount "type=bind,src=$dir,target=/late-probe,ro=true" \
+            -e "LP_MARKER=$marker" --entrypoint sh "$base_image" -c \
+            'if [ -e "/late-probe/$LP_MARKER" ]; then echo "LP"FOUND; fi' 2>/dev/null) || found=""
+        [[ "$found" == *LPFOUND* ]]
+    }
+
+    if [[ -n "${LATE_PODMAN_SKIP_BIND_PROBE:-}" ]]; then
+        shared_workspace=false
+        shared_late_binary=false
+        shared_config=false
+    else
+        probe_dir="$state_dir/bind-probe"
+        probe_token="late-podman-$$-${RANDOM:-0}"
+        if ! mkdir -p "$probe_dir" 2>/dev/null ||
+            ! printf '%s\n' "$probe_token" >"$probe_dir/probe" 2>/dev/null; then
+            shared_workspace=false
+            notice "warning: $state_dir is not writable; assuming the service host cannot read this workspace"
+        else
+            path_shared "$probe_dir" probe && shared_workspace=true || shared_workspace=false
+            rm -rf "$probe_dir"
+        fi
+
+        path_shared "$(dirname "$late_binary")" "$(basename "$late_binary")" &&
+            shared_late_binary=true || shared_late_binary=false
+
+        if [[ -d "$config_home/late" ]]; then
+            config_probe_entry=$(
+                cd "$config_home/late" &&
+                    find . -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort |
+                    head -n 1
+            )
+            path_shared "$config_home/late" "${config_probe_entry:-.}" &&
+                shared_config=true || shared_config=false
+        fi
+    fi
+
+    if $shared_workspace && $shared_late_binary && $shared_config; then
+        echo "=> The Podman service reads this machine's files, using bind mounts."
+    else
+        echo "=> The Podman service is remote and cannot read everything here ($remote_reason)."
+        $shared_workspace ||
+            echo "=> The workspace is kept in the $workspace_volume volume, copied in and back."
+        $shared_late_binary ||
+            echo "=> The late binary is added to a derived image instead of mounted."
+        $shared_config || [[ ! -d "$config_home/late" ]] ||
+            echo "=> $config_home/late is copied into the $config_volume volume."
+    fi
+fi
+
+volume_mode=false
+sync_in_allowed=true
+if [[ "$remote_mode" == true && $shared_workspace == false ]]; then
+    volume_mode=true
+    [[ "$sync_mode" == auto || "$sync_mode" == full || "$sync_mode" == in ]] || sync_in_allowed=false
+fi
+
+if [[ "$remote_mode" == true && $shared_late_binary == false ]]; then
+    # A named volume cannot replace a single file, so the late binary becomes a
+    # one-layer image on top of the selected image. Cached per image and binary.
+    binary_hash=$(compute_hash "$late_binary" "${late_siblings[@]}" 2>/dev/null || true)
+    [[ -n "$binary_hash" ]] || binary_hash=$(hash_string "$(stat -c '%s-%Y' "$late_binary" 2>/dev/null || printf '%s' "$late_binary")")
+    base_id=$(podman image inspect --format '{{.Id}}' "$base_image" 2>/dev/null || true)
+    [[ -n "$base_id" ]] || base_id=$(hash_string "$base_image")
+    runtime_image="localhost/late-podman-runtime:$(printf '%s_%s' "${binary_hash:0:12}" "${base_id:0:12}" | tr '[:upper:]' '[:lower:]')"
+
+    if [[ "$rebuild" == true ]] || ! podman image exists "$runtime_image" 2>/dev/null; then
+        echo "=> Adding the late binary to $base_image..."
+        build_ctx=$(mktemp -d)
+        cp "$late_binary" "$build_ctx/late"
+        chmod 755 "$build_ctx/late"
+        printf 'FROM %s\nCOPY late /usr/local/bin/late\n' "$base_image" > "$build_ctx/Dockerfile"
+        for sibling in "${late_siblings[@]}"; do
+            cp "$sibling" "$build_ctx"
+            chmod 755 "$build_ctx/$(basename "$sibling")"
+            printf 'COPY %s /usr/local/bin/%s\n' "$(basename "$sibling")" "$(basename "$sibling")" >>"$build_ctx/Dockerfile"
+        done
+        if ! podman build -t "$runtime_image" -f "$build_ctx/Dockerfile" "$build_ctx"; then
+            rm -rf "$build_ctx"
+            die "could not build $runtime_image; the late binary cannot be shared with a remote Podman service"
+        fi
+        rm -rf "$build_ctx"
+    fi
+    image=$runtime_image
+
+    if ! is_elf "$late_binary" && ((${#late_siblings[@]} == 0)); then
+        notice "warning: $late_binary is not an ELF binary; make sure whatever it runs is available in the image"
+    fi
+fi
+
+if $volume_mode && $sync_in_allowed; then
+    # The workspace volume belongs to one run at a time: a run that is still
+    # active on the service host would see the tree change underneath it.
+    active=$(podman ps -q --filter "label=late-podman-workspace=$clean_name" 2>/dev/null || true)
+    [[ -z "$active" ]] ||
+        die "a run of this workspace is still active on the Podman service; stop it with: podman ps --filter label=late-podman-workspace=$clean_name"
+
+    sync_marker="$state_dir/sync-hash"
+    current_manifest=$(tree_manifest "$workspace")
+    if [[ "$resync" == true || "$sync_mode" == full ]] ||
+        [[ ! -f "$sync_marker" || "$(cat "$sync_marker" 2>/dev/null)" != "$current_manifest" ]] ||
+        ! podman volume exists "$workspace_volume" 2>/dev/null; then
+        sync_in "$workspace_volume" workspace "$workspace"
+        mkdir -p "$state_dir"
+        printf '%s\n' "$current_manifest" > "$sync_marker"
+    fi
+fi
+
 post_create_cmd=""
 post_create_hash=""
 if [[ -n "$devcontainer_post_create" ]]; then
@@ -439,34 +826,100 @@ if [[ -n "$startup_command" ]]; then
     per_run_command+="$startup_command"
 fi
 
+# The zone name of this machine, for runs that cannot read /etc/localtime.
+timezone_name() {
+    local path=${1:-/etc/localtime}
+    case "$path" in
+        */zoneinfo/*)
+            printf '%s\n' "${path#*/zoneinfo/}"
+            ;;
+        *)
+            if [[ -r /etc/timezone ]]; then
+                head -n 1 /etc/timezone | tr -d '[:space:]'
+                printf '\n'
+            fi
+            ;;
+    esac
+}
+
+# An address of localhost in a variable meant for the container is usually a
+# mistake once the container runs on another machine.
+warn_localhost() {
+    local name=$1 value=$2
+    $remote_mode || return 0
+    case "$value" in
+        *://localhost* | *://127.0.0.1* | *://\[::1\]* | localhost:* | 127.0.0.1:*)
+            notice "warning: $name points at localhost, which is the Podman service host inside the container, not this machine"
+            ;;
+    esac
+}
+
 run_args=(run --rm --network=host --security-opt label=disable)
 [[ -t 0 ]] && run_args+=(-i)
 [[ -t 1 ]] && run_args+=(-t)
 
+# Labels make the run findable: a run that was interrupted can be stopped, and
+# a second run of the same workspace can be refused while the volume is busy.
+run_token="$$-${RANDOM:-0}"
 run_args+=(
-    --mount "type=bind,src=$workspace,target=/workspace"
+    --label "late-podman-workspace=$clean_name"
+    --label "late-podman-run=$run_token"
+)
+
+run_args+=(
     --workdir /workspace
-    --mount "type=bind,src=$late_binary,target=/usr/local/bin/late,ro=true"
     --volume late-podman-sessions:/root/.local/share/late
     --volume "late-podman-cache-${clean_name}:/root/.cache"
     --entrypoint bash
     -e TERM="${TERM:-xterm-256color}"
 )
 
+if $volume_mode; then
+    run_args+=(--mount "type=volume,source=$workspace_volume,target=/workspace")
+else
+    run_args+=(--mount "type=bind,src=$workspace,target=/workspace")
+fi
+
+if $shared_late_binary; then
+    run_args+=(--mount "type=bind,src=$late_binary,target=/usr/local/bin/late,ro=true")
+    for sibling in "${late_siblings[@]}"; do
+        run_args+=(--mount "type=bind,src=$sibling,target=/usr/local/bin/$(basename "$sibling"),ro=true")
+    done
+fi
+
 for mount_spec in "${devcontainer_mounts[@]}"; do
+    if [[ "$remote_mode" == true && $shared_workspace == false && -z "${LATE_PODMAN_KEEP_DC_MOUNTS:-}" ]]; then
+        case "$mount_spec" in
+            *type=volume* | *type=tmpfs*) ;;
+            *source=* | *src=*)
+                notice "warning: not applying the devcontainer mount '$mount_spec': the service host cannot read paths of this machine"
+                continue
+                ;;
+        esac
+    fi
     run_args+=(--mount "$mount_spec")
 done
 
 for env_var in "${devcontainer_env[@]}"; do
     run_args+=(-e "$env_var")
+    warn_localhost "${env_var%%=*}" "${env_var#*=}"
 done
 
 for env_var in "${cli_env[@]}"; do
     run_args+=(-e "$env_var")
+    warn_localhost "${env_var%%=*}" "${env_var#*=}"
 done
 
 if [[ -v TZ ]]; then
     run_args+=(-e "TZ=$TZ")
+elif $remote_mode; then
+    host_timezone=$(timezone_name)
+    [[ -n "$host_timezone" ]] || host_timezone=$(timezone_name "$(readlink -f /etc/localtime 2>/dev/null || true)")
+    if [[ -n "$host_timezone" ]]; then
+        run_args+=(-e "TZ=$host_timezone")
+    else
+        notice "warning: could not determine the local time zone; set TZ to keep container clocks consistent"
+    fi
 elif [[ -f /etc/localtime ]]; then
     run_args+=(--mount "type=bind,src=/etc/localtime,target=/etc/localtime,ro=true")
 fi
@@ -496,20 +949,39 @@ if [[ "$host_gpg_format" == "ssh" && -n "$host_signing_key" ]]; then
 fi
 
 if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
-    run_args+=(
-        --mount "type=bind,src=$SSH_AUTH_SOCK,target=/tmp/ssh-agent.sock"
-        -e SSH_AUTH_SOCK=/tmp/ssh-agent.sock
-    )
+    if $remote_mode; then
+        notice "warning: SSH_AUTH_SOCK is a socket on this machine and cannot be shared with a remote service; commits made in the container will not use the agent"
+    else
+        run_args+=(
+            --mount "type=bind,src=$SSH_AUTH_SOCK,target=/tmp/ssh-agent.sock"
+            -e SSH_AUTH_SOCK=/tmp/ssh-agent.sock
+        )
+    fi
 fi
 
-config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}
 if [[ -d "$config_home/late" ]]; then
-    run_args+=(--mount "type=bind,src=$config_home/late,target=/root/.config/late,ro=true")
+    if $shared_config; then
+        run_args+=(--mount "type=bind,src=$config_home/late,target=/root/.config/late,ro=true")
+    elif ! $sync_in_allowed; then
+        notice "warning: $config_home/late is not copied to the service host (LATE_PODMAN_SYNC=$sync_mode)"
+    else
+        config_marker="$state_dir/config-hash"
+        current_config_hash=$(tree_manifest "$config_home/late")
+        if [[ "$resync" == true ]] ||
+            [[ ! -f "$config_marker" || "$(cat "$config_marker" 2>/dev/null)" != "$current_config_hash" ]] ||
+            ! podman volume exists "$config_volume" 2>/dev/null; then
+            sync_in "$config_volume" "Late configuration" "$config_home/late"
+            mkdir -p "$state_dir"
+            printf '%s\n' "$current_config_hash" > "$config_marker"
+        fi
+        run_args+=(--mount "type=volume,source=$config_volume,target=/root/.config/late,ro=true")
+    fi
 fi
 
 for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL COLORTERM LANG LC_ALL; do
     if [[ -v "$variable" ]]; then
         run_args+=(-e "$variable=${!variable}")
+        warn_localhost "$variable" "${!variable}"
     fi
 done
 
@@ -539,4 +1011,54 @@ fi
 
 exec /usr/local/bin/late --i-promise-i-have-backups-and-will-not-file-issues "$@"'
 
-exec podman "${run_args[@]}" "$image" -c "$container_script" late-podman "$git_setup" "$post_create_cmd" "$post_create_hash" "$per_run_command" "${late_args[@]}"
+container_cmd=(
+    "$image" -c "$container_script" late-podman
+    "$git_setup" "$post_create_cmd" "$post_create_hash" "$per_run_command"
+    "${late_args[@]}"
+)
+
+if ! $volume_mode || [[ "$sync_mode" == none || "$sync_mode" == in ]]; then
+    # Replace this shell with the client, as before. The function cannot be
+    # exec'd, so the global options are spelled out here.
+    exec "$podman_bin" "${podman_global[@]}" "${run_args[@]}" "${container_cmd[@]}"
+fi
+
+# The workspace lives on the service host, so whatever the run changes has to
+# come back, even when Late is interrupted.
+finish() {
+    local status=$?
+    trap - EXIT INT TERM
+    # A client that was killed leaves the container running on the service host,
+    # where it would keep changing the workspace after the copy back.
+    stop_active_run
+    sync_out "$workspace_volume" workspace "$workspace" || true
+    current_manifest=$(tree_manifest "$workspace")
+    mkdir -p "$state_dir"
+    printf '%s\n' "$current_manifest" > "$state_dir/sync-hash"
+    return $status
+}
+
+status=0
+
+# Podman forwards INT and TERM to the container, so the client returns once the
+# run has ended; the traps cover a client that was killed without that, and the
+# EXIT trap brings the workspace back in both cases.
+stop_active_run() {
+    local active
+    active=$(podman ps -q --filter "label=late-podman-run=$run_token" 2>/dev/null || true)
+    [[ -z "$active" ]] || podman stop --time 3 $active >/dev/null 2>&1 || true
+}
+
+interrupted() {
+    local status=$1
+    echo "=> Interrupted; stopping the run on the Podman service..."
+    stop_active_run
+    exit $status
+}
+
+trap 'finish' EXIT
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+
+podman "${run_args[@]}" "${container_cmd[@]}" || status=$?
+exit $status
