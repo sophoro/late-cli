@@ -24,10 +24,14 @@ func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 		def := name == "use-tools" || name == "enable-bash" || name == "enable-subagents"
 		fs.Bool(name, def, "usage of "+name)
 	}
-	strs := []string{"system-prompt", "system-prompt-file", "append-system-prompt", "theme", "prompt", "logit-bias", "subagent-logit-bias", "compaction-mode", "replay-shadow"}
+	strs := []string{"system-prompt", "system-prompt-file", "append-system-prompt", "theme", "prompt", "logit-bias", "subagent-logit-bias", "compaction-mode", "replay-shadow", "calibrate-samples"}
 	for _, name := range strs {
 		fs.String(name, "", "usage of "+name)
 	}
+	fs.Bool("calibrate-compaction", false, "usage of calibrate-compaction")
+	fs.Bool("calibrate-curve", false, "usage of calibrate-curve")
+	fs.Float64("calibrate-max-loss", 0.1, "usage of calibrate-max-loss")
+	fs.Int("calibrate-min-used", 10, "usage of calibrate-min-used")
 	fs.Int("subagent-max-turns", 500, "usage of subagent-max-turns")
 	fs.Int("max-stream-retries", 100, "usage of max-stream-retries")
 	fs.Float64("compaction-threshold", 0.35, "usage of compaction-threshold")

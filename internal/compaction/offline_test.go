@@ -218,7 +218,7 @@ func TestOfflinePipelineHistoryScorer(t *testing.T) {
 // three real stages locally (no backend resolved, no key, no network) and
 // passes by construction. The report names the scripted backend on stage 0.
 func TestRunPreflightOfflinePasses(t *testing.T) {
-	results, ok := RunPreflightOffline(context.Background())
+	results, _, ok := RunPreflightOffline(context.Background())
 	if !ok {
 		t.Fatalf("RunPreflightOffline() ok = false, want all stages to pass:\n%s", FormatCheckReport(results, ok))
 	}

@@ -96,15 +96,27 @@ type CheckResult struct {
 // pipeline) that sends ONE attempt per request: a preflight names what broke,
 // it does not ride out an outage with retries. The offline preflight
 // (RunPreflightOffline) runs the same stages over the scripted scorer.
-func RunPreflight(ctx context.Context, backend ResolvedBackend, apiKey string, hc *http.Client) ([]CheckResult, bool) {
+func RunPreflight(ctx context.Context, backend ResolvedBackend, apiKey string, hc *http.Client) ([]CheckResult, ModelUsage, bool) {
 	return runPreflightStages(ctx, newCheckClient(backend, apiKey, hc), backendDetail(backend, apiKey))
+}
+
+// usageReporter is satisfied by scorers that tally billed usage (the real
+// DecisionClient); the offline scripted scorer does not, and its preflight
+// prints no usage line — the reference condition "input tokens > 0" holds.
+type usageReporter interface{ Usage() ModelUsage }
+
+func usageOf(scorer Scorer) ModelUsage {
+	if u, ok := scorer.(usageReporter); ok {
+		return u.Usage()
+	}
+	return ModelUsage{}
 }
 
 // runPreflightStages is the three-stage body shared by the backend preflight
 // (RunPreflight) and the offline one (RunPreflightOffline): scorer scores
 // every stage, backendLine is stage 0's opening line. Stage order and the
 // stop-at-first-failure contract are documented on RunPreflight.
-func runPreflightStages(ctx context.Context, scorer Scorer, backendLine string) ([]CheckResult, bool) {
+func runPreflightStages(ctx context.Context, scorer Scorer, backendLine string) ([]CheckResult, ModelUsage, bool) {
 	results := make([]CheckResult, 0, 4)
 
 	// Stage 0 — backend: the report's opening line (name, endpoint, model,
@@ -123,7 +135,7 @@ func runPreflightStages(ctx context.Context, scorer Scorer, backendLine string) 
 	qr := CheckResult{Stage: CheckStageQuestions, Latency: time.Since(start)}
 	if qErr != nil {
 		qr.Detail = failureDetail(qErr)
-		return append(results, qr), false
+		return append(results, qr), usageOf(scorer), false
 	}
 	qr.OK = true
 	qr.Detail = "3/3 questions answered with numeric scores (noul protocol)"
@@ -139,15 +151,15 @@ func runPreflightStages(ctx context.Context, scorer Scorer, backendLine string) 
 	gr := CheckResult{Stage: CheckStageGate, Latency: time.Since(start)}
 	if gErr != nil {
 		gr.Detail = failureDetail(gErr)
-		return append(results, gr), false
+		return append(results, gr), usageOf(scorer), false
 	}
 	if !strings.Contains(compacted.CompactText, "[[elided id=r:") {
 		gr.Detail = "gate relocated nothing: no [[elided id=r: pointer in the compacted output (no segment scored below the keep threshold 1.0)"
-		return append(results, gr), false
+		return append(results, gr), usageOf(scorer), false
 	}
 	if store.Len() < 1 {
 		gr.Detail = "gate produced pointers but the store gained no record: expanding them would fail"
-		return append(results, gr), false
+		return append(results, gr), usageOf(scorer), false
 	}
 	gr.OK = true
 	gr.Detail = fmt.Sprintf("gate relocated %d run(s) — %d of %d segments, %d tokens — into %d store record(s)",
@@ -162,11 +174,11 @@ func runPreflightStages(ctx context.Context, scorer Scorer, backendLine string) 
 	er := CheckResult{Stage: CheckStageExpand, Latency: time.Since(start)}
 	if expanded != original {
 		er.Detail = fmt.Sprintf("reconstructed text differs from the original (%d vs %d bytes)", len(expanded), len(original))
-		return append(results, er), false
+		return append(results, er), usageOf(scorer), false
 	}
 	er.OK = true
 	er.Detail = fmt.Sprintf("%d pointer(s) expanded back byte for byte (%d bytes)", len(compacted.Elided), len(original))
-	return append(results, er), true
+	return append(results, er), usageOf(scorer), true
 }
 
 // ProbeBackend is the light startup probe (Step 16): one ScoreBatch with a

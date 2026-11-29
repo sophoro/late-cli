@@ -219,10 +219,12 @@ type DecisionClient struct {
 	http    *http.Client
 
 	// unavailable is the poison flag: set the moment the backend rejects
-	// auth (401/403), which no retry or re-sent key can fix. Once set,
-	// ScoreBatch fails open without touching the network and Unavailable()
-	// lets callers stop asking for the rest of the session (no per-message
-	// request storms against a backend that can only say 401 again).
+	// auth (401), which no retry or re-sent key can fix. (403 is a content
+	// Rejected verdict, not an auth failure — see classifyStatus.) Once
+	// set, ScoreBatch fails open without touching the network and
+	// Unavailable() lets callers stop asking for the rest of the session
+	// (no per-message request storms against a backend that can only say
+	// 401 again).
 	unavailable atomic.Bool
 
 	// Retry knobs. Unexported fields rather than constants solely so
@@ -231,10 +233,15 @@ type DecisionClient struct {
 	maxAttempts int
 	baseBackoff time.Duration
 	maxBackoff  time.Duration
+
+	// usage tallies every successful decisions response (reference
+	// HttpJevClient.usage): the -check-compaction report prints requests,
+	// input tokens and cost from it.
+	usage usageAccumulator
 }
 
 // Unavailable reports whether the client has been poisoned by an auth
-// rejection (401/403): the backend refused the credentials, so scoring is
+// rejection (401): the backend refused the credentials, so scoring is
 // disabled for the rest of the session. Callers check this to stop asking
 // for scores; ScoreBatch itself keeps failing open (keep scores, typed
 // KindAuth errors) without touching the network.
@@ -519,8 +526,15 @@ func (c *DecisionClient) attemptRaw(ctx context.Context, body []byte, op string)
 		// any other transient failure.
 		return nil, decisionUsage{}, unavailableError(0, op, fmt.Errorf("decode decisions response: %w", err))
 	}
+	// Reference parity (jev.py record): every decoded response counts a
+	// request; absent usage records as zeros.
+	c.usage.record(decoded.Usage.InputTokens, decoded.Usage.OutputTokens)
 	return decoded.Answers, decoded.Usage, nil
 }
+
+// Usage is the client's decisions-call usage tally (reference
+// HttpJevClient.usage), snapshotted for reporting.
+func (c *DecisionClient) Usage() ModelUsage { return c.usage.snapshot() }
 
 // newDecisionStatusError converts a non-200 response into a
 // *DecisionStatusError, reading the error body once and bounded.

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -141,6 +142,11 @@ func main() {
 	compactionModeReq := flag.String("compaction-mode", "", "Tool-output compaction stage: off, shadow (score + shadow log only), or enabled (also relocate low-scoring segments; adds the expand tool). Overrides config.json compaction-mode. Default: shadow.")
 	compactionThresholdReq := flag.Float64("compaction-threshold", compaction.DefaultRelocationThreshold, "Score (0-1] below which tool-output segments are elided when -compaction-mode=enabled. Overrides config.json compaction-threshold; default 0.35.")
 	replayShadowReq := flag.String("replay-shadow", "", "Replay the default shadow log at the given comma-separated thresholds (e.g. 0.10,0.35,0.50): print the kept/relocated/tokens-saved/still-missed table plus the false-negative rate, then exit. Read-only; the TUI does not start.")
+	calibrateReq := flag.Bool("calibrate-compaction", false, "Fit per-source keep thresholds to what the agent actually used (expand/hit outcomes in the default shadow log): print the fitted default plus the per-tool overrides as paste-ready compaction-threshold / compaction-thresholds JSON, then exit. Read-only; the TUI does not start.")
+	calibrateSamplesReq := flag.String("calibrate-samples", "", "With -calibrate-compaction: read usage samples from this JSONL file ({\"source\",\"kind\",\"score\",\"tokens\",\"used\"} per line) instead of the shadow log.")
+	calibrateMaxLossReq := flag.Float64("calibrate-max-loss", 0.1, "With -calibrate-compaction: largest share (0-1) of used segments the fitted thresholds may still elide. Default 0.1.")
+	calibrateMinUsedReq := flag.Int("calibrate-min-used", 10, "With -calibrate-compaction: fewest used samples a group needs for its own threshold; thinner groups inherit. Default 10.")
+	calibrateCurveReq := flag.Bool("calibrate-curve", false, "With -calibrate-compaction: also print the per-group elided/lost curves behind the fit.")
 	checkCompactionReq := flag.Bool("check-compaction", false, "Run the compaction preflight against the resolved System One backend — real requests checking (1) decisions answers and parse, (2) the gate relocates something from a real tool output, (3) a pointer expands back byte for byte — print the per-stage report and exit (0 pass, 1 fail; the TUI does not start). Pairs with -compaction-mode. With config.json compaction-backend \"offline\" the same three stages run against the deterministic local scripted scorer: no key, no network.")
 	maxAsyncSubagentsReq := flag.Int("max-async-subagents", 0, "Maximum number of concurrent subagents (default: 1, or from config)")
 
@@ -185,6 +191,19 @@ func main() {
 			os.Exit(1)
 		}
 		if err := runReplayShadow(thresholds); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// -calibrate-compaction: the read-only sibling of -replay-shadow — fit
+	// keep thresholds to the (score, used) pairs the shadow log recorded
+	// (or an explicit samples JSONL) and print the GateConfig-shaped
+	// result, then exit. Same pre-LoadConfig placement and reasoning: the
+	// fit consumes only the log file.
+	if *calibrateReq {
+		if err := runCalibrate(*calibrateSamplesReq, *calibrateMaxLossReq, *calibrateMinUsedReq, *calibrateCurveReq); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -1410,8 +1429,9 @@ func runCompactionCheck(offline bool) int {
 	if offline {
 		ctx, cancel := context.WithTimeout(context.Background(), compactionCheckTimeout)
 		defer cancel()
-		results, ok := compaction.RunPreflightOffline(ctx)
+		results, usage, ok := compaction.RunPreflightOffline(ctx)
 		fmt.Print(compaction.FormatCheckReport(results, ok))
+		fmt.Print(compaction.FormatUsageLine(usage))
 		if !ok {
 			return 1
 		}
@@ -1424,8 +1444,9 @@ func runCompactionCheck(offline bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), compactionCheckTimeout)
 	defer cancel()
-	results, ok := compaction.RunPreflight(ctx, backend, "", nil)
+	results, usage, ok := compaction.RunPreflight(ctx, backend, "", nil)
 	fmt.Print(compaction.FormatCheckReport(results, ok))
+	fmt.Print(compaction.FormatUsageLine(usage))
 	if !ok {
 		return 1
 	}
@@ -1547,6 +1568,77 @@ func formatReplayTable(rows []compaction.ReplayRow, ffr float64) string {
 	tw.Flush()
 	fmt.Fprintf(&b, "\nfalse-negative rate: %.1f%%\n", ffr*100)
 	return b.String()
+}
+
+// runCalibrate is the -calibrate-compaction entry point: gather usage
+// samples (an explicit JSONL file, or rebuilt from the default shadow log),
+// fit thresholds to them, and print the GateConfig-shaped result. The fit
+// is read-only — nothing is written anywhere.
+func runCalibrate(samplesPath string, maxLoss float64, minUsed int, showCurve bool) error {
+	var samples []compaction.UsageSample
+	if samplesPath != "" {
+		loaded, err := compaction.LoadUsageSamples(samplesPath)
+		if err != nil {
+			return err
+		}
+		samples = loaded
+	} else {
+		path, err := compaction.DefaultShadowPath()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				fmt.Printf("No shadow log at %s — nothing scored yet (compaction modes shadow and enabled write it).\n", path)
+				return nil
+			}
+			return err
+		}
+		shadowLog, err := compaction.NewShadowLogAt(path)
+		if err != nil {
+			return err
+		}
+		samples, err = shadowLog.UsageSamples()
+		if err != nil {
+			return err
+		}
+	}
+	if len(samples) == 0 {
+		fmt.Println("No admit decisions to calibrate from — score some tool output first (compaction-mode shadow or enabled).")
+		return nil
+	}
+	used := 0
+	for _, s := range samples {
+		if s.Used {
+			used++
+		}
+	}
+	fmt.Printf("Usage samples: %d segments, %d used (max loss %.0f%%, min used %d)\n\n",
+		len(samples), used, maxLoss*100, minUsed)
+	def, overrides, err := compaction.FitThresholds(samples, maxLoss, minUsed, nil)
+	if err != nil {
+		return err
+	}
+	if showCurve {
+		sources := map[string]bool{}
+		for _, s := range samples {
+			sources[s.Source] = true
+		}
+		groups := []string{"*"}
+		for g := range sources {
+			groups = append(groups, g)
+		}
+		sort.Strings(groups[1:])
+		fmt.Print(compaction.RenderCurve(samples, groups))
+		fmt.Println()
+	}
+	out, err := json.MarshalIndent(map[string]any{"keep_threshold": def, "thresholds": overrides}, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	fmt.Println("\nPaste as config.json \"compaction-threshold\" and \"compaction-thresholds\".")
+	return nil
 }
 
 // toExecutorCompactionReport maps a session history-compaction report onto

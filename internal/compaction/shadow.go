@@ -101,6 +101,13 @@ type ShadowEntry struct {
 	// labels["profile"]. Additive: keep-only decisions and legacy lines
 	// simply lack it.
 	Profile *Profile `json:"profile,omitempty"`
+	// Source is the origin the admit decision scored ("tool:<name>", the
+	// reference log's source) and SegKind the segment's kind — the two
+	// grouping keys calibration needs (tool:read vs tool:bash behave
+	// differently). Additive: legacy lines lack them and calibrate under
+	// the empty group.
+	SegKind string `json:"seg_kind,omitempty"`
+	Source  string `json:"source,omitempty"`
 	// Quarantined marks an admit decision where the segment was relocated
 	// for SAFETY (injection probability at/above the threshold, or the
 	// scorer firewall refused to read it) rather than for score. Additive.

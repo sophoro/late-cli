@@ -206,7 +206,7 @@ The scorer is keep-biased by design, so real scores on dense, code-heavy session
 A provider that caps the request body (many proxies reject bodies over ~2 MB) answers every turn with `API error (413)` — Late renders it as *"request body exceeds this provider's limit (413): compact the context with /jev-compact-context (consider raising compaction-threshold in config.json) or start a new session with /new"*. With `compaction-mode: enabled`, the TUI also automatically runs ONE recovery compaction pass (never a loop — at most once per conversation, until `/new`). Work through this playbook:
 
 1. **Measure first**: `late -replay-shadow=0.35,0.5,0.65,0.8` re-decides your existing shadow log at each threshold (read-only, no scorer round trips) and prints the kept/relocated/tokens-saved/still-missed table per threshold, so you can see which cutoff would actually free the space you need.
-2. **Set the threshold**: put the winning value in `config.json` as `"compaction-threshold": 0.65` (or pass `-compaction-threshold=0.65` for a single run) and restart `late`.
+2. **Set the threshold**: put the winning value in `config.json` as `"compaction-threshold": 0.65` (or pass `-compaction-threshold=0.65` for a single run) and restart `late`. If you have worked long enough to have expanded pointers or recall hits in your log, prefer `late -calibrate-compaction` for this step — it fits the threshold to what you actually went back for, per tool, instead of a single global guess.
 3. **If nothing relocates even at a high threshold**, the session is genuinely dense: start a new session with `/new` and re-seed only the context that matters.
 
 ### Pointers and the record store
@@ -221,6 +221,8 @@ An elided run of segments is replaced by one pointer line standing exactly where
 * `lines` is the run's 1-based line range in the original output, `tokens` its token count, and the quoted summary is a 120-char preview so the agent can decide whether the `expand` tool is worth calling.
 
 Under `compaction-mode: enabled` the originals are persisted to an append-only JSONL store at `~/.local/share/late/compaction-store.jsonl`, so pointers saved into a session history still resolve — and `expand` still works — after `late` exits. If the store cannot be opened, compaction degrades to in-memory (with a warning): the session keeps working, only cross-restart pointer resolution is lost.
+
+Enabled mode also registers a second retrieval tool, `recall`: where `expand` needs the exact pointer id, `recall` finds stored output from a loose description ("the traceback from when the date tests failed"), optionally narrowed by a name it mentions, what kind of output it was (`type`) or what it was for (`role`). It shortlists lexically (BM25 over the store), reranks the candidates with the scorer against your query, and returns original text — whole records while they fit the budget, budgeted excerpts around the matching lines otherwise (each excerpt advertises the record id so `expand` can fetch the rest). Finally, the pipeline tracks supersession from what the agent *did*: when a later command reruns an earlier one, re-reads the same lines, or writes a file an earlier output showed, the affected originals are flagged — `expand` and `recall` prepend a "possibly out of date" note above the text so a current copy can win.
 
 ### Gate safety knobs
 
@@ -239,6 +241,15 @@ late -replay-shadow=0.10,0.35,0.50   # replay the shadow log at other thresholds
 
 * `-check-compaction` runs the three stages the reference `check.py` runs — (1) decisions answers parse, (2) the gate actually relocates something from a real ~2KB tool output, (3) a pointer expands back byte for byte — prints a per-stage report with latencies, and exits 0/1 without starting the TUI. Run it after configuring a backend and before trusting the feature; the first failing stage names what broke (bad key, malformed request, unreachable server).
 * `-replay-shadow=<thresholds>` is read-only offline replay: it re-decides every logged score at each comma-separated threshold (no scorer round trips) and prints the kept/relocated/tokens-saved/still-missed table plus the false-negative rate, so you can pick the elision threshold from your own traffic instead of the default (see the 413 playbook above).
+
+### Calibrating thresholds to what you actually used (`-calibrate-compaction`)
+
+```bash
+late -calibrate-compaction              # fit from the default shadow log
+late -calibrate-compaction -calibrate-curve   # also print the per-group curves
+```
+
+The gate score is a prior; whether the agent later *needed* an output is observable — you expanded its pointer, or a recall returned it. `-calibrate-compaction` rebuilds (score, used) samples from the shadow log's decision lines plus its expand/hit outcome lines and, for each group (a tool like `tool:bash`, or a tool and segment kind like `tool:read/code`), picks the highest grid threshold that still elides at most `-calibrate-max-loss` (default 10%) of the segments that turned out to be used. Groups with fewer than `-calibrate-min-used` (default 10) used samples inherit their parent's threshold, so thin groups never get a threshold fitted to noise. The output is paste-ready `config.json`: a global `"compaction-threshold"` plus per-group `"compaction-thresholds"` overrides (only where they differ from the inherited value — every entry is a real finding). Read-only, like `-replay-shadow`; `-calibrate-samples=<file.jsonl>` fits an explicit sample file instead of the log.
 
 ### Offline demo (`compaction-backend: "offline"`)
 

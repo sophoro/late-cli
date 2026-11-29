@@ -61,7 +61,7 @@ func TestOfflineBackendNeedsNoEnvKeys(t *testing.T) {
 func TestCheckCompactionOfflinePassPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	results, ok := compaction.RunPreflightOffline(ctx)
+	results, _, ok := compaction.RunPreflightOffline(ctx)
 	if !ok {
 		t.Fatalf("offline preflight failed:\n%s", compaction.FormatCheckReport(results, ok))
 	}

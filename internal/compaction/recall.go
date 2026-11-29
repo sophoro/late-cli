@@ -559,6 +559,17 @@ func (p *Pipeline) Recall(ctx context.Context, params RecallParams) ([]RecallHit
 		})
 		chosen[rec.ID] = true
 		store.Touch(rec.ID, false, true)
+		// The outcome line is what turns this hit into a "used" sample for
+		// calibration: like expand, both the record id and every segment id
+		// (the admit decision lines name segments).
+		if p.shadow != nil {
+			_ = p.shadow.AppendOutcome(EntryTypeHit, rec.ID, 0)
+			for _, segID := range rec.SegmentIDs {
+				if segID != "" {
+					_ = p.shadow.AppendOutcome(EntryTypeHit, segID, 0)
+				}
+			}
+		}
 	}
 
 	// One kind=retrieve decision per reranked card — the same shape the

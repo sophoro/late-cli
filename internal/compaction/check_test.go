@@ -46,7 +46,7 @@ func checkBackend(url string) ResolvedBackend {
 // the backend stage 0 first.
 func TestRunPreflightAllPass(t *testing.T) {
 	d := newDecisionsServer(t, echoHandler) // probe ids score 0.42, seg ids 0.01*N
-	results, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
+	results, _, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
 	if !ok {
 		t.Fatalf("RunPreflight() ok = false, want all stages to pass:\n%s", FormatCheckReport(results, ok))
 	}
@@ -84,7 +84,7 @@ func TestRunPreflightAllPass(t *testing.T) {
 // class named, and the later stages never run.
 func TestRunPreflightAuthFailure(t *testing.T) {
 	d := newDecisionsServer(t, statusHandler(http.StatusUnauthorized, `{"error": {"message": "bad key"}}`))
-	results, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
+	results, _, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
 	if ok {
 		t.Fatal("RunPreflight() ok = true, want the auth failure to fail the run")
 	}
@@ -107,7 +107,7 @@ func TestRunPreflightAuthFailure(t *testing.T) {
 // model's signature failure) is named as a malformed request, not an outage.
 func TestRunPreflightValidationFailure(t *testing.T) {
 	d := newDecisionsServer(t, statusHandler(http.StatusUnprocessableEntity, `{"error": {"message": "model too small"}}`))
-	results, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
+	results, _, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
 	if ok {
 		t.Fatal("RunPreflight() ok = true, want the validation failure to fail the run")
 	}
@@ -132,7 +132,7 @@ func TestRunPreflightUnreachable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	results, ok := RunPreflight(context.Background(), checkBackend("http://"+addr), "", nil)
+	results, _, ok := RunPreflight(context.Background(), checkBackend("http://"+addr), "", nil)
 	if ok {
 		t.Fatal("RunPreflight() ok = true, want the unreachable backend to fail the run")
 	}
@@ -149,7 +149,7 @@ func TestRunPreflightUnreachable(t *testing.T) {
 // keep threshold — the gate stage must say so instead of passing vacuously.
 func TestRunPreflightUniformKeepScoresFailGate(t *testing.T) {
 	d := newDecisionsServer(t, allScoresHandler(1.0))
-	results, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
+	results, _, ok := RunPreflight(context.Background(), checkBackend(d.srv.URL), "", nil)
 	if ok {
 		t.Fatal("RunPreflight() ok = true, want the vacuous gate to fail the run")
 	}

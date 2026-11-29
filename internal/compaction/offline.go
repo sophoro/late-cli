@@ -142,6 +142,6 @@ func offlineBackendDetail() string {
 // self-test. The boolean is the overall verdict; the stage contract
 // (stop at the first failure, stage 0 first) is RunPreflight's. ctx only
 // bounds the local work (cancellation), never network I/O — there is none.
-func RunPreflightOffline(ctx context.Context) ([]CheckResult, bool) {
+func RunPreflightOffline(ctx context.Context) ([]CheckResult, ModelUsage, bool) {
 	return runPreflightStages(ctx, ScriptedScorer{}, offlineBackendDetail())
 }

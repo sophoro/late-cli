@@ -392,6 +392,8 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 				Decision:  decision,
 				Threshold: floor,
 				Kind:      DecisionKindAdmit,
+				Source:    source,
+				SegKind:   string(s.Kind),
 			}
 			if prof, ok := out.Profiles[s.ID]; ok {
 				profCopy := prof
