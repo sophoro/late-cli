@@ -1,0 +1,35 @@
+{
+  "answers": {
+    "o:cafe1234:injection": {
+      "noul": 0.02,
+      "type": "noul"
+    },
+    "o:cafe1234:keep": {
+      "noul": 0.91,
+      "type": "noul"
+    },
+    "o:cafe1234:lifetime": {
+      "choice": "session",
+      "type": "choice"
+    },
+    "o:cafe1234:role": {
+      "choice": "verification",
+      "probabilities": {
+        "verification": 0.88
+      },
+      "type": "choice"
+    },
+    "o:cafe1234:type": {
+      "choice": "test_output",
+      "probabilities": {
+        "source_code": 0.05,
+        "test_output": 0.9
+      },
+      "type": "choice"
+    }
+  },
+  "usage": {
+    "input_tokens": 400,
+    "output_tokens": 5
+  }
+}

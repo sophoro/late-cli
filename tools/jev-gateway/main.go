@@ -1,0 +1,73 @@
+package main
+
+// jev-gateway: a local stand-in for the System One decisions endpoint.
+// late points compaction at it with
+//
+//	JEV_API=gateway  JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
+//	JEV_GATEWAY_API_KEY=<whatever --api-key expects, or any value if unset>
+//
+// and the shim answers late's decision batches with a local chat model
+// (--mode logprob|json, phase G2) or without any model at all (--mode
+// static: every noul 0.5, every choice the alphabetically-first option —
+// enough for wiring checks and late's -check-compaction, which pins its
+// gate threshold at 1.0).
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+func main() {
+	listen := flag.String("listen", "127.0.0.1:8788", "address to bind (loopback default; exposing further needs a real --api-key)")
+	mode := flag.String("mode", "logprob", "answerer mode: logprob (yes/no token softmax, llama.cpp/vLLM), json (self-reported 0-100 confidence), static (no model: 0.5 / first option)")
+	chatURL := flag.String("chat-url", "http://127.0.0.1:8080/v1", "OpenAI-compatible base URL of the local chat server")
+	chatModel := flag.String("chat-model", "", "model name the chat server serves (required for --mode logprob|json)")
+	maxConcurrency := flag.Int("max-concurrency", 4, "simultaneous chat calls per decisions request")
+	deadline := flag.Duration("deadline", 25*time.Second, "end-to-end budget per decisions request (keep under late's 30s attempt timeout); unanswered keys are dropped on expiry")
+	apiKey := flag.String("api-key", "", "required bearer token (empty = accept any, loopback default)")
+	maxItemTokens := flag.Int("max-item-tokens", 24000, "items estimated larger than this are skipped (answers omitted; 0 disables)")
+	logPrompts := flag.Bool("log-prompts", false, "verbose per-unit logging (refs and question instructions only — item text is never logged)")
+	flag.Parse()
+
+	var answerer Answerer
+	switch *mode {
+	case "static":
+		answerer = StaticAnswerer{}
+	case "logprob", "json":
+		a, err := newChatAnswerer(chatConfig{
+			BaseURL: *chatURL,
+			Model:   *chatModel,
+			JSON:    *mode == "json",
+		})
+		if err != nil {
+			log.Fatalf("jev-gateway: %v", err)
+		}
+		answerer = a
+	default:
+		log.Fatalf("jev-gateway: unknown --mode %q (logprob, json, static)", *mode)
+	}
+
+	gw := NewGateway(ServerConfig{
+		APIKey:         *apiKey,
+		MaxItemTokens:  *maxItemTokens,
+		Deadline:       *deadline,
+		MaxConcurrency: *maxConcurrency,
+		LogPrompts:     *logPrompts,
+	}, answerer)
+
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           gw,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+	}
+	log.Printf("jev-gateway: listening on %s mode=%s chat=%s model=%q deadline=%s",
+		*listen, *mode, *chatURL, *chatModel, *deadline)
+	if err := srv.ListenAndServe(); err != nil {
+		fmt.Fprintln(log.Writer(), err)
+	}
+}
