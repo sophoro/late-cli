@@ -918,7 +918,7 @@ func main() {
 				// The expand tool returns relocated originals. Registered on
 				// the main registry before any spawn: subagents inherit it
 				// (and the same store) from the parent registry.
-				sess.Registry.Register(tool.ExpandTool{Store: store})
+				sess.Registry.Register(tool.ExpandTool{Store: store, Notes: pipeline})
 				compactionStore = store
 			}
 			// Shared by the root agent and every subagent: ExecuteToolCalls

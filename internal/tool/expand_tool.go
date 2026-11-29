@@ -61,6 +61,18 @@ type expandOutcomeStore interface {
 // log; see recordExpandOutcome.
 type ExpandTool struct {
 	Store ExpandStore
+	// Notes (optional, P3 supersession) supplies the staleness note shown
+	// ABOVE the original: when the recorded tool call has since been
+	// superseded (the same thing shown again) or made stale (a later write
+	// touched the file), the agent is told before it reads the text.
+	// *compaction.Pipeline implements it.
+	Notes ExpandNotes
+}
+
+// ExpandNotes renders the staleness note for a recorded tool-call id
+// ("" when nothing superseded it).
+type ExpandNotes interface {
+	SupersedeNote(callID string) string
 }
 
 func (t ExpandTool) Name() string { return ExpandToolName }
@@ -116,6 +128,15 @@ func (t ExpandTool) Execute(ctx context.Context, args json.RawMessage) (string, 
 		return "", fmt.Errorf("unknown elided id %q", id)
 	}
 	t.recordExpandOutcome(id)
+	if t.Notes != nil {
+		if os, ok := t.Store.(expandOutcomeStore); ok {
+			if rec, ok := os.GetRecord(id); ok && rec.Origin.Ref != "" {
+				if note := t.Notes.SupersedeNote(rec.Origin.Ref); note != "" {
+					original = note + "\n" + original
+				}
+			}
+		}
+	}
 	return original, nil
 }
 

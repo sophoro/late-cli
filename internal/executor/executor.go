@@ -116,6 +116,27 @@ type ToolResultCompactor interface {
 	CompactToolResult(ctx context.Context, toolName, result string) string
 }
 
+// ToolCallObserver is the optional supersession extension (P3) of the
+// compaction stage: it observes EVERY executed tool call — name plus raw
+// argument JSON — whether or not the result gets compacted, because an
+// edit prints nothing yet still makes earlier outputs stale.
+// *compaction.Pipeline implements it; observeToolCall below consults it
+// whenever a compactor is installed.
+type ToolCallObserver interface {
+	ObserveToolCall(callID, toolName, argsJSON string)
+}
+
+// observeToolCall hands one finished tool call to the compactor's
+// observer (when it has one). Never fails the tool loop.
+func observeToolCall(tc client.ToolCall) {
+	toolResultCompactorMu.RLock()
+	obs, _ := toolResultCompactor.(ToolCallObserver)
+	toolResultCompactorMu.RUnlock()
+	if obs != nil {
+		obs.ObserveToolCall(tc.ID, tc.Function.Name, tc.Function.Arguments)
+	}
+}
+
 var (
 	toolResultCompactorMu sync.RWMutex
 	toolResultCompactor   ToolResultCompactor
@@ -202,11 +223,16 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 		if err != nil {
 			result = fmt.Sprintf("Error executing tool %s: %v", tc.Function.Name, err)
 		}
+		// Supersession (P3): every finished call feeds the pipeline's
+		// relation index (edits print nothing but still stale earlier
+		// outputs), and the call id rides the compaction context so the
+		// records relocation stores attribute back to this call.
+		observeToolCall(tc)
 		// Compaction (stage 2): oversized results may be relocated into the
 		// compaction store before they enter history. Shadow mode scores and
 		// logs without changing the result; off mode has no compactor
 		// installed and passes through.
-		result = maybeCompactToolResult(ctx, tc.Function.Name, result)
+		result = maybeCompactToolResult(common.WithToolCallID(ctx, tc.ID), tc.Function.Name, result)
 		if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 			return err
 		}

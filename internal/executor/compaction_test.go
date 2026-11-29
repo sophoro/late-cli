@@ -254,7 +254,9 @@ func TestExecuteToolCalls_CompactionFileBackedStoreSurvivesReopen(t *testing.T) 
 	segs := compaction.SegmentSegments(output, 0)
 	seg2ID := compaction.ContentID(segs[1].Text, "large_dump", "r")
 
-	// The record carries the pipeline's metadata, not just the text.
+	// The record carries the pipeline's metadata, not just the text — and
+	// since P3 the producing tool-call id, so expand can look up the
+	// supersession index by it.
 	rec, ok := store.GetRecord(seg2ID)
 	if !ok {
 		t.Fatalf("store must hold a record for %s", seg2ID)
@@ -262,8 +264,8 @@ func TestExecuteToolCalls_CompactionFileBackedStoreSurvivesReopen(t *testing.T) 
 	if rec.Kind != compaction.RecordKindElidedSegment {
 		t.Errorf("Kind = %q, want %q", rec.Kind, compaction.RecordKindElidedSegment)
 	}
-	if rec.Origin != (compaction.Origin{Source: "tool:large_dump", Ref: "", Turn: 0}) {
-		t.Errorf("Origin = %+v, want {tool:large_dump  0}", rec.Origin)
+	if rec.Origin != (compaction.Origin{Source: "tool:large_dump", Ref: "call_1", Turn: 0}) {
+		t.Errorf("Origin = %+v, want {tool:large_dump call_1 0}", rec.Origin)
 	}
 	if len(rec.SegmentIDs) != 1 || rec.SegmentIDs[0] != "seg-2" {
 		t.Errorf("SegmentIDs = %v, want [seg-2]", rec.SegmentIDs)
@@ -445,4 +447,61 @@ func truncateForTest(s string) string {
 		return s
 	}
 	return s[:117] + "..."
+}
+
+// TestExecuteToolCalls_SupersedeNoteOnExpand (P3): records carry the
+// producing call id (context stamp); the pipeline's supersession index —
+// fed by observeToolCall AND direct observations — turns a later edit into
+// a staleness note the expand tool prepends above the original.
+func TestExecuteToolCalls_SupersedeNoteOnExpand(t *testing.T) {
+	srv, _ := stubDecisionsServer(t, evenBelowOddAbove)
+	store := compaction.NewStore()
+	pipeline := compaction.NewPipeline(
+		compaction.ResolvedBackend{Backend: compaction.Backend{Name: "test", URL: srv.URL, Model: "jev-latest"}, APIKey: "k"},
+		"k", nil, compaction.PipelineOptions{})
+	pipeline.EnableRelocation(store, 0.35)
+	SetToolResultCompactor(pipeline)
+	t.Cleanup(func() { SetToolResultCompactor(nil) })
+
+	sess := newCompactionSession(t, store)
+	sess.Registry.Register(tool.ExpandTool{Store: store, Notes: pipeline})
+
+	callTool(t, sess, "call_a", "large_dump", "{}")
+	var runID string
+	for _, r := range store.Records() {
+		if r.Kind == compaction.RecordKindElidedSegment && r.Origin.Ref == "call_a" {
+			runID = r.ID
+			break
+		}
+	}
+	if runID == "" {
+		t.Fatal("no elided record attributed to call_a")
+	}
+
+	// The call A produced was, in truth, a view of one file; a later edit
+	// touches that file. (Real sessions reach the index through
+	// observeToolCall; the fake tool stands in for the read.)
+	pipeline.ObserveToolCall("call_a", "read_file", `{"path":"/repo/main.go"}`)
+	pipeline.ObserveToolCall("call_b", "target_edit", `{"path":"/repo/main.go"}`)
+
+	res, err := sess.ExecuteTool(context.Background(), client.ToolCall{
+		ID:       "call_x",
+		Function: client.FunctionCall{Name: tool.ExpandToolName, Arguments: `{"id":"` + runID + `"}`},
+	})
+	if err != nil {
+		t.Fatalf("expand error = %v", err)
+	}
+	if !strings.HasPrefix(res, "[note: possibly out of date:") {
+		t.Fatalf("expand output = %q…, want the staleness note on top", truncate(res, 80))
+	}
+	if strings.Count(res, "\n") < 2 {
+		t.Error("expand must return the note AND the original text")
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

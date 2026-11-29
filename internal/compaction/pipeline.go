@@ -79,6 +79,12 @@ type Pipeline struct {
 	// profileWarned guards the one-time warning for "the gate asked for
 	// profiling but this scorer cannot profile" (a keep-only fallback).
 	profileWarned atomic.Bool
+
+	// supMu guards supIndex, the per-session supersession index (P3).
+	// Lazily built on the first observed call; the executor feeds every
+	// tool call of every agent through ObserveToolCall.
+	supMu    sync.Mutex
+	supIndex *SupersessionIndex
 }
 
 // PipelineOptions tunes the pipeline; zero values are production defaults.
