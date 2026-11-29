@@ -43,6 +43,13 @@ type ServerConfig struct {
 	Deadline time.Duration
 	// MaxConcurrency caps simultaneous Answerer calls per request.
 	MaxConcurrency int
+	// MaxRequests caps simultaneous decisions requests; beyond it the
+	// shim answers 429 + Retry-After (late honors Retry-After up to a
+	// 5-minute ceiling and its retry ladder keeps the overall path
+	// fail-open). This is queue-pressure shedding: a local GPU answers
+	// slowly, and a queued request that expires inside late's 30 s
+	// attempt is worse than an immediate "try again".
+	MaxRequests int
 	// LogPrompts enables per-unit prompt diagnostics (refs + instructions
 	// only; item text is never logged).
 	LogPrompts bool
@@ -52,9 +59,11 @@ type ServerConfig struct {
 type Gateway struct {
 	cfg  ServerConfig
 	answ Answerer
+	// slots is the MaxRequests admission semaphore (nil = unlimited).
+	slots chan struct{}
 }
 
-// NewGateway builds the handler. maxConcurrency < 1 is clamped to 1; a
+// NewGateway builds the handler. MaxConcurrency < 1 is clamped to 1; a
 // non-positive Deadline falls back to 25 s (safely inside late's 30 s
 // per-attempt client timeout — a zero here would otherwise expire every
 // request context instantly).
@@ -65,7 +74,10 @@ func NewGateway(cfg ServerConfig, a Answerer) *Gateway {
 	if cfg.Deadline <= 0 {
 		cfg.Deadline = 25 * time.Second
 	}
-	return &Gateway{cfg: cfg, answ: a}
+	if cfg.MaxRequests <= 0 {
+		cfg.MaxRequests = 16
+	}
+	return &Gateway{cfg: cfg, answ: a, slots: make(chan struct{}, cfg.MaxRequests)}
 }
 
 // ServeHTTP implements the decisions endpoint. The path is not inspected:
@@ -82,6 +94,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `unauthorized — bearer mismatch (401 disables late's scoring for the session by design)`, http.StatusUnauthorized)
 			return
 		}
+	}
+	// Queue-pressure shedding before any body work (see MaxRequests).
+	select {
+	case g.slots <- struct{}{}:
+		defer func() { <-g.slots }()
+	default:
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "jev-gateway at capacity", http.StatusTooManyRequests)
+		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes))
 	if err != nil {

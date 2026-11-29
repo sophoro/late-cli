@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"regexp"
@@ -68,6 +69,7 @@ type chatAnswerer struct {
 
 const (
 	chatAttemptTimeout = 20 * time.Second
+	chatProbeTimeout   = 10 * time.Second
 	chatBodyLimit      = 8 << 20
 	// Degraded no-logprobs verdicts: coarse but honest.
 	degradedYes, degradedNo = 0.95, 0.05
@@ -78,7 +80,7 @@ const (
 	topLogprobK = 20
 )
 
-func newChatAnswerer(cfg chatConfig) (Answerer, error) {
+func newChatAnswerer(cfg chatConfig) (*chatAnswerer, error) {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		return nil, fmt.Errorf("--chat-url is required for chat modes")
 	}
@@ -103,6 +105,29 @@ func (a *chatAnswerer) Answer(ctx context.Context, in AnswerInput) (AnswerResult
 		return a.answerChoice(ctx, in)
 	default:
 		return AnswerResult{}, fmt.Errorf("chat mode: unknown question type %q", in.Unit.Q.Type)
+	}
+}
+
+// ProbeLogprobs is the startup feature probe (plan §6: logprobs support
+// varies by server and version). One unconstrained logprobs request — a
+// server that answers without logprobs will run logprob mode's ladder
+// down to the clamped 0.95/0.05 verdicts, which is worth saying out loud.
+// Never fatal: the chat server may still be loading, and the per-key
+// failure path classifies everything anyway.
+func (a *chatAnswerer) ProbeLogprobs() {
+	if a.cfg.JSON {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), chatProbeTimeout)
+	defer cancel()
+	res, err := a.call(ctx, "Reply with the single word yes.", 4, "", nil)
+	switch {
+	case err != nil:
+		log.Printf("jev-gateway: logprobs probe failed (%v); continuing — failures classify per key", err)
+	case res.firstTopLogprobs() == nil:
+		log.Printf("jev-gateway: chat server sends NO logprobs — logprob mode will emit clamped 0.95/0.05 verdicts; consider --mode json")
+	default:
+		log.Printf("jev-gateway: chat server supports logprobs")
 	}
 }
 

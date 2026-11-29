@@ -228,6 +228,57 @@ func TestServer_DeadlineDropsSlowKeys(t *testing.T) {
 	}
 }
 
+// gateAnswerer signals on entered when the keep key starts, then blocks
+// until the request deadline — deterministic slot occupancy.
+type gateAnswerer struct{ entered chan struct{} }
+
+func (g gateAnswerer) Answer(ctx context.Context, in AnswerInput) (AnswerResult, error) {
+	if strings.Contains(in.Unit.Key, "keep") {
+		select {
+		case g.entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return AnswerResult{}, ctx.Err()
+	}
+	p, err := json.Marshal(NoulAnswer{Type: TypeNoul, Noul: 0.6})
+	return AnswerResult{Payload: p}, err
+}
+
+// The queue shed: one in-flight request at MaxRequests capacity gets a
+// fast 429 + Retry-After (late honors both), and the slot frees after the
+// first request's deadline-partial answer.
+func TestServer_QueuePressureShedsWithTooManyRequests(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	srv := httptest.NewServer(NewGateway(ServerConfig{
+		MaxRequests: 1,
+		Deadline:    400 * time.Millisecond,
+	}, gateAnswerer{entered: entered}))
+	defer srv.Close()
+
+	first := make(chan int, 1)
+	go func() {
+		resp := postJSON(t, srv.URL, profileRequest(t), "")
+		defer resp.Body.Close()
+		first <- resp.StatusCode
+	}()
+	<-entered // the single slot is now occupied
+	shed := postJSON(t, srv.URL, profileRequest(t), "")
+	if shed.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("overflow status = %d, want 429", shed.StatusCode)
+	}
+	if shed.Header.Get("Retry-After") == "" {
+		t.Error("429 without Retry-After")
+	}
+	if status := <-first; status != 200 {
+		t.Errorf("held request status = %d, want deadline-partial 200", status)
+	}
+	// Slot released: the next request is admitted again.
+	if after := postJSON(t, srv.URL, profileRequest(t), ""); after.StatusCode != 200 {
+		t.Errorf("post-drain status = %d, want 200", after.StatusCode)
+	}
+}
+
 func TestServer_SizeGateSkipsOversizedItems(t *testing.T) {
 	// One fat item, one thin: only the thin one's keys are answered.
 	req := Request{

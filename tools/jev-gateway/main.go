@@ -26,11 +26,20 @@ func main() {
 	chatURL := flag.String("chat-url", "http://127.0.0.1:8080/v1", "OpenAI-compatible base URL of the local chat server")
 	chatModel := flag.String("chat-model", "", "model name the chat server serves (required for --mode logprob|json)")
 	maxConcurrency := flag.Int("max-concurrency", 4, "simultaneous chat calls per decisions request")
+	maxRequests := flag.Int("max-requests", 16, "simultaneous decisions requests before answering 429 + Retry-After")
 	deadline := flag.Duration("deadline", 25*time.Second, "end-to-end budget per decisions request (keep under late's 30s attempt timeout); unanswered keys are dropped on expiry")
 	apiKey := flag.String("api-key", "", "required bearer token (empty = accept any, loopback default)")
 	maxItemTokens := flag.Int("max-item-tokens", 24000, "items estimated larger than this are skipped (answers omitted; 0 disables)")
 	logPrompts := flag.Bool("log-prompts", false, "verbose per-unit logging (refs and question instructions only — item text is never logged)")
 	flag.Parse()
+
+	// late's client abandons an attempt at 30 s and retries — a shim
+	// deadline at or past that boundary only converts a partial answer
+	// into a wasted round trip. Clamp with a loud warning.
+	if *deadline >= 30*time.Second || *deadline <= 0 {
+		log.Printf("jev-gateway: --deadline %v is outside late's 30s per-attempt timeout; clamping to 25s", *deadline)
+		*deadline = 25 * time.Second
+	}
 
 	var answerer Answerer
 	switch *mode {
@@ -46,6 +55,7 @@ func main() {
 			log.Fatalf("jev-gateway: %v", err)
 		}
 		answerer = a
+		go a.ProbeLogprobs()
 	default:
 		log.Fatalf("jev-gateway: unknown --mode %q (logprob, json, static)", *mode)
 	}
@@ -55,6 +65,7 @@ func main() {
 		MaxItemTokens:  *maxItemTokens,
 		Deadline:       *deadline,
 		MaxConcurrency: *maxConcurrency,
+		MaxRequests:    *maxRequests,
 		LogPrompts:     *logPrompts,
 	}, answerer)
 
