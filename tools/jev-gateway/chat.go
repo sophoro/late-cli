@@ -1,27 +1,537 @@
 package main
 
-// chat.go — the chat-model-backed answerers. Phase G1 ships only the
-// wiring surface; the logprob and json implementations land in the very
-// next phase (G2), so the modes fail loudly rather than silently.
+// The chat-model-backed answerer: one decisions question becomes one
+// OpenAI-compatible chat call against a local server (llama.cpp, vLLM,
+// Ollama…), forced to a constrained answer from which the noul probability
+// is extracted two ways:
+//
+//   - logprob mode — constrain the reply to "yes"/"no", read the first
+//     position's top_logprobs, and softmax: p = sigmoid(lpYes − lpNo). This
+//     is the honest probability; it is what makes a chat model an
+//     acceptable noul stand-in.
+//   - json mode — the model self-reports {"p": 0..100}. Less calibrated by
+//     nature, so it exists for servers without usable logprobs, and the
+//     README sends such deployments through late's -calibrate-compaction
+//     before trusting thresholds.
+//
+// Choice questions pick one option; probabilities come from the option
+// tokens' logprobs when the options appear in top_logprobs, and are
+// omitted (nil — a shape late explicitly supports) when the forced option
+// spans tokens and only its text is observable.
+//
+// Safety direction on unparseable answers: they FAIL the key (late omits
+// it, which keeps the segment) — a confused reply must never read as
+// "false" on a keep question.
+//
+// Degradation, mirroring the plan's constraint ladder: constrained-decoding
+// fields (llama.cpp's top-level "grammar", the OpenAI "response_format")
+// are offered, and a server that rejects them with 400/422 is retried once
+// without them — the refusal latches, so the probe costs one call per
+// process, not per question. A server that answers but sends no logprobs
+// at all degrades to a clamped verdict (yes→0.95 / no→0.05): coarse,
+// labelled, never silently fabricated mid-scale.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
 
 // chatConfig configures the chat-backed answerer.
 type chatConfig struct {
-	// BaseURL is an OpenAI-compatible base (…/v1).
+	// BaseURL is an OpenAI-compatible base (…/v1); calls hit <base>/chat/completions.
 	BaseURL string
 	// Model is the served model name.
 	Model string
 	// JSON selects self-reported-confidence mode over logprob mode.
 	JSON bool
+	// HTTPClient is optional (tests inject their own).
+	HTTPClient *http.Client
 }
+
+type chatAnswerer struct {
+	cfg  chatConfig
+	http *http.Client
+	// noConstraints latches after a server rejects the structured-output
+	// /grammar fields; every later call goes unconstrained.
+	noConstraints atomic.Bool
+}
+
+const (
+	chatAttemptTimeout = 20 * time.Second
+	chatBodyLimit      = 8 << 20
+	// Degraded no-logprobs verdicts: coarse but honest.
+	degradedYes, degradedNo = 0.95, 0.05
+	// missingSideLogprob approximates "the other token had no mass" when
+	// only one side appears in top_logprobs.
+	missingSideLogprob = -40.0
+	// topLogprobK sizes the first-position sweep for yes/no and options.
+	topLogprobK = 20
+)
 
 func newChatAnswerer(cfg chatConfig) (Answerer, error) {
-	return nil, errChatModesPending
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		return nil, fmt.Errorf("--chat-url is required for chat modes")
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return nil, fmt.Errorf("--chat-model is required for chat modes")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: chatAttemptTimeout}
+	}
+	return &chatAnswerer{
+		cfg:  chatConfig{BaseURL: strings.TrimRight(cfg.BaseURL, "/"), Model: cfg.Model, JSON: cfg.JSON},
+		http: client,
+	}, nil
 }
 
-var errChatModesPending = &chatPendingError{}
-
-type chatPendingError struct{}
-
-func (e *chatPendingError) Error() string {
-	return "chat-backed modes (logprob, json) arrive with the next phase; use --mode static for now"
+func (a *chatAnswerer) Answer(ctx context.Context, in AnswerInput) (AnswerResult, error) {
+	switch in.Unit.Q.Type {
+	case TypeNoul:
+		return a.answerNoul(ctx, in)
+	case TypeChoice:
+		return a.answerChoice(ctx, in)
+	default:
+		return AnswerResult{}, fmt.Errorf("chat mode: unknown question type %q", in.Unit.Q.Type)
+	}
 }
+
+// -- noul -------------------------------------------------------------------
+
+func (a *chatAnswerer) answerNoul(ctx context.Context, in AnswerInput) (AnswerResult, error) {
+	trueDesc, falseDesc, err := in.Unit.Q.NoulCriteria()
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	prompt := noulPrompt(in.Task, in.Unit, trueDesc, falseDesc)
+
+	if a.cfg.JSON {
+		schema := json.RawMessage(`{"type":"object","properties":{"p":{"type":"integer","minimum":0,"maximum":100}},"required":["p"],"additionalProperties":false}`)
+		res, err := a.call(ctx, prompt, 16, "", schema)
+		if err != nil {
+			return AnswerResult{}, err
+		}
+		p, ok := parseSelfReported(res.Content())
+		if !ok {
+			return AnswerResult{}, fmt.Errorf("json mode: no {\"p\":…} in %q", truncateForLog(res.Content(), 80))
+		}
+		return result(NoulAnswer{Type: TypeNoul, Noul: p}, res)
+	}
+
+	res, err := a.call(ctx, prompt, 4, `root: "[yY][eE][sS]" | "[nN][oO]";`, nil)
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	top := res.firstTopLogprobs()
+	content := strings.ToLower(strings.TrimSpace(res.Content()))
+	if top == nil {
+		// The server answers but sends no logprobs: the clamped verdict —
+		// coarse, honest, and a loud hint to switch to --mode json.
+		v := degradedNo
+		switch content {
+		case "yes":
+			v = degradedYes
+		case "no":
+		default:
+			return AnswerResult{}, fmt.Errorf("unparseable noul answer %q (keeping the item)", truncateForLog(content, 60))
+		}
+		return result(NoulAnswer{Type: TypeNoul, Noul: v}, res)
+	}
+	yesLP, yesOK := matchLogprobToken(top, "yes")
+	noLP, noOK := matchLogprobToken(top, "no")
+	switch {
+	case yesOK && noOK:
+		// plain softmax of the two token logprobs
+	case content == "yes":
+		if !yesOK {
+			yesLP = res.emittedLogprob()
+		}
+		noLP = missingSideLogprob
+	case content == "no":
+		if !noOK {
+			noLP = res.emittedLogprob()
+		}
+		yesLP = missingSideLogprob
+	case yesOK:
+		// The emitted word is unreadable but "yes" had real mass.
+		noLP = missingSideLogprob
+	case noOK:
+		yesLP = missingSideLogprob
+	default:
+		// Nothing decodable: fail the key — late keeps the segment. A
+		// confused reply must never read as "false" on a keep question.
+		return AnswerResult{}, fmt.Errorf("unparseable noul answer %q (keeping the item)", truncateForLog(content, 60))
+	}
+	return result(NoulAnswer{Type: TypeNoul, Noul: round6(sigmoid(yesLP - noLP))}, res)
+}
+
+// sigmoid is the two-way softmax: p(yes) = 1/(1+e^-(lpYes-lpNo)).
+func sigmoid(d float64) float64 { return 1 / (1 + math.Exp(-d)) }
+
+// matchLogprobToken finds the strongest entry whose token text normalizes
+// to want (case- and whitespace-insensitive: servers emit " yes", "Yes", …).
+func matchLogprobToken(entries []logprobEntry, want string) (float64, bool) {
+	best := math.Inf(-1)
+	found := false
+	for _, e := range entries {
+		if strings.ToLower(strings.TrimSpace(e.Token)) == want && e.Logprob > best {
+			best, found = e.Logprob, true
+		}
+	}
+	return best, found
+}
+
+// -- choice -------------------------------------------------------------------
+
+func (a *chatAnswerer) answerChoice(ctx context.Context, in AnswerInput) (AnswerResult, error) {
+	opts, err := in.Unit.Q.ChoiceOptions()
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	prompt := choicePrompt(in.Task, in.Unit, opts)
+
+	if a.cfg.JSON {
+		names := make([]string, 0, len(opts))
+		for _, o := range opts {
+			names = append(names, o.Name)
+		}
+		namesJSON, _ := json.Marshal(names)
+		schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string","enum":` + string(namesJSON) +
+			`}},"required":["answer"],"additionalProperties":false}`)
+		res, err := a.call(ctx, prompt, 16, "", schema)
+		if err != nil {
+			return AnswerResult{}, err
+		}
+		picked, ok := parseChoiceJSON(res.Content(), names)
+		if !ok {
+			return AnswerResult{}, fmt.Errorf("json mode: no listed option in %q", truncateForLog(res.Content(), 80))
+		}
+		return result(ChoiceAnswer{Type: TypeChoice, Choice: picked}, res)
+	}
+
+	literals := make([]string, 0, len(opts))
+	for _, o := range opts {
+		literals = append(literals, `"`+gbnfEscape(o.Name)+`"`)
+	}
+	res, err := a.call(ctx, prompt, 12, "root: "+strings.Join(literals, " | ")+";", nil)
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	content := strings.TrimSpace(res.Content())
+
+	// Probabilities from the first position when option names appear in
+	// top_logprobs; nil (a shape late supports) when the forced option
+	// spans tokens and only its text is observable.
+	var probs map[string]float64
+	top := res.firstTopLogprobs()
+	total := 0.0
+	for _, o := range opts {
+		if lp, ok := matchLogprobToken(top, strings.ToLower(o.Name)); ok {
+			if probs == nil {
+				probs = map[string]float64{}
+			}
+			p := math.Exp(lp)
+			probs[o.Name] = p
+			total += p
+		}
+	}
+	if len(probs) >= 2 && total > 0 {
+		for k := range probs {
+			probs[k] = round6(probs[k] / total)
+		}
+	} else if len(probs) == 1 {
+		probs = nil // a lone option says nothing; omit rather than fake 1.0
+	}
+
+	// The pick itself: highest probability when available, else the emitted
+	// text must name an option exactly (the grammar guarantees the full
+	// string even when logprobs cannot resolve it).
+	picked := ""
+	bestP := math.Inf(-1)
+	for name, p := range probs {
+		if p > bestP {
+			picked, bestP = name, p
+		}
+	}
+	if picked == "" {
+		for _, o := range opts {
+			if strings.EqualFold(content, o.Name) {
+				picked = o.Name
+				break
+			}
+		}
+	}
+	if picked == "" {
+		return AnswerResult{}, fmt.Errorf("choice answer %q matches no option (keeping the item)", truncateForLog(content, 60))
+	}
+	return result(ChoiceAnswer{Type: TypeChoice, Choice: picked, Probabilities: probs}, res)
+}
+
+func result(payload any, res *chatResponse) (AnswerResult, error) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	return AnswerResult{Payload: b, PromptTokens: res.Usage.PromptTokens, CompletionTokens: res.Usage.CompletionTokens}, nil
+}
+
+// -- the chat call -------------------------------------------------------------
+
+// chatMessage/chatRequest/chatResponse are the OpenAI-compatible subset.
+// Grammar is the llama.cpp extension (top level); ResponseFormat is the
+// OpenAI structured-output field; the answerer drops both (latched) when a
+// server rejects them.
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatRequest struct {
+	Model          string          `json:"model"`
+	Messages       []chatMessage   `json:"messages"`
+	Temperature    float64         `json:"temperature"`
+	MaxTokens      int             `json:"max_tokens"`
+	LogProbs       bool            `json:"logprobs,omitempty"`
+	TopLogProbs    int             `json:"top_logprobs,omitempty"`
+	Grammar        string          `json:"grammar,omitempty"`
+	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+}
+
+type logprobEntry struct {
+	Token   string  `json:"token"`
+	Logprob float64 `json:"logprob"`
+}
+
+// contentLogprob is one generated-token position: the emitted token plus,
+// when the server provides them, its top_logprobs alternatives.
+type contentLogprob struct {
+	Token       string         `json:"token"`
+	Logprob     float64        `json:"logprob"`
+	TopLogprobs []logprobEntry `json:"top_logprobs"`
+}
+
+type chatChoice struct {
+	Message  chatMessage `json:"message"`
+	LogProbs *struct {
+		Content []contentLogprob `json:"content"`
+	} `json:"logprobs"`
+}
+
+type chatResponse struct {
+	Choices []chatChoice `json:"choices"`
+	Usage   struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+func (r *chatResponse) Content() string {
+	if len(r.Choices) == 0 {
+		return ""
+	}
+	return r.Choices[0].Message.Content
+}
+
+// firstTopLogprobs returns the alternatives at the first generated position,
+// synthesized from the emitted token when the server reports no
+// alternatives. Returns nil when there are no logprobs at all.
+func (r *chatResponse) firstTopLogprobs() []logprobEntry {
+	if len(r.Choices) == 0 || r.Choices[0].LogProbs == nil || len(r.Choices[0].LogProbs.Content) == 0 {
+		return nil
+	}
+	first := r.Choices[0].LogProbs.Content[0]
+	if len(first.TopLogprobs) > 0 {
+		return first.TopLogprobs
+	}
+	return []logprobEntry{{Token: first.Token, Logprob: first.Logprob}}
+}
+
+// emittedLogprob is the emitted first token's logprob (the fallback when
+// the side we wanted is absent from top_logprobs).
+func (r *chatResponse) emittedLogprob() float64 {
+	if len(r.Choices) == 0 || r.Choices[0].LogProbs == nil || len(r.Choices[0].LogProbs.Content) == 0 {
+		return missingSideLogprob
+	}
+	return r.Choices[0].LogProbs.Content[0].Logprob
+}
+
+func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, grammar string, format json.RawMessage) (*chatResponse, error) {
+	if a.noConstraints.Load() {
+		grammar, format = "", nil
+	}
+	reqBody := chatRequest{
+		Model:          a.cfg.Model,
+		Messages:       []chatMessage{{Role: "user", Content: prompt}},
+		Temperature:    0,
+		MaxTokens:      maxTokens,
+		Grammar:        grammar,
+		ResponseFormat: format,
+	}
+	if !a.cfg.JSON {
+		reqBody.LogProbs = true
+		reqBody.TopLogProbs = topLogprobK
+	}
+	outcome, err := a.post(ctx, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	// Structured-constraint rejection: strip the constraint fields once
+	// (latched) and retry — the prompt itself already demands the shape.
+	if (outcome.status == http.StatusBadRequest || outcome.status == http.StatusUnprocessableEntity) &&
+		(grammar != "" || format != nil) && !a.noConstraints.Load() {
+		a.noConstraints.Store(true)
+		return a.call(ctx, prompt, maxTokens, "", nil)
+	}
+	if outcome.status >= 500 || outcome.status == http.StatusTooManyRequests {
+		return nil, fmt.Errorf("chat server %d: %w", outcome.status, ErrUnavailable)
+	}
+	if outcome.status != http.StatusOK {
+		return nil, fmt.Errorf("chat server %d: %s", outcome.status, truncateForLog(string(outcome.body), 120))
+	}
+	var cr chatResponse
+	if err := json.Unmarshal(outcome.body, &cr); err != nil {
+		return nil, fmt.Errorf("chat response decode: %w (body %s)", err, truncateForLog(string(outcome.body), 120))
+	}
+	if len(cr.Choices) == 0 {
+		return nil, fmt.Errorf("chat response carried no choices")
+	}
+	return &cr, nil
+}
+
+func (a *chatAnswerer) post(ctx context.Context, body chatRequest) (callOutcome, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return callOutcome{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return callOutcome{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		// Cancellation/deadline propagates as-is (per-key omission); any
+		// other transport failure is availability-class.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return callOutcome{}, ctxErr
+		}
+		return callOutcome{}, fmt.Errorf("chat request: %v: %w", err, ErrUnavailable)
+	}
+	defer resp.Body.Close()
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, chatBodyLimit))
+	if err != nil {
+		return callOutcome{}, fmt.Errorf("reading chat response: %v: %w", err, ErrUnavailable)
+	}
+	return callOutcome{status: resp.StatusCode, body: bodyBytes}, nil
+}
+
+// callOutcome is one raw HTTP exchange.
+type callOutcome struct {
+	status int
+	body   []byte
+}
+
+// -- prompts and parsers ---------------------------------------------------------
+
+// noulPrompt keeps the question's instruction and criterion wording
+// VERBATIM (the port's central discipline); the yes/no framing maps the
+// noul true/false onto a single-token answer. The task+item prefix is
+// byte-stable across an item's five profiled dimensions so a prefix-caching
+// server reuses the prefill.
+func noulPrompt(task string, u Unit, trueDesc, falseDesc string) string {
+	var b strings.Builder
+	b.WriteString("Judge the question about the item. Answer with exactly one word: yes or no.\n\nTask:\n")
+	b.WriteString(task)
+	b.WriteString("\n\nItem (")
+	b.WriteString(u.Item.Ref)
+	b.WriteString("):\n")
+	b.WriteString(u.Item.Text)
+	b.WriteString("\n\nQuestion: ")
+	b.WriteString(u.Q.Instructions)
+	b.WriteString("\n\"yes\" means: ")
+	b.WriteString(trueDesc)
+	b.WriteString("\n\"no\" means: ")
+	b.WriteString(falseDesc)
+	b.WriteString("\n\nAnswer:")
+	return b.String()
+}
+
+func choicePrompt(task string, u Unit, opts []Option) string {
+	var b strings.Builder
+	b.WriteString("Pick exactly one option for the question about the item. Answer with only the option name.\n\nTask:\n")
+	b.WriteString(task)
+	b.WriteString("\n\nItem (")
+	b.WriteString(u.Item.Ref)
+	b.WriteString("):\n")
+	b.WriteString(u.Item.Text)
+	b.WriteString("\n\nQuestion: ")
+	b.WriteString(u.Q.Instructions)
+	b.WriteString("\nOptions:\n")
+	for _, o := range opts {
+		b.WriteString("- ")
+		b.WriteString(o.Name)
+		if o.Criterion != "" {
+			b.WriteString(": ")
+			b.WriteString(o.Criterion)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\nAnswer:")
+	return b.String()
+}
+
+var selfReportedRe = regexp.MustCompile(`"?p"?\s*[:=]\s*(\d{1,3})`)
+
+// parseSelfReported extracts p ∈ [0,100] → [0,1], tolerating prose around
+// the JSON (servers that ignore response_format).
+func parseSelfReported(s string) (float64, bool) {
+	m := selfReportedRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	n = min(max(n, 0), 100)
+	return float64(n) / 100, true
+}
+
+// parseChoiceJSON reads {"answer": "<option>"} (or bare prose), requiring
+// the pick to be one of the offered options.
+func parseChoiceJSON(s string, names []string) (string, bool) {
+	var v struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(s)), &v); err == nil {
+		for _, n := range names {
+			if v.Answer == n {
+				return n, true
+			}
+		}
+	}
+	for _, n := range names {
+		if strings.Contains(s, n) {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+// gbnfEscape quotes a literal for the GBNF grammar llama.cpp expects.
+func gbnfEscape(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`)
+	return r.Replace(s)
+}
+
+func round6(f float64) float64 { return math.Round(f*1e6) / 1e6 }
