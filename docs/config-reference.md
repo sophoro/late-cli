@@ -149,6 +149,9 @@ entry declares its context window for a gateway that never advertises one.
   "compaction-max-elide-percent": 70,
   "compaction-protected-floor": 5,
   "compaction-backend": "offline",
+  "compaction-profile": true,
+  "compaction-injection-threshold-percent": 80,
+  "compaction-gate-on": "keep",
   "jev-autocompact": true,
   "jev-autocompact-percent": 99,
   "compaction-retrieval": true
@@ -216,6 +219,11 @@ context-usage level that fires the auto-trigger.
 | `compaction-protected-floor` | number | `5` | — | Score floor (as a percentage) under which protected segment kinds (stacktrace, diff) may be elided; at any higher score they are kept; 1-100 valid. |
 | `compaction-backend` | string | `""` | — | Where scores come from; only `"offline"` today (deterministic scripted scorer, demos/tests only); a set value wins over `JEV_API`/auto-detection; an invalid value warns and falls back to env resolution. |
 | `compaction-retrieval` | boolean | `false` | — | Read side of the record store: before every request the top-k relevant digest summaries are appended to the request's work area; inert (warns) unless `compaction-mode` is `enabled`. |
+| `compaction-profile` | boolean | `false` | — | Profile-at-admission: every scored segment also answers the injection/type/role/lifetime questions on the same request; stored records carry the aggregated profile plus extracted literal names, pointers say what they hide, and content flagged as instructing the agent (or refused by the scorer's firewall) is quarantined behind a warning pointer. Inert (warns) when `compaction-mode` is `off`. |
+| `compaction-injection-threshold-percent` | number | `80` | — | Injection probability (percentage) at/above which a profiled segment is quarantined whatever its keep score; 1-100 valid, `0` = default, anything else warns and falls back. |
+| `compaction-quarantine-rejected` | boolean | `true` | — | Also quarantine segments the scoring service refuses to READ (its 403 firewall verdict); `false` keeps refused content in place (its profile still fails open to keep). |
+| `compaction-gate-on` | string | `"keep"` | — | What the elide threshold compares against while `compaction-profile` is on: `"keep"` or `"role:<name>"` (e.g. `"role:change_site"` keeps probable change sites); invalid values warn and fall back to `"keep"`. |
+| `compaction-protected-roles` | array | `[]` | — | Profile role names whose segments are never elided (floor pinned to 0); quarantine still applies; unknown names are dropped with a warning. |
 | `jev-autocompact` | boolean | `false` | — | Run the full-history compaction (`/jev-compact-context` flow) automatically when context usage crosses `jev-autocompact-percent`. |
 | `jev-autocompact-percent` | number | `99` | — | Context-usage percentage that fires the auto-trigger; 1-100 valid, `0` = default, anything else warns and falls back. Each `models[]` entry can override it for the agents routed to that model (see the `models` entries schema below). |
 

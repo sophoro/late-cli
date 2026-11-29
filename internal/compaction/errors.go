@@ -9,16 +9,25 @@ import (
 
 // ErrorKind classifies a compaction scoring failure into the reference's
 // error taxonomy (jev-compaction types.py): JevAuthError,
-// JevValidationError, JevBudgetError, JevUnavailableError. The class decides
-// what the retry loop — and every caller — does with the failure:
+// JevValidationError, JevRejectedError, JevBudgetError, JevUnavailableError.
+// The class decides what the retry loop — and every caller — does with the
+// failure:
 //
-//   - KindAuth: the backend rejected the credentials (401/403). Never
-//     retried; the DecisionClient poisons itself (Unavailable) so callers
-//     can stop asking for the rest of the session.
+//   - KindAuth: the backend rejected the CREDENTIALS (401). Never retried;
+//     the DecisionClient poisons itself (Unavailable) so callers can stop
+//     asking for the rest of the session.
 //   - KindValidation: the request was malformed or the backend cannot serve
 //     it at all (400/404/422 — e.g. a too-small local model). NEVER retried:
 //     it is a bug or a permanent mismatch, not a transient failure (the
 //     reference never retries JevValidationError).
+//   - KindRejected: the reference's JevRejectedError (403) — the edge
+//     firewall refused to READ the REQUEST CONTENT ("an edge firewall's
+//     HTML page, not a Jev answer", jev.py). Never retried, and NOT an
+//     auth failure: the credentials are fine, one item's text is the
+//     problem. The profiling path splits the refused batch per item so a
+//     single hostile segment does not leave its batch unscored, and the
+//     item still refused alone is quarantined — content a scorer will not
+//     read is where an injection hides.
 //   - KindBudget: the request would violate a hard limit (the 64k
 //     state+questions token budget, the 32-item ceiling). Raised BEFORE
 //     sending; the caller splits and retries — ScoreBatch's packing does
@@ -34,6 +43,7 @@ const (
 	KindValidation
 	KindBudget
 	KindUnavailable
+	KindRejected
 )
 
 // String returns the taxonomy's lowercase class name.
@@ -47,6 +57,8 @@ func (k ErrorKind) String() string {
 		return "budget"
 	case KindUnavailable:
 		return "unavailable"
+	case KindRejected:
+		return "rejected"
 	default:
 		return fmt.Sprintf("errorkind(%d)", int(k))
 	}
@@ -63,6 +75,8 @@ func (k ErrorKind) detail() string {
 		return "request would violate a hard limit (split and retry)"
 	case KindUnavailable:
 		return "backend unavailable"
+	case KindRejected:
+		return "request content refused by the scorer's firewall (split per item and quarantine the refusal)"
 	default:
 		return "unclassified failure"
 	}
@@ -114,6 +128,10 @@ func (e *Error) Unwrap() error { return e.Err }
 // opScoreBatch names the decisions-protocol operation in typed errors.
 const opScoreBatch = "score-batch"
 
+// opProfileBatch names the multi-question profiling operation in typed
+// errors (profile.py's request surface on the same endpoint).
+const opProfileBatch = "profile-batch"
+
 // errScoringDisabled is the cause carried by the typed auth errors a
 // poisoned client synthesizes without touching the network.
 var errScoringDisabled = errors.New("scoring disabled for the session: the backend rejected the API key")
@@ -138,9 +156,17 @@ func unavailableError(status int, op string, err error) *Error {
 	return &Error{Kind: KindUnavailable, Status: status, Op: op, Err: err}
 }
 
+// (There is no rejectedError constructor: the 403 verdict is produced only
+// by classifyStatus — the firewall's answer to a sent request, never a
+// locally raised failure — so kindForStatus is its single source.)
+
 // classifyStatus maps one failed request onto the taxonomy:
 //
-//   - 401/403 → KindAuth (bad or missing key — never retried, client poisons)
+//   - 401 → KindAuth (bad or missing key — never retried, client poisons)
+//   - 403 → KindRejected (the edge firewall refused to read the request
+//     CONTENT — the reference's JevRejectedError; never retried, never an
+//     auth poisoning: profiling splits the batch per item and quarantines
+//     the item still refused alone)
 //   - 400/404/422 (and any other unlisted 4xx) → KindValidation (never
 //     retried)
 //   - 429/408/5xx → KindUnavailable (retried, then fail-open)
@@ -164,8 +190,10 @@ func classifyStatus(op string, status int, body string, cause error) *Error {
 // kindForStatus is the status → class mapping behind classifyStatus.
 func kindForStatus(status int) ErrorKind {
 	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		return KindAuth
+	case http.StatusForbidden:
+		return KindRejected
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
 		return KindValidation
 	case 0, http.StatusRequestTimeout, http.StatusTooManyRequests:

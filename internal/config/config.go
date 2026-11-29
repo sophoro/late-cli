@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const DefaultOpenAIBaseURL = "http://localhost:9931"
@@ -166,6 +167,29 @@ const DefaultCompactionProtectedFloorPercent = 5
 // package stays free of a compaction import).
 const CompactionBackendOffline = "offline"
 
+// DefaultCompactionInjectionThresholdPercent is the injection-probability
+// quarantine threshold (as a percentage) when config.json does not set
+// compaction-injection-threshold-percent: the reference's tuned 0.8.
+const DefaultCompactionInjectionThresholdPercent = 80
+
+// CompactionRoleNames lists the profile role names (mirrors
+// compaction.RoleOptions — the same no-import duplication convention as
+// CompactionBackendOffline; the config test pins the exact list). Used to
+// validate compaction-gate-on "role:<name>" and
+// compaction-protected-roles entries.
+var CompactionRoleNames = []string{"change_site", "evidence", "reference",
+	"verification", "navigation", "background", "noise"}
+
+// IsCompactionRole reports whether name is one of CompactionRoleNames.
+func IsCompactionRole(name string) bool {
+	for _, r := range CompactionRoleNames {
+		if r == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Config represents the application configuration.
 type Config struct {
 	EnabledTools         map[string]bool                `json:"enabled_tools"`
@@ -298,6 +322,47 @@ type Config struct {
 	// "enabled" — ResolveCompactionRetrieval warns about the inert
 	// combinations.
 	CompactionRetrieval bool `json:"compaction-retrieval,omitempty"`
+
+	// CompactionProfile turns on profile-at-admission (reference
+	// GateConfig.profile): every scored tool-output segment also answers
+	// the injection/type/role/lifetime questions on the SAME request,
+	// stored records carry the aggregated profile plus the literal names
+	// extracted from their text, pointers say what they hide, and content
+	// the scorer flags as instructing the agent (or refuses to read) is
+	// quarantined behind a warning pointer. Default false. Requires
+	// scoring to run, so compaction-mode "off" disables it —
+	// ResolveCompactionProfile warns about that combination.
+	CompactionProfile bool `json:"compaction-profile,omitempty"`
+
+	// CompactionInjectionThresholdPercent is the injection probability
+	// (as a percentage) at/above which a profiled segment is quarantined
+	// regardless of its keep score. 0 (unset) means
+	// DefaultCompactionInjectionThresholdPercent (80, the reference's
+	// tuned value: 17/18 planted injections caught, 0 false positives);
+	// values outside 1-100 fall back with a warning.
+	CompactionInjectionThresholdPercent int `json:"compaction-injection-threshold-percent,omitempty"`
+
+	// CompactionQuarantineRejected decides whether segments the scoring
+	// service REFUSED TO READ (the firewall's 403 verdict) are also
+	// quarantined. nil (unset) means quarantine them (the reference
+	// default); an explicit false keeps refused content in place (its
+	// profile still fails open to keep).
+	CompactionQuarantineRejected *bool `json:"compaction-quarantine-rejected,omitempty"`
+
+	// CompactionGateOn selects what the elide threshold compares against
+	// when compaction-profile is on: "keep" (or unset) gates on the keep
+	// question; "role:<name>" gates on that role's probability — e.g.
+	// "role:change_site" keeps whatever the scorer probably considers the
+	// code to edit (the reference's measured biggest loss reduction).
+	// Invalid values fall back to "keep" with a warning; the mode needs
+	// compaction-profile, otherwise it is ignored silently.
+	CompactionGateOn string `json:"compaction-gate-on,omitempty"`
+
+	// CompactionProtectedRoles lists profile role names whose segments
+	// are never elided (their floor is pinned to 0). Quarantine still
+	// applies — protection is about scoring, quarantine about safety.
+	// Unknown names are dropped with a warning. Default empty.
+	CompactionProtectedRoles []string `json:"compaction-protected-roles,omitempty"`
 
 	// ShowInfoBar toggles the single-line info row rendered below the
 	// TUI status bar (model, approval mode, todos, subagents, turn time). Toggled
@@ -793,6 +858,95 @@ func ResolveCompactionRetrieval(cfg *Config) (enabled bool, warning string) {
 			mode, CompactionModeEnabled)
 	}
 	return true, ""
+}
+
+// ResolveCompactionProfile returns whether profile-at-admission is on.
+// Like ResolveCompactionRetrieval the value is a plain boolean, so the
+// warning return carries the one inert COMBINATION: profiling while
+// compaction-mode is "off" (scoring never runs, so no profile is ever
+// asked). In "shadow" mode profiling is meaningful — the shadow entries
+// carry the profiles even though nothing is relocated.
+func ResolveCompactionProfile(cfg *Config) (on bool, warning string) {
+	if cfg == nil || !cfg.CompactionProfile {
+		return false, ""
+	}
+	if mode, _ := ResolveCompactionMode(cfg); mode == CompactionModeOff {
+		return true, fmt.Sprintf("config.json compaction-profile has no effect while compaction-mode is %q: nothing is scored",
+			mode)
+	}
+	return true, ""
+}
+
+// ResolveCompactionInjectionThresholdPercent returns the effective
+// quarantine threshold as a percentage: 0 (unset) means
+// DefaultCompactionInjectionThresholdPercent, 1-100 are honored, anything
+// else falls back with a warning (the ResolveCompactionMaxElidePercent
+// pattern).
+func ResolveCompactionInjectionThresholdPercent(cfg *Config) (percent int, warning string) {
+	if cfg == nil {
+		return DefaultCompactionInjectionThresholdPercent, ""
+	}
+	if cfg.CompactionInjectionThresholdPercent >= 1 && cfg.CompactionInjectionThresholdPercent <= 100 {
+		return cfg.CompactionInjectionThresholdPercent, ""
+	}
+	if cfg.CompactionInjectionThresholdPercent == 0 {
+		return DefaultCompactionInjectionThresholdPercent, ""
+	}
+	return DefaultCompactionInjectionThresholdPercent,
+		fmt.Sprintf("ignoring invalid config.json compaction-injection-threshold-percent %d; using %d",
+			cfg.CompactionInjectionThresholdPercent, DefaultCompactionInjectionThresholdPercent)
+}
+
+// ResolveCompactionGateOn returns the effective gate_on value: unset or
+// "keep" gates on the keep question; "role:<name>" with a known role gates
+// on that role's probability. Anything else falls back to "keep" with a
+// warning.
+func ResolveCompactionGateOn(cfg *Config) (gateOn string, warning string) {
+	if cfg == nil || cfg.CompactionGateOn == "" || cfg.CompactionGateOn == "keep" {
+		return "keep", ""
+	}
+	if role, ok := strings.CutPrefix(cfg.CompactionGateOn, "role:"); ok && IsCompactionRole(role) {
+		return cfg.CompactionGateOn, ""
+	}
+	return "keep", fmt.Sprintf("ignoring invalid config.json compaction-gate-on %q (known values: \"keep\" or \"role:<%s>\"); using \"keep\"",
+		cfg.CompactionGateOn, strings.Join(CompactionRoleNames, "|"))
+}
+
+// ResolveCompactionProtectedRoles returns the protected role names,
+// dropping unknown entries (each dropped one joins the warning; the rest
+// still protect). Order is preserved, duplicates collapse to one.
+func ResolveCompactionProtectedRoles(cfg *Config) (roles []string, warning string) {
+	if cfg == nil || len(cfg.CompactionProtectedRoles) == 0 {
+		return nil, ""
+	}
+	seen := map[string]bool{}
+	var dropped []string
+	for _, r := range cfg.CompactionProtectedRoles {
+		if !IsCompactionRole(r) {
+			dropped = append(dropped, r)
+			continue
+		}
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		roles = append(roles, r)
+	}
+	if len(dropped) > 0 {
+		warning = fmt.Sprintf("ignoring unknown config.json compaction-protected-roles %s (known roles: %s)",
+			strings.Join(dropped, ", "), strings.Join(CompactionRoleNames, ", "))
+	}
+	return roles, warning
+}
+
+// ResolveCompactionQuarantineRejected returns the configured
+// quarantine-rejected switch, nil (unset) meaning the reference default of
+// true (the pipeline applies it).
+func ResolveCompactionQuarantineRejected(cfg *Config) *bool {
+	if cfg == nil {
+		return nil
+	}
+	return cfg.CompactionQuarantineRejected
 }
 
 // ResolveShowTodoPane returns whether the todos side pane should be open

@@ -21,6 +21,13 @@ import (
 // tool output or a history message.
 const RecordKindElidedSegment = "elided_segment"
 
+// RecordKindToolOutput is the Kind of the whole-output record the
+// profiling gate stores alongside the elided runs (the reference's
+// admit(): kind="tool_output", meta carries the aggregated profile, the
+// extracted names and every segment id). It is what a later recall finds
+// even after the harness compacts the output out of context.
+const RecordKindToolOutput = "tool_output"
+
 // OriginSourceToolPrefix prefixes the Origin.Source of records relocated
 // from tool outputs: "tool:" + the tool's registry name (the pipeline's
 // CompactToolOutput is the only writer on that path and always knows the
@@ -67,6 +74,22 @@ type Record struct {
 	SegmentIDs  []string `json:"segment_ids,omitempty"`
 	ExpandCount int      `json:"expand_count"`
 	HitCount    int      `json:"hit_count"`
+	// Profile is the aggregated per-record profile the profiling gate
+	// attaches (reference admit(): meta["profile"]) — type/role/lifetime
+	// with distributions, the worst injection probability, and whether the
+	// profile failed. Additive: legacy records simply lack it.
+	Profile *ProfileAgg `json:"profile,omitempty"`
+	// Names lists the literal names (paths, definitions, error types, test
+	// names) ExtractNames pulled from the record text — the retrieval
+	// vocabulary for a later recall. Additive.
+	Names []string `json:"names,omitempty"`
+	// FullOutputID links an elided-run record to its output's whole-record
+	// companion ("o:<8hex>", RecordKindToolOutput): the fragment knows
+	// where the full output lives. Additive.
+	FullOutputID string `json:"full_output_id,omitempty"`
+	// Lifecycle is the record's merged lifetime ("turn"|"task"|"session"|
+	// "permanent"); the store's later age-based eviction reads it. Additive.
+	Lifecycle string `json:"lifecycle,omitempty"`
 }
 
 // Store holds the original text of elided runs, keyed by pointer id, so the

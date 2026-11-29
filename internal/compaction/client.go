@@ -149,12 +149,16 @@ type stateItem struct {
 	Text string `json:"text"`
 }
 
-// decisionQuestion is the wire form of a Noul question: instructions plus
-// the true/false criteria the answer's probability weighs.
+// decisionQuestion is the wire form of a question. The reference's protocol
+// carries three question types (types.py): noul, choice and score. This port
+// asks noul and choice (profile.py's ride-along dimensions); Criteria is
+// typed per question: decisionCriteria (true/false) for noul, map[string]any
+// for choice (option → criterion description). The noul encoding is
+// byte-identical to the previous typed field.
 type decisionQuestion struct {
-	Type         string           `json:"type"`
-	Instructions string           `json:"instructions"`
-	Criteria     decisionCriteria `json:"criteria"`
+	Type         string `json:"type"`
+	Instructions string `json:"instructions"`
+	Criteria     any    `json:"criteria"`
 }
 
 // decisionCriteria carries the two criterion descriptions of a Noul question.
@@ -441,12 +445,24 @@ func (c *DecisionClient) scoreBatchRequest(ctx context.Context, task string, bat
 	return nil, nil, lastErr
 }
 
-// attempt performs one HTTP attempt: pacing (process-local token bucket,
-// then the fleet-wide LLM slot), the request with Bearer auth and the
-// X-Title marker, and the response decode.
+// attempt performs one HTTP attempt and parses the answers as noul scores.
 func (c *DecisionClient) attempt(ctx context.Context, body []byte) (map[string]float64, map[string]error, error) {
-	if err := c.limiter.wait(ctx); err != nil {
+	raw, _, err := c.attemptRaw(ctx, body, opScoreBatch)
+	if err != nil {
 		return nil, nil, err
+	}
+	answered, answerErrs := parseAnswers(raw)
+	return answered, answerErrs, nil
+}
+
+// attemptRaw performs one HTTP attempt — pacing (process-local token
+// bucket, then the fleet-wide LLM slot), the request with Bearer auth and
+// the X-Title marker, and the response decode — and returns the RAW answer
+// payloads plus the reported usage (the caller parses per question type:
+// ScoreBatch reads noul scores, ProfileBatch reads noul + choice).
+func (c *DecisionClient) attemptRaw(ctx context.Context, body []byte, op string) (map[string]json.RawMessage, decisionUsage, error) {
+	if err := c.limiter.wait(ctx); err != nil {
+		return nil, decisionUsage{}, err
 	}
 	// Fleet-wide pacing: compaction/scoring calls share the scoring
 	// concurrency slot (see acquireScoringSlot in llm_slot.go). No early
@@ -454,7 +470,7 @@ func (c *DecisionClient) attempt(ctx context.Context, body []byte) (map[string]f
 	// acquire and Do, so the deferred release covers every exit below.
 	release := acquireScoringSlot(ctx)
 	if release == nil && ctx.Err() != nil {
-		return nil, nil, fmt.Errorf("waiting for an LLM concurrency slot: %w", ctx.Err())
+		return nil, decisionUsage{}, fmt.Errorf("waiting for an LLM concurrency slot: %w", ctx.Err())
 	}
 	if release != nil {
 		defer release()
@@ -462,7 +478,7 @@ func (c *DecisionClient) attempt(ctx context.Context, body []byte) (map[string]f
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.backend.Backend.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, err
+		return nil, decisionUsage{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.apiKey != "" {
@@ -477,20 +493,23 @@ func (c *DecisionClient) attempt(ctx context.Context, body []byte) (map[string]f
 		// JevUnavailableError: retried, then fail-open). A permanent
 		// TLS/scheme mismatch wraps the same class, but the retry decision
 		// still refuses it via the transport checks.
-		return nil, nil, classifyStatus(opScoreBatch, 0, "", err)
+		return nil, decisionUsage{}, classifyStatus(op, 0, "", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		statusErr := newDecisionStatusError(resp)
-		classified := classifyStatus(opScoreBatch, statusErr.StatusCode, statusErr.Body, statusErr)
+		classified := classifyStatus(op, statusErr.StatusCode, statusErr.Body, statusErr)
 		if classified.Kind == KindAuth {
 			// The backend refused the credentials: nothing sent after this
 			// can succeed. Poison the client so the rest of the session
-			// stops calling (fail-open, no request storms).
+			// stops calling (fail-open, no request storms). NOTE: 403 is
+			// KindRejected, not KindAuth — a firewall refusal to READ the
+			// content must never poison a session whose credentials work
+			// (the reference distinguishes JevRejectedError exactly here).
 			c.poison()
 		}
-		return nil, nil, classified
+		return nil, decisionUsage{}, classified
 	}
 
 	var decoded decisionResponse
@@ -498,10 +517,9 @@ func (c *DecisionClient) attempt(ctx context.Context, body []byte) (map[string]f
 		// A 200 that does not speak the protocol is the backend being
 		// broken, not the request being wrong: Unavailable, retried like
 		// any other transient failure.
-		return nil, nil, unavailableError(0, opScoreBatch, fmt.Errorf("decode decisions response: %w", err))
+		return nil, decisionUsage{}, unavailableError(0, op, fmt.Errorf("decode decisions response: %w", err))
 	}
-	answered, answerErrs := parseAnswers(decoded.Answers)
-	return answered, answerErrs, nil
+	return decoded.Answers, decoded.Usage, nil
 }
 
 // newDecisionStatusError converts a non-200 response into a
@@ -562,9 +580,11 @@ func isRetryableDecisionError(err error) bool {
 	var ce *Error
 	if errors.As(err, &ce) {
 		switch ce.Kind {
-		case KindAuth, KindValidation, KindBudget:
+		case KindAuth, KindValidation, KindBudget, KindRejected:
 			// Deterministic: retrying cannot change the answer. Budget is
-			// raised before send and resolved by splitting, not retrying.
+			// raised before send and resolved by splitting, not retrying;
+			// Rejected is resolved by the profiling path's per-item split
+			// (the firewall refuses hostile content deterministically).
 			return false
 		}
 		// KindUnavailable falls through to the transport checks below.

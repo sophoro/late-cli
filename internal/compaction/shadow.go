@@ -96,6 +96,15 @@ type ShadowEntry struct {
 	// Turn is the conversation turn the outcome happened in; 0 while turn
 	// plumbing does not exist anywhere in the port. Additive.
 	Turn int `json:"turn,omitempty"`
+	// Profile carries the segment's profile (injection/type/role/lifetime)
+	// on admit decisions made with the profiling gate on — the reference's
+	// labels["profile"]. Additive: keep-only decisions and legacy lines
+	// simply lack it.
+	Profile *Profile `json:"profile,omitempty"`
+	// Quarantined marks an admit decision where the segment was relocated
+	// for SAFETY (injection probability at/above the threshold, or the
+	// scorer firewall refused to read it) rather than for score. Additive.
+	Quarantined bool `json:"quarantined,omitempty"`
 	// Run carries the run totals for Type "history-run" entries.
 	Run *RunSummary `json:"run,omitempty"`
 }

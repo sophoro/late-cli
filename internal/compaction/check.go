@@ -302,6 +302,8 @@ func failureDetail(err error) string {
 			class = "output too large for the backend budget"
 		case KindUnavailable:
 			class = "unreachable or erroring backend"
+		case KindRejected:
+			class = "scorer firewall refused to read the request content"
 		}
 	}
 	msg := strings.ReplaceAll(err.Error(), "\n", "; ")

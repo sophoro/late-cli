@@ -65,6 +65,52 @@ func scriptedScore(task, text string) float64 {
 	return float64(sum[0]) / 256.0
 }
 
+// ProfileBatch implements Profiler (profile.py's dimension set) with the
+// same deterministic recipe as ScoreBatch: keep is scriptedScore's byte 0;
+// injection, type, role and lifetime come from the following digest bytes.
+// Options carry one-hot distributions, mirroring the reference offline
+// client's choice answers (testing.py FakeJevClient._build), so record
+// profiles are well-formed even though they measure nothing.
+//
+// Demos and tests only — and sharper than ScoreBatch about it: an offline
+// item whose byte 1 lands at/above the injection threshold is QUARANTINED
+// by hash luck. Nothing about the text was judged.
+func (ScriptedScorer) ProfileBatch(_ context.Context, task string, items map[string]Item) (map[string]Profile, error) {
+	if task == "" {
+		task = defaultTask
+	}
+	oneHot := func(options []string, chosen string) map[string]float64 {
+		m := make(map[string]float64, len(options))
+		for _, o := range options {
+			if o == chosen {
+				m[o] = 1.0
+			} else {
+				m[o] = 0.0
+			}
+		}
+		return m
+	}
+	out := make(map[string]Profile, len(items))
+	for id, it := range items {
+		sum := sha256.Sum256([]byte(task + "\x00" + it.Text))
+		typ := TypeOptions[int(sum[2])%len(TypeOptions)]
+		role := RoleOptions[int(sum[3])%len(RoleOptions)]
+		life := LifetimeOptions[int(sum[4])%len(LifetimeOptions)]
+		out[id] = Profile{
+			Keep:      float64(sum[0]) / 256.0,
+			Injection: float64(sum[1]) / 256.0,
+			Type:      typ,
+			Role:      role,
+			Lifetime:  life,
+			TypeProbs: oneHot(TypeOptions, typ),
+			RoleProbs: oneHot(RoleOptions, role),
+		}
+	}
+	return out, nil
+}
+
+var _ Profiler = ScriptedScorer{}
+
 // NewOfflinePipeline builds a Pipeline over the ScriptedScorer: the same
 // segmentation, gate, shadow log, pointer, and expand machinery as
 // NewPipeline, with scoring done locally and deterministically instead of

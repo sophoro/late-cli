@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"late/internal/common"
@@ -74,6 +75,10 @@ type Pipeline struct {
 	// write painting over the alt-screen. nil (the default, and every
 	// headless/CLI flow) keeps the warnTo behavior.
 	warnFn func(msg string)
+
+	// profileWarned guards the one-time warning for "the gate asked for
+	// profiling but this scorer cannot profile" (a keep-only fallback).
+	profileWarned atomic.Bool
 }
 
 // PipelineOptions tunes the pipeline; zero values are production defaults.
@@ -184,6 +189,27 @@ func (p *Pipeline) authDisabled() (bool, string) {
 	return p.authDead, p.authReason
 }
 
+// noteProfileUnavailable warns exactly once that the gate asked for
+// profiling but the installed scorer cannot answer the extra dimensions:
+// scoring falls back to the keep-only question (everything still works —
+// profiles, quarantine, and profile-tagged pointers stay dark).
+func (p *Pipeline) noteProfileUnavailable() {
+	if p == nil || p.profileWarned.Swap(true) {
+		return
+	}
+	msg := "Warning: compaction profiling requested, but the scoring backend does not implement the profile questions; scoring continues keep-only\n"
+	p.authMu.Lock()
+	warnFn := p.warnFn
+	warnTo := p.warnTo
+	p.authMu.Unlock()
+	if warnFn != nil {
+		warnFn(msg)
+	} else if warnTo != nil {
+		fmt.Fprint(warnTo, msg)
+	}
+	common.LogErrorf("compaction", "profile gate on but scorer implements no Profiler; keep-only fallback")
+}
+
 // HistoryScorer exposes the pipeline's scorer as the scorer for full-history
 // compaction: session.CompactContext scores history segments against the
 // ongoing task with the same scorer — and the same retry and fail-open
@@ -204,7 +230,15 @@ type SegmentScores struct {
 	Segments []Segment
 	// Scores maps segment ID → score in [0,1]; 1.0 also covers items that
 	// failed to score (fail-open). Always populated for every segment.
+	// With the profiling gate on, the score is the GATE score
+	// (GateScore: the keep question, or the gate_on role's probability —
+	// profile.go) so thresholds and replay stay consistent.
 	Scores map[string]float64
+	// Profiles carries the per-segment profiles when the profiling gate
+	// ran (gate.Profile on and a Profiler scorer); nil for keep-only
+	// scoring. The quarantine verdict and the record/profile tagging read
+	// it (relocate.go), and the shadow entries carry it.
+	Profiles map[string]Profile
 	// Errors lists scoring and shadow-log failures (each scoring failure is
 	// an *ItemScoreError keyed by segment ID). Non-fatal by contract.
 	Errors []error
@@ -252,8 +286,30 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 	for _, s := range out.Segments {
 		items[s.ID] = Item{Text: s.Text, Tokens: s.Tokens}
 	}
-	scores, err := p.client.ScoreBatch(ctx, task, items)
-	out.Scores = scores
+	gate := p.resolveGate()
+	var err error
+	if pr, ok := p.client.(Profiler); ok && gate.cfg.Profile {
+		// Profiling gate: the four extra dimensions ride along with the
+		// keep question in the SAME requests (profile.py). The Scores map
+		// carries the GATE score (keep or gate_on-role probability) so
+		// thresholds, shadow replay and the elide path all compare against
+		// the same number the reference compares against.
+		var profiles map[string]Profile
+		profiles, err = pr.ProfileBatch(ctx, task, items)
+		out.Profiles = profiles
+		scores := make(map[string]float64, len(items))
+		for id, prof := range profiles {
+			scores[id] = gate.gateScoreFor(prof)
+		}
+		out.Scores = scores
+	} else {
+		if gate.cfg.Profile {
+			p.noteProfileUnavailable()
+		}
+		var scores map[string]float64
+		scores, err = p.client.ScoreBatch(ctx, task, items)
+		out.Scores = scores
+	}
 	if err != nil {
 		out.Errors = append(out.Errors, err)
 		var ce *Error
@@ -280,10 +336,10 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 	if p.shadow != nil {
 		now := p.now()
 		relocStore, _ := p.relocationArmed()
-		gate := p.resolveGate()
 		source := OriginSourceToolPrefix + toolName
 		scoresByID := make([]float64, len(out.Segments))
 		floors := make([]float64, len(out.Segments))
+		quarantined := make([]bool, len(out.Segments))
 		for i, s := range out.Segments {
 			score, ok := out.Scores[s.ID]
 			if !ok {
@@ -291,39 +347,37 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 			}
 			scoresByID[i] = protectedScore(source, score)
 			floors[i] = gate.floor(s.Kind)
+			if prof, ok := out.Profiles[s.ID]; ok {
+				// A protected ROLE pins the floor to 0 (never strictly
+				// below); the quarantine verdict rides alongside the score
+				// decision (it is a safety judgement, not a scoring one).
+				if f, protected := gate.roleProtectedFloor(prof.Role); protected {
+					floors[i] = f
+				}
+				quarantined[i] = gate.quarantined(prof)
+			}
 		}
 		elided := make([]bool, len(out.Segments))
 		decide, decFloors := AtomicDecisionScores(out.Segments, scoresByID, floors)
 		for i := range out.Segments {
-			elided[i] = decide[i] < decFloors[i]
+			elided[i] = decide[i] < decFloors[i] || quarantined[i]
 		}
 		if relocStore == nil {
 			// Shadow mode (stage 1): relocation is not armed, so every
 			// decision is keep — the log records what actually happens.
+			// (Quarantine flags stay visible on the entries.)
 			for i := range elided {
 				elided[i] = false
 			}
 		}
 		for i, s := range out.Segments {
-			// The score the decision was made on: the origin-protected
-			// clamp (1.0) when one applies, the paragraph-minimum sibling
-			// score for pieces of a cut paragraph. Recording the decision's
-			// own binding score keeps Stats/Replay (score vs threshold)
-			// consistent with the recorded decision.
 			score := decide[i]
-			// The floor this segment's elide decision turns on: the
-			// protected-kind floor when the kind has one, else the
-			// relocation threshold in force (the paragraph minimum for
-			// grouped pieces — AtomicDecisionScores). Recorded with the
-			// entry so Stats, FalseNegativeRate, and ReplayTable can re-run
-			// the decision from score vs threshold without re-scoring (0
-			// when no threshold is in force — never counts as elided).
 			floor := decFloors[i]
 			decision := DecisionKeep
 			if elided[i] {
 				decision = DecisionElide
 			}
-			if aerr := p.shadow.Append(ShadowEntry{
+			entry := ShadowEntry{
 				TS:        now,
 				TaskHash:  out.TaskHash,
 				SegmentID: s.ID,
@@ -332,7 +386,13 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 				Decision:  decision,
 				Threshold: floor,
 				Kind:      DecisionKindAdmit,
-			}); aerr != nil {
+			}
+			if prof, ok := out.Profiles[s.ID]; ok {
+				profCopy := prof
+				entry.Profile = &profCopy
+				entry.Quarantined = quarantined[i]
+			}
+			if aerr := p.shadow.Append(entry); aerr != nil {
 				out.Errors = append(out.Errors, fmt.Errorf("shadow log append for %s: %w", s.ID, aerr))
 			}
 		}

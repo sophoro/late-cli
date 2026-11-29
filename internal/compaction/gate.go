@@ -33,6 +33,37 @@ type GateConfig struct {
 	// protected kinds. Reference: protected_kinds={stacktrace,diff} at
 	// protected_floor=0.05.
 	ProtectedKinds map[SegmentKind]float64
+	// Profile turns on profile-at-admission (reference GateConfig.profile):
+	// every scored segment also gets the injection/type/role/lifetime
+	// dimensions asked in the same request, records are stored with the
+	// aggregated profile and extracted names, and pointers say what they
+	// hide. Requires a scorer implementing Profiler (both
+	// *DecisionClient and ScriptedScorer do); a scorer without one falls
+	// back to keep-only scoring with a logged warning.
+	Profile bool
+	// InjectionThreshold is the injection probability at/above which a
+	// profiled segment is relocated behind a quarantine pointer WHATEVER
+	// its keep score (and whatever the tripwire decided — quarantine is a
+	// different judgement). Values outside (0, 1] fall back to
+	// DefaultInjectionThreshold. Reference: injection_threshold=0.8.
+	InjectionThreshold float64
+	// QuarantineRejected quarantines profiled segments the scoring service
+	// refused to READ (the firewall verdict): content a scorer will not
+	// read is where an injection hides. nil means the reference default
+	// (true); point it at false to disable.
+	QuarantineRejected *bool
+	// ProtectedRoles lists role names whose segments are never elided
+	// (floor pinned to 0 — never strictly below). A quarantine still
+	// applies: protection is about scoring, quarantine is about safety.
+	// Reference: protected_roles=∅.
+	ProtectedRoles []string
+	// GateOn selects what the elide threshold compares against when
+	// profiling: "keep" (or "") for the keep question, or
+	// "role:<name>" for that role's probability — the reference's measured
+	// biggest loss reduction (gating on change_site probability cut
+	// later-edited-code loss 14%→9% at equal savings). Any other value
+	// clamps to "keep"; "role:<name>" additionally requires Profile.
+	GateOn string
 }
 
 // Reference-parity gate defaults (jev-compaction pipeline.py).
@@ -46,6 +77,11 @@ const (
 	// DefaultProtectedFloor is the score floor for protected kinds:
 	// stacktrace and diff segments are elided only below it.
 	DefaultProtectedFloor = 0.05
+	// DefaultInjectionThreshold is the injection probability at/above
+	// which a profiled segment is quarantined (profile.py
+	// injection_threshold=0.8: their eval caught 17/18 planted injections
+	// with 0 false positives across 2,499 real segments).
+	DefaultInjectionThreshold = 0.8
 )
 
 // TripwireMaxElideFraction is the CompactResult.Tripwire value recorded when
@@ -141,6 +177,14 @@ func DefaultGateConfig() GateConfig {
 			KindStacktrace: DefaultProtectedFloor,
 			KindDiff:       DefaultProtectedFloor,
 		},
+		// Profile defaults OFF (the reference's staged rollout: profile=False
+		// until explicitly turned on); the injection threshold is still
+		// populated so an enabled Profile reads sane defaults without
+		// re-checking zero values everywhere.
+		Profile:            false,
+		InjectionThreshold: DefaultInjectionThreshold,
+		QuarantineRejected: nil, // nil = the reference default (true)
+		GateOn:             "keep",
 	}
 }
 
@@ -177,6 +221,19 @@ func (g GateConfig) clamped() GateConfig {
 		}
 		out.ProtectedKinds = floors
 	}
+	// Profiling knobs. An out-of-range injection threshold falls back to
+	// the reference default; GateOn only honors "keep" or a valid
+	// "role:<known role>" WITH Profile on (the reference raises otherwise —
+	// clamping matches this port's warn-and-continue convention).
+	if out.InjectionThreshold <= 0 || out.InjectionThreshold > 1 {
+		out.InjectionThreshold = DefaultInjectionThreshold
+	}
+	if !out.Profile || out.GateOn == "" || !IsValidGateOn(out.GateOn) {
+		out.GateOn = "keep"
+	}
+	roles := make([]string, len(out.ProtectedRoles))
+	copy(roles, out.ProtectedRoles)
+	out.ProtectedRoles = roles
 	return out
 }
 
@@ -195,6 +252,43 @@ func (g resolvedGate) floor(kind SegmentKind) float64 {
 		return f
 	}
 	return g.keep
+}
+
+// roleProtectedFloor returns 0 (never elided) when the profiled role is on
+// the protected list, and ok=false when it is not (caller keeps the kind/
+// keep floor).
+func (g resolvedGate) roleProtectedFloor(role string) (float64, bool) {
+	for _, r := range g.cfg.ProtectedRoles {
+		if r == role {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+// gateScoreFor resolves the score the threshold compares against for one
+// profiled segment (GateScore against the configured gate_on).
+func (g resolvedGate) gateScoreFor(p Profile) float64 {
+	return GateScore(p, g.cfg.GateOn)
+}
+
+// quarantined reports the SAFETY relocation verdict for one profile
+// (reference pipeline.admit quarantine[]): injection at/above the
+// threshold, or the firewall refused to read the item while
+// quarantine_rejected is on. Independent of the keep score and never
+// undone by the tripwire.
+func (g resolvedGate) quarantined(p Profile) bool {
+	t := g.cfg.InjectionThreshold
+	if t <= 0 || t > 1 {
+		t = DefaultInjectionThreshold
+	}
+	if p.Injection >= t && t > 0 {
+		return true
+	}
+	if p.Rejected && (g.cfg.QuarantineRejected == nil || *g.cfg.QuarantineRejected) {
+		return true
+	}
+	return false
 }
 
 // resolveGate snapshots the effective gate configuration. Safe for

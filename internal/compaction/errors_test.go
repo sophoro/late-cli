@@ -29,7 +29,9 @@ func TestErrorKindString(t *testing.T) {
 	}
 }
 
-// TestClassifyStatus covers the status → class mapping: 401/403 auth;
+// TestClassifyStatus covers the status → class mapping: 401 auth, 403
+// rejected (the firewall refusing to READ the content — the reference's
+// JevRejectedError), 400/404/422 validation;
 // 400/404/422 (and unlisted 4xx) validation, never retried; 429/408/5xx and
 // status 0 (transport) unavailable.
 func TestClassifyStatus(t *testing.T) {
@@ -38,7 +40,7 @@ func TestClassifyStatus(t *testing.T) {
 		want   ErrorKind
 	}{
 		{401, KindAuth},
-		{403, KindAuth},
+		{403, KindRejected},
 		{400, KindValidation},
 		{404, KindValidation},
 		{422, KindValidation},

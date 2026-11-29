@@ -120,7 +120,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.sse_text("RECOVERED-OK")
             return
+        if SCENARIO == "profiled":
+            if mine == 1:
+                self.sse_profiled_call()
+                return
+            self.sse_text("PROFILED-DONE")
+            return
         self.sse_text("PERSIST-CHECK-ME")
+
+    def sse_profiled_call(self):
+        # First turn: a bash call whose stdout is 30 paragraph-shaped
+        # ~300-char segments — big enough to pass the min-gate, big enough
+        # per paragraph that a pointer beats the run it replaces. The
+        # offline ScriptedScorer with compaction-profile on decides per
+        # segment: keep (byte0 < threshold) or quarantine (byte1 >= 0.8),
+        # deterministically by content hash.
+        cmd = ("for i in $(seq 1 30); do "
+               "printf 'profile seam paragraph number %s carrying plenty of repeated filler words so the segment is comfortably over the pointer-length floor; see src/seam/para%s.py def seam_helper_%s for the seam test\\n\\n' $i $i $i; "
+               "done")
+        self.sse([{
+            "id": "mock-2", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {
+                "role": "assistant",
+                "tool_calls": [{"index": 0, "id": "call-p1", "type": "function",
+                                "function": {"name": "bash",
+                                             "arguments": json.dumps({"command": cmd})}}],
+            }, "finish_reason": "tool_calls"}],
+        }])
 
     def send_json(self, status, payload):
         raw = json.dumps(payload).encode()
@@ -207,6 +233,11 @@ run_case() {
     local dir="$WORK/$name"
     mkdir -p "$dir/proj" "$dir/.config/late" "$dir/.local/share"
     write_config "$dir/.config/late/config.json"
+    if [[ "${3:-}" == "profile" ]]; then
+        # P1 seam: turn profile-at-admission on for this scenario only.
+        python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["compaction-profile"]=True; json.dump(c, open(p, "w"), indent=2)' \
+            "$dir/.config/late/config.json"
+    fi
 
     MOCK_SCENARIO=$scenario MOCK_LOG="$dir/mock.jsonl" MOCK_PORT_FILE="$dir/port" \
         python3 "$WORK/mock.py" > "$dir/mock.err" 2>&1 &
@@ -321,6 +352,63 @@ elif name == "success":
     if meta.get("message_count", 0) < 2:
         fail("session meta message_count = %r, want >= 2" % meta.get("message_count"))
 
+elif name == "profiled":
+    import re
+    if len(reqs) != 2:
+        fail("expected exactly 2 chat POSTs (tool call, final reply), got %d" % len(reqs))
+    ptr_re = re.compile(r'\[\[elided id=(\S+) lines=(\d+-\d+) tokens=(\d+) "((?:[^"\\]|\\.)*)"')
+    ptrs = []
+    for p, h in histories():
+        for m in h:
+            if m.get("role") == "tool":
+                ptrs = ptr_re.findall(text_of(m.get("content")))
+    if not ptrs:
+        fail("the profiled tool result holds no [[elided pointer (ScriptedScorer keep/quarantine expected some)")
+    for _id, _ln, _tok, summary in ptrs:
+        labeled = re.match(r"^[a-z_]+, [a-z_]+: ", summary)
+        warning = summary.startswith("possible prompt injection or attack payload:")
+        if not (labeled or warning):
+            fail("pointer summary %r lacks the profile role/type prefix or the quarantine warning" % summary)
+    store_p = os.path.join(d, ".local", "share", "late", "compaction-store.jsonl")
+    if not os.path.exists(store_p):
+        fail("no compaction store JSONL at %s" % store_p)
+    with open(store_p) as f:
+        recs = [json.loads(line) for line in f if line.strip()]
+    fulls = [r for r in recs if r.get("kind") == "tool_output"]
+    runs = [r for r in recs if r.get("kind", "elided_segment") == "elided_segment"]
+    if not fulls:
+        fail("profiling must store the whole-output record (kind=tool_output)")
+    if not runs:
+        fail("no elided-segment records although pointers were persisted")
+    full_ids = {r["id"] for r in fulls}
+    full_text = fulls[0]["text"]
+    if "profile seam paragraph number 1 " not in full_text:
+        fail("the whole-output record must hold the ENTIRE tool output")
+    full_names = fulls[0].get("names") or []
+    if "src/seam/para1.py" not in full_names or "seam_helper_1" not in full_names:
+        fail("whole-output names %r miss the extracted path/definition bait" % full_names)
+    for r in runs:
+        if r.get("full_output_id") not in full_ids:
+            fail("run %s full_output_id %r is not one of the stored tool_output records" % (r["id"], r.get("full_output_id")))
+        prof = r.get("profile")
+        if not prof:
+            continue
+        for key in ("type", "role", "lifetime", "type_probs", "role_probs"):
+            if key not in prof:
+                fail("run profile %s lacks %r" % (r["id"], key))
+        if not isinstance(r.get("names"), list):
+            fail("profiled run %s lacks a names list" % r["id"])
+    shadow_p = os.path.join(d, ".local", "share", "late", "compaction-shadow.jsonl")
+    entries = []
+    if os.path.exists(shadow_p):
+        with open(shadow_p) as f:
+            entries = [json.loads(line) for line in f if line.strip()]
+    profiled = [e for e in entries if e.get("profile")]
+    if not profiled:
+        fail("no shadow entry carries a profile although compaction-profile is on")
+    if not any(e.get("decision") == "elide" for e in profiled):
+        fail("no profiled elide decision was shadow-logged")
+
 else:
     fail("unknown scenario %r" % name)
 PYEOF
@@ -330,5 +418,6 @@ PYEOF
 run_case bare413 bare413
 run_case ctx400 ctx400
 run_case success success
+run_case profiled profiled profile
 
 printf 'late-mock-llm tests passed\n'

@@ -706,6 +706,26 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionRetrievalWarning)
 	}
 
+	// Profiling knobs (profile-at-admission): the gate wiring below applies
+	// them. Resolved here, next to the other compaction knobs, with the
+	// same warn-and-fall-back pattern.
+	compactionProfile, compactionProfileWarning := appconfig.ResolveCompactionProfile(appConfig)
+	if compactionProfileWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionProfileWarning)
+	}
+	compactionInjectionPercent, compactionInjectionWarning := appconfig.ResolveCompactionInjectionThresholdPercent(appConfig)
+	if compactionInjectionWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionInjectionWarning)
+	}
+	compactionGateOn, compactionGateOnWarning := appconfig.ResolveCompactionGateOn(appConfig)
+	if compactionGateOnWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionGateOnWarning)
+	}
+	compactionProtectedRoles, compactionRolesWarning := appconfig.ResolveCompactionProtectedRoles(appConfig)
+	if compactionRolesWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionRolesWarning)
+	}
+
 	// Backend selection (Step 18): config.json compaction-backend points
 	// scoring at a specific scorer. The only value today is "offline" — the
 	// deterministic scripted scorer (no API key, no network; demos and tests
@@ -858,6 +878,16 @@ func main() {
 				compaction.KindStacktrace: protectedFloor,
 				compaction.KindDiff:       protectedFloor,
 			}
+			// Profiling knobs (reference GateConfig.profile): profile-at-
+			// admission, the injection quarantine threshold, the refused-
+			// content quarantine switch, the role the gate scores against,
+			// and the protected-role list. All config.json-only (the
+			// compaction-retrieval precedent: rollout knobs, no flags).
+			gate.Profile = compactionProfile
+			gate.InjectionThreshold = float64(compactionInjectionPercent) / 100
+			gate.QuarantineRejected = appconfig.ResolveCompactionQuarantineRejected(appConfig)
+			gate.GateOn = compactionGateOn
+			gate.ProtectedRoles = compactionProtectedRoles
 			pipeline.ApplyGateConfig(gate)
 			// The history walk (/jev-compact-context + the auto-trigger)
 			// runs the same gate: identical keep/elide calls on both

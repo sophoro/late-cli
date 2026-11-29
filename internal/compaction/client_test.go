@@ -180,7 +180,11 @@ func TestScoreBatch_BatchesAboveProtocolCeiling(t *testing.T) {
 			if q.Instructions != wantInstructions {
 				t.Errorf("item %s question instructions = %q, want %q", ref, q.Instructions, wantInstructions)
 			}
-			if q.Criteria.True != AdmitQuestionTrue || q.Criteria.False != AdmitQuestionFalse {
+			// Criteria arrives as raw JSON (decisionQuestion.Criteria is
+			// typed `any` since the profile dimensions added choice
+			// questions): assert the noul true/false texts via the map.
+			crit, ok := q.Criteria.(map[string]interface{})
+			if !ok || crit["true"] != AdmitQuestionTrue || crit["false"] != AdmitQuestionFalse {
 				t.Errorf("item %s question criteria = %+v, want the admit true/false texts", ref, q.Criteria)
 			}
 			// state.items is an array of {ref,text}: the asked ref must

@@ -174,14 +174,26 @@ func TestProbeBackend(t *testing.T) {
 		t.Fatalf("ProbeBackend() error = %v, want nil", err)
 	}
 
-	bad := newDecisionsServer(t, statusHandler(http.StatusForbidden, `{"error": {"message": "forbidden"}}`))
+	bad := newDecisionsServer(t, statusHandler(http.StatusUnauthorized, `{"error": {"message": "unauthorized"}}`))
 	err := ProbeBackend(context.Background(), checkBackend(bad.srv.URL), "")
 	if err == nil {
-		t.Fatal("ProbeBackend() error = nil, want the 403 classified")
+		t.Fatal("ProbeBackend() error = nil, want the 401 classified")
 	}
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Kind != KindAuth {
 		t.Fatalf("error = %v, want a typed auth error", err)
+	}
+
+	// A 403 against the canned probe texts is the firewall classing CONTENT
+	// (rejected), not credentials: the typed error surfaces, but the
+	// session-disable cue (main.go keys it on KindAuth) does not fire.
+	firewalled := newDecisionsServer(t, statusHandler(http.StatusForbidden, `{"error": {"message": "forbidden"}}`))
+	err = ProbeBackend(context.Background(), checkBackend(firewalled.srv.URL), "")
+	if err == nil {
+		t.Fatal("ProbeBackend() error = nil, want the 403 classified")
+	}
+	if !errors.As(err, &ce) || ce.Kind != KindRejected {
+		t.Fatalf("error = %v, want a typed rejected error (403 is the content firewall, not auth)", err)
 	}
 }
 
