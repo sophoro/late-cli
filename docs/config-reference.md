@@ -152,6 +152,7 @@ entry declares its context window for a gateway that never advertises one.
   "compaction-profile": true,
   "compaction-injection-threshold-percent": 80,
   "compaction-gate-on": "keep",
+  "compaction-thresholds": { "tool:bash": 0.5, "tool:search_content/code": 0.2 },
   "jev-autocompact": true,
   "jev-autocompact-percent": 99,
   "compaction-retrieval": true
@@ -224,6 +225,7 @@ context-usage level that fires the auto-trigger.
 | `compaction-quarantine-rejected` | boolean | `true` | — | Also quarantine segments the scoring service refuses to READ (its 403 firewall verdict); `false` keeps refused content in place (its profile still fails open to keep). |
 | `compaction-gate-on` | string | `"keep"` | — | What the elide threshold compares against while `compaction-profile` is on: `"keep"` or `"role:<name>"` (e.g. `"role:change_site"` keeps probable change sites); invalid values warn and fall back to `"keep"`. |
 | `compaction-protected-roles` | array | `[]` | — | Profile role names whose segments are never elided (floor pinned to 0); quarantine still applies; unknown names are dropped with a warning. |
+| `compaction-thresholds` | object | `{}` | — | Per-source elision cutoff overrides: keys `"tool:<name>"` or `"tool:<name>/<kind>"` (kinds: text, json, log, stacktrace, table, code, diff), values in (0,1]; the most specific key wins over `compaction-threshold`; malformed entries are dropped with a warning; applies to tool-output admission only, not the history walk. |
 | `jev-autocompact` | boolean | `false` | — | Run the full-history compaction (`/jev-compact-context` flow) automatically when context usage crosses `jev-autocompact-percent`. |
 | `jev-autocompact-percent` | number | `99` | — | Context-usage percentage that fires the auto-trigger; 1-100 valid, `0` = default, anything else warns and falls back. Each `models[]` entry can override it for the agents routed to that model (see the `models` entries schema below). |
 

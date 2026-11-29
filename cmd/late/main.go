@@ -725,6 +725,10 @@ func main() {
 	if compactionRolesWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionRolesWarning)
 	}
+	compactionThresholds, compactionThresholdsWarning := appconfig.ResolveCompactionThresholds(appConfig)
+	if compactionThresholdsWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionThresholdsWarning)
+	}
 
 	// Backend selection (Step 18): config.json compaction-backend points
 	// scoring at a specific scorer. The only value today is "offline" — the
@@ -888,6 +892,7 @@ func main() {
 			gate.QuarantineRejected = appconfig.ResolveCompactionQuarantineRejected(appConfig)
 			gate.GateOn = compactionGateOn
 			gate.ProtectedRoles = compactionProtectedRoles
+			gate.Thresholds = compactionThresholds
 			pipeline.ApplyGateConfig(gate)
 			// The history walk (/jev-compact-context + the auto-trigger)
 			// runs the same gate: identical keep/elide calls on both

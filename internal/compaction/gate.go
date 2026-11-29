@@ -64,6 +64,15 @@ type GateConfig struct {
 	// later-edited-code loss 14%→9% at equal savings). Any other value
 	// clamps to "keep"; "role:<name>" additionally requires Profile.
 	GateOn string
+	// Thresholds overrides KeepThreshold per source: keys are
+	// "tool:<name>" (all segments of that tool's results) or
+	// "tool:<name>/<kind>" (one segment kind of that tool); the most
+	// specific key wins, unlisted sources keep the global threshold.
+	// Reference: GateConfig.thresholds, fit by jevctx.calibrate (P5).
+	// Values clamped to [0,1]. Admission path only — the history walk
+	// keeps the flat resolved threshold, matching the reference, whose
+	// threshold_for is consulted only by admit().
+	Thresholds map[string]float64
 }
 
 // Reference-parity gate defaults (jev-compaction pipeline.py).
@@ -234,6 +243,19 @@ func (g GateConfig) clamped() GateConfig {
 	roles := make([]string, len(out.ProtectedRoles))
 	copy(roles, out.ProtectedRoles)
 	out.ProtectedRoles = roles
+	if out.Thresholds != nil {
+		thr := make(map[string]float64, len(out.Thresholds))
+		for k, v := range out.Thresholds {
+			if v < 0 {
+				v = 0
+			}
+			if v > 1 {
+				v = 1
+			}
+			thr[k] = v
+		}
+		out.Thresholds = thr
+	}
 	return out
 }
 
@@ -245,11 +267,22 @@ type resolvedGate struct {
 	keep float64
 }
 
-// floor returns the score under which a segment of kind may be elided: the
-// protected floor when the kind has one, else the keep threshold.
-func (g resolvedGate) floor(kind SegmentKind) float64 {
+// floor returns the score under which a segment of kind from origin source
+// may be elided: the protected-kind floor when the kind has one (the
+// reference checks protected kinds FIRST), else the most specific entry of
+// the per-source Thresholds map ("source/kind" wins over "source"), else
+// the resolved keep threshold.
+func (g resolvedGate) floor(source string, kind SegmentKind) float64 {
 	if f, ok := g.cfg.ProtectedKinds[kind]; ok {
 		return f
+	}
+	if len(g.cfg.Thresholds) > 0 {
+		if t, ok := g.cfg.Thresholds[source+"/"+string(kind)]; ok {
+			return t
+		}
+		if t, ok := g.cfg.Thresholds[source]; ok {
+			return t
+		}
 	}
 	return g.keep
 }

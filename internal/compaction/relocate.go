@@ -463,7 +463,7 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 			score = keepScore // defensive; ScoreToolOutput fills every id
 		}
 		scoresByID[i] = protectedScore(source, score)
-		floors[i] = gate.floor(seg.Kind)
+		floors[i] = gate.floor(source, seg.Kind)
 		if prof, ok := scores.Profiles[seg.ID]; ok {
 			if f, protected := gate.roleProtectedFloor(prof.Role); protected {
 				floors[i] = f

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -363,6 +364,15 @@ type Config struct {
 	// applies — protection is about scoring, quarantine about safety.
 	// Unknown names are dropped with a warning. Default empty.
 	CompactionProtectedRoles []string `json:"compaction-protected-roles,omitempty"`
+
+	// CompactionThresholds overrides compaction-threshold per tool source:
+	// keys "tool:<name>" (all of that tool's results) or
+	// "tool:<name>/<kind>" (one segment kind; kinds: text, json, log,
+	// stacktrace, table, code, diff), the most specific key winning.
+	// Values in (0,1]; malformed keys or out-of-range values are dropped
+	// with a warning. Admission path only, matching the reference (whose
+	// per-source thresholds apply to tool outputs, not the history walk).
+	CompactionThresholds map[string]float64 `json:"compaction-thresholds,omitempty"`
 
 	// ShowInfoBar toggles the single-line info row rendered below the
 	// TUI status bar (model, approval mode, todos, subagents, turn time). Toggled
@@ -947,6 +957,74 @@ func ResolveCompactionQuarantineRejected(cfg *Config) *bool {
 		return nil
 	}
 	return cfg.CompactionQuarantineRejected
+}
+
+// CompactionSegmentKinds lists the segment kinds (mirrors
+// compaction.SegmentKind values — same no-import duplication convention)
+// accepted as the "/<kind>" part of a compaction-thresholds key.
+var CompactionSegmentKinds = []string{"text", "json", "log", "stacktrace",
+	"table", "code", "diff"}
+
+// IsCompactionSegmentKind reports whether kind is a known segment kind.
+func IsCompactionSegmentKind(kind string) bool {
+	for _, k := range CompactionSegmentKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveCompactionThresholds returns the per-source elision cutoff
+// overrides: keys must be "tool:<name>" or "tool:<name>/<kind>" (known
+// kind), values must be in (0,1]. Malformed entries are dropped and joined
+// into the warning; valid ones still apply.
+func ResolveCompactionThresholds(cfg *Config) (thresholds map[string]float64, warning string) {
+	if cfg == nil || len(cfg.CompactionThresholds) == 0 {
+		return nil, ""
+	}
+	var dropped []string
+	thresholds = map[string]float64{}
+	for key, value := range cfg.CompactionThresholds {
+		if err := validThresholdKey(key); err != nil {
+			dropped = append(dropped, fmt.Sprintf("%q (%s)", key, err))
+			continue
+		}
+		if value <= 0 || value > 1 {
+			dropped = append(dropped, fmt.Sprintf("%q (value %v outside (0,1])", key, value))
+			continue
+		}
+		thresholds[key] = value
+	}
+	if len(dropped) > 0 {
+		// Deterministic warning order for the map iteration.
+		sort.Strings(dropped)
+		warning = fmt.Sprintf("ignoring invalid config.json compaction-thresholds %s (keys: \"tool:<name>\" or \"tool:<name>/<kind>\", values (0,1])",
+			strings.Join(dropped, ", "))
+	}
+	if len(thresholds) == 0 {
+		return nil, warning
+	}
+	return thresholds, warning
+}
+
+// validThresholdKey checks one compaction-thresholds key shape.
+func validThresholdKey(key string) error {
+	base, kind, hasKind := strings.Cut(key, "/")
+	if hasKind && !IsCompactionSegmentKind(kind) {
+		return fmt.Errorf("unknown segment kind %q", kind)
+	}
+	name, ok := strings.CutPrefix(base, "tool:")
+	if !ok || name == "" {
+		return fmt.Errorf(`expected "tool:<name>" or "tool:<name>/<kind>"`)
+	}
+	for _, r := range name {
+		if r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			continue
+		}
+		return fmt.Errorf("tool name %q must be [A-Za-z0-9_]+", name)
+	}
+	return nil
 }
 
 // ResolveShowTodoPane returns whether the todos side pane should be open

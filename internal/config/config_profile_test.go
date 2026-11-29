@@ -148,3 +148,48 @@ func TestResolveCompactionQuarantineRejected(t *testing.T) {
 		t.Error("explicit false must pass through")
 	}
 }
+
+func TestResolveCompactionThresholds(t *testing.T) {
+	cfg := &Config{CompactionThresholds: map[string]float64{
+		"tool:bash":                0.5,
+		"tool:search_content/code": 0.2,
+		"tool:read":                1,
+		"bash":                     0.4, // missing "tool:" prefix
+		"tool:":                    0.4, // empty tool name
+		"tool:bash/unknown_kind":   0.4,
+		"tool:bash/diff/extra":     0.4,
+		"tool:bash/":               0.4,
+		"tool:bash/negative":       -0.1,
+		"tool:weird name":          0.4,
+	}}
+	got, warning := ResolveCompactionThresholds(cfg)
+	want := map[string]float64{"tool:bash": 0.5, "tool:search_content/code": 0.2, "tool:read": 1}
+	if len(got) != len(want) {
+		t.Fatalf("thresholds = %v, want exactly %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("thresholds[%q] = %v, want %v", k, got[k], v)
+		}
+	}
+	// Every dropped key is named in the warning.
+	for _, bad := range []string{`"bash"`, `"tool:"`, `"tool:bash/unknown_kind"`, `"tool:bash/diff/extra"`, `"tool:bash/"`, `"tool:bash/negative"`, `"tool:weird name"`} {
+		if !strings.Contains(warning, bad) {
+			t.Errorf("warning %q does not name dropped key %s", warning, bad)
+		}
+	}
+	if got, warning := ResolveCompactionThresholds(&Config{}); got != nil || warning != "" {
+		t.Errorf("empty config: %v %q, want none", got, warning)
+	}
+	if got, warning := ResolveCompactionThresholds(nil); got != nil || warning != "" {
+		t.Errorf("nil config: %v %q, want none", got, warning)
+	}
+	// All-invalid still surfaces the warning with a nil map.
+	got, warning = ResolveCompactionThresholds(&Config{CompactionThresholds: map[string]float64{"nope": 0.5}})
+	if got != nil {
+		t.Errorf("all-invalid thresholds = %v, want nil", got)
+	}
+	if warning == "" {
+		t.Error("all-invalid thresholds must warn")
+	}
+}

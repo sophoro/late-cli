@@ -346,7 +346,7 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 				score = keepScore
 			}
 			scoresByID[i] = protectedScore(source, score)
-			floors[i] = gate.floor(s.Kind)
+			floors[i] = gate.floor(source, s.Kind)
 			if prof, ok := out.Profiles[s.ID]; ok {
 				// A protected ROLE pins the floor to 0 (never strictly
 				// below); the quarantine verdict rides alongside the score
