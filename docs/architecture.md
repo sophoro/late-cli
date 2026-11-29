@@ -91,6 +91,46 @@ Unlike systems where subagent delegation is merely prompt-recommended or optiona
 
 ---
 
+## Context Compaction
+
+Oversized tool outputs are segmented, scored, and low-scoring runs replaced by `[[elided …]]` pointers into an append-only JSONL store (`expand`/`recall` read it back). The pipeline — segmentation into paragraph runs behind a 400-token min-gate, per-segment question building (the noul keep question with its `Considering item <ref> only:` prefix; profiled mode's five dimensions keep/injection/type/role/lifetime), batch packing, the gate (keep threshold, max-elide-fraction tripwire, protected floors for stacktrace/diff segments, injection quarantine), elision, store, read side — is backend-agnostic. Backends hide behind two interfaces, `Scorer.ScoreBatch` and `Profiler.ProfileBatch`, implemented by `*DecisionClient` (all three network backends: one wire protocol, different endpoints) and by `ScriptedScorer` (offline, in-process).
+
+Selection order: a set `compaction-backend: "offline"` in `config.json` wins outright; otherwise `JEV_API` names a backend explicitly; otherwise auto-detection takes the first fully configured of `typesafe → openrouter → gateway`. Nothing resolving degrades `enabled` to `shadow` with a warning — compaction never blocks a turn.
+
+### typesafe and openrouter — hosted decisions service
+
+Both speak the identical protocol and differ only in endpoint, model id, and where the key lives:
+
+| | `typesafe` | `openrouter` |
+| --- | --- | --- |
+| URL | `https://api.typesafe.ai/v1/systemone` | `https://openrouter.ai/api/alpha/decisions` |
+| `model` sent | `jev-latest` | `~typesafe/jev-latest` |
+| Key (env wins) | `TYPESAFE_API_KEY` / `~/.config/late/compaction-typesafe.key` | `OPENROUTER_API_KEY` / `compaction-openrouter.key` |
+
+**The wire contract.** `POST {"model", "state":{"task","items":[{ref,text},…]}, "questions":{key:{"type","instructions","criteria"}}}` → `200 {"answers":{key:…},"usage":{…}}` with bearer auth and an `X-Title: jev-compaction` header. One tool output fans out into several requests under the protocol ceilings: at most 32 questions per request; token estimates keep state + questions under 64k; a profiled run packs ≤6 items per request (30 questions) with 90% headroom on both the 64k state+all-questions and 32k state+longest-question budgets; items ride in lexicographic ref order so the split is deterministic. A single item that cannot fit a budget alone is skipped per-item (kept). A process-local rate limiter paces requests at 16/s with burst 16.
+
+**Answers.** Response bodies are capped at 8 MiB, and a `200` that does not speak the protocol is treated as a backend outage (retryable), not a bad request. A noul answer may be `{"type":"noul","noul":f}` — and, for local gateways, a bare JSON number or numeric string — clamped into `[0,1]`; a choice answer is `{"type":"choice","choice":o,"probabilities":{…}}` or a bare string. A **missing answer key is a per-item failure**: that segment keeps, the batch stays fine. Unusable answers likewise land in a per-item error map, never failing the batch.
+
+**Status taxonomy** (`DecisionStatusError` kinds — the contract every backend, including a self-hosted one, is written against):
+
+- `400` → validation: the request is broken; retrying cannot help, so none happens.
+- `401` → auth: nothing sent after can succeed. Retries stop and the client is **poisoned** — `Unavailable()` short-circuits all further scoring for the session (fail-open, no request storms).
+- `403` → rejected: the firewall refused to *read* the content, which must never poison a session whose credentials work. A refused profiled batch is re-asked **item by item**; an item still refused alone comes back `Rejected`, the gate's quarantine trigger.
+- `408`/`429`/`5xx`/transport/timeout → unavailable: up to 4 attempts total, full-jitter backoff (500 ms base, 30 s cap, server `Retry-After` honored under a ceiling), each attempt bounded by a 30 s per-attempt timeout.
+- Exhaustion is a batch failure, and a batch failure is **fail-open**: the tool output enters context untouched.
+
+The decoded `usage` envelope feeds the decisions-call tally reported by `-check-compaction`.
+
+### gateway — a self-hosted endpoint (the bundled shim)
+
+The same client and the same bytes against an operator-provided URL: `JEV_GATEWAY_URL` is POSTed verbatim (any path), keyed by `JEV_GATEWAY_API_KEY` / `compaction-gateway.key`, still sending `model: "jev-latest"`. This is the door `tools/jev-gateway` is built for: a small Go server that answers the envelope from a local chat model via constrained decoding — yes/no grammar-pinned with the noul taken as a softmax of the two token logprobs (`sigmoid(lpYes − lpNo)`), choice questions pinned to the request's own criteria keys. Its degradation paths are designed around exactly the contract above: internal deadline (25 s, clamped below the client's 30 s) answers `200` with **partial** answers; model down answers `503`; over capacity answers `429` (both with `Retry-After`); per-key confusion simply omits that answer (late keeps the segment); bearer mismatch is the only 401 — a deliberate session-disable lever; it **never sends 403**, because the injection question does the quarantine job in score space. `late-podman` forwards the `JEV_API`/`JEV_GATEWAY_URL`/`JEV_GATEWAY_API_KEY` trio into containers, whose host networking reaches a loopback shim.
+
+### offline — the scripted scorer (demos and tests only)
+
+`compaction-backend: "offline"` swaps `*DecisionClient` for the in-process `ScriptedScorer`: `ScoreBatch` maps the first byte of `sha256(task + "\x00" + text)` into `[0,1)`, and `ProfileBatch` takes injection from byte 1, type/role/lifetime from the following digest bytes, with one-hot option distributions. The entire flow — segmentation, gate, pointers, store, `expand`, even `-check-compaction` (which runs against the scripted scorer in this mode and passes by construction) — works with no key and no network, identically in every process. Two honesty notes the code carries too: the scorer can never fail, so the fail-open path stays cold offline, and the scores measure nothing about essentialness — anything elided is elided by hash luck, quarantine included. The config entry's win over the environment is deliberate: an explicit statement about where scoring happens must not be hijacked by an ambient `JEV_API`.
+
+---
+
 ## Planning and Todos
 
 - **Plan Initialization:** Plans are committed to disk (`implementation_plan.md`) through `write_implementation_plan` before code modifications begin.
