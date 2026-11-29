@@ -480,4 +480,67 @@ assert_arg 'SHARED_VAR=from_local' "$TEST_ROOT/args-local-override"
 assert_arg 'LOCAL_VAR=local_val' "$TEST_ROOT/args-local-override"
 assert_arg 'LATE_VAR=late_val' "$TEST_ROOT/args-local-override"
 
+# Test 14: Compaction-gateway env pass-through (the jev-gateway shim trio).
+# Local mode keeps the capture clean (podman run is the only call).
+(
+    cd "$TEST_ROOT/env-project"
+    JEV_API=gateway \
+    JEV_GATEWAY_URL='http://127.0.0.1:8788/v1/systemone' \
+    JEV_GATEWAY_API_KEY='shim-key' \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-gateway" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+
+tr '\0' '\n' < "$TEST_ROOT/capture-gateway" > "$TEST_ROOT/args-gateway"
+assert_arg 'JEV_API=gateway' "$TEST_ROOT/args-gateway"
+assert_arg 'JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone' "$TEST_ROOT/args-gateway"
+assert_arg 'JEV_GATEWAY_API_KEY=shim-key' "$TEST_ROOT/args-gateway"
+
+# Remote mode: the shim lives on THIS machine, but 127.0.0.1 inside the
+# container is the Podman service host — the gateway URL must earn the same
+# localhost warning OPENAI_BASE_URL gets. (The remote flow calls podman
+# repeatedly and the mock capture holds only the last call, so this run
+# asserts the warning, not the arguments.)
+(
+    cd "$TEST_ROOT/env-project"
+    JEV_API=gateway \
+    JEV_GATEWAY_URL='http://127.0.0.1:8788/v1/systemone' \
+    JEV_GATEWAY_API_KEY='shim-key' \
+    LATE_PODMAN_REMOTE=force \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-gateway-remote" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build-remote" \
+        late-podman
+) 2> "$TEST_ROOT/gateway-stderr"
+
+grep -F -- 'JEV_GATEWAY_URL points at localhost' "$TEST_ROOT/gateway-stderr" >/dev/null || {
+    echo "expected the remote-mode localhost warning for JEV_GATEWAY_URL" >&2
+    cat "$TEST_ROOT/gateway-stderr" >&2
+    exit 1
+}
+
+# And unset stays unset: nothing JEV_* leaks into the container when the
+# host never configured a gateway.
+(
+    cd "$TEST_ROOT/env-project"
+    env -u JEV_API -u JEV_GATEWAY_URL -u JEV_GATEWAY_API_KEY \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-gateway-off" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-gateway-off" > "$TEST_ROOT/args-gateway-off"
+if grep -F -- 'JEV_' "$TEST_ROOT/args-gateway-off" >/dev/null; then
+    echo "JEV_* forwarded although unset on the host" >&2
+    exit 1
+fi
+
 echo 'late-podman tests passed'

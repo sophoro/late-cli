@@ -978,7 +978,12 @@ if [[ -d "$config_home/late" ]]; then
     fi
 fi
 
-for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL COLORTERM LANG LC_ALL; do
+# Environment forwarding: the model endpoint trio, the subagent trio, the
+# compaction-gateway trio (JEV_API=gateway + JEV_GATEWAY_URL + key, see the
+# quickstart's jev-gateway section — the run uses --network=host, so a
+# loopback shim on this machine is reachable; warn_localhost covers the
+# remote case), and terminal/locale.
+for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY COLORTERM LANG LC_ALL; do
     if [[ -v "$variable" ]]; then
         run_args+=(-e "$variable=${!variable}")
         warn_localhost "$variable" "${!variable}"
