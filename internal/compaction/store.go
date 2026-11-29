@@ -91,9 +91,23 @@ type Record struct {
 	// where the full output lives. Additive.
 	FullOutputID string `json:"full_output_id,omitempty"`
 	// Lifecycle is the record's merged lifetime ("turn"|"task"|"session"|
-	// "permanent"); the store's later age-based eviction reads it. Additive.
+	// "permanent"); Purge evicts turn/task records past their horizon and
+	// never touches the other two. Additive.
 	Lifecycle string `json:"lifecycle,omitempty"`
+	// TaskID names the task a "task"-lifecycle record belongs to; Purge
+	// with that task id evicts it. Additive; empty = no task affinity.
+	TaskID string `json:"task_id,omitempty"`
 }
+
+// Record lifetimes (the reference types.Lifecycle). "session" (the default)
+// and "permanent" are never purged; "turn" records age out behind the
+// current turn and "task" records die with their task.
+const (
+	LifecycleTurn      = "turn"
+	LifecycleTask      = "task"
+	LifecycleSession   = "session"
+	LifecyclePermanent = "permanent"
+)
 
 // Store holds the original text of elided runs, keyed by pointer id, so the
 // expand tool can retrieve what compaction removed. It is safe for
@@ -465,6 +479,81 @@ func (s *Store) Len() int {
 	return len(s.records)
 }
 
+// Purge evicts records by lifecycle (the reference store.purge): "turn"
+// records created strictly before `turn`, and "task" records belonging to
+// `taskID` (an empty taskID leaves task records alone — a task that cannot
+// be named cannot end). "session" and "permanent" are never touched. The
+// file-backed store appends a tombstone line naming the evicted ids, so a
+// reload replays the eviction; Purge returns how many records went.
+func (s *Store) Purge(turn int, taskID string) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var doomed []string
+	for _, id := range s.order {
+		rec, ok := s.records[id]
+		if !ok {
+			continue
+		}
+		if (rec.Lifecycle == LifecycleTurn && rec.CreatedTurn < turn) ||
+			(rec.Lifecycle == LifecycleTask && taskID != "" && rec.TaskID == taskID) {
+			doomed = append(doomed, id)
+		}
+	}
+	if len(doomed) == 0 {
+		return 0
+	}
+	sort.Strings(doomed) // deterministic tombstone lines
+	s.deleteLocked(doomed)
+	s.persistPurgeLocked(doomed)
+	return len(doomed)
+}
+
+// deleteLocked removes the ids from the index and the order list. Caller
+// holds mu.
+func (s *Store) deleteLocked(ids []string) {
+	doomed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		delete(s.records, id)
+		doomed[id] = true
+	}
+	kept := s.order[:0]
+	for _, id := range s.order {
+		if !doomed[id] {
+			kept = append(kept, id)
+		}
+	}
+	s.order = kept
+}
+
+// persistPurgeLocked appends the {"op":"purge","ids":[…]} tombstone (the
+// reference JSONLStore._on_purge): append-only like every other write, and
+// load() applies it — a purge must survive the restart that motivated it.
+func (s *Store) persistPurgeLocked(ids []string) {
+	if s.path == "" {
+		return
+	}
+	line, err := json.Marshal(struct {
+		Op  string   `json:"op"`
+		IDs []string `json:"ids"`
+	}{Op: "purge", IDs: ids})
+	if err != nil {
+		return // defensive
+	}
+	line = append(line, '\n')
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		common.LogErrorf("compaction-store", "append purge tombstone to %s failed (in-memory eviction only): %v", s.path, err)
+		return
+	}
+	defer f.Close()
+	if _, err := f.Write(line); err != nil {
+		common.LogErrorf("compaction-store", "append purge tombstone to %s failed (in-memory eviction only): %v", s.path, err)
+	}
+}
+
 // NextID mints the next legacy elide-pointer id ("elide-<n>", 1-based).
 // New pointers are content-addressed and never mint ids; the counter exists
 // only so pre-content-id stores keep minting distinct legacy keys — on a
@@ -582,7 +671,11 @@ func (s *Store) load() error {
 	r := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, rerr := r.ReadString('\n')
-		if rec, ok := parseRecordLine(line); ok {
+		if ids, ok := parsePurgeLine(line); ok {
+			s.mu.Lock()
+			s.deleteLocked(ids)
+			s.mu.Unlock()
+		} else if rec, ok := parseRecordLine(line); ok {
 			s.mu.Lock()
 			s.upsertLocked(rec, true)
 			if n, ok := legacyElideNumber(rec.ID); ok && n > s.next {
@@ -611,6 +704,26 @@ func parseRecordLine(line string) (Record, bool) {
 		return Record{}, false
 	}
 	return rec, true
+}
+
+// parsePurgeLine recognises the purge tombstone ({"op":"purge","ids":[…]}):
+// Record lines have no "op" field, so the two shapes never collide, and a
+// torn tombstone simply fails to parse (skipped like any other malformed
+// line — the records it named were already appended earlier, so at worst an
+// eviction replays as a no-op or is retried by the next Purge).
+func parsePurgeLine(line string) ([]string, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || !strings.Contains(line, `"op"`) {
+		return nil, false
+	}
+	var op struct {
+		Op  string   `json:"op"`
+		IDs []string `json:"ids"`
+	}
+	if err := json.Unmarshal([]byte(line), &op); err != nil || op.Op != "purge" || len(op.IDs) == 0 {
+		return nil, false
+	}
+	return op.IDs, true
 }
 
 // legacyElideNumber parses the counter of a legacy "elide-<n>" id; false
