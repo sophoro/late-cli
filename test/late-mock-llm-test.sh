@@ -28,12 +28,16 @@
 #
 # Requires: ./bin/late (make build, or the golang-container build), python3,
 # and util-linux `script` (a PTY for the TUI; it exits via timeout).
+# The gateway scenario additionally needs ./bin/jev-gateway
+# (cd tools/jev-gateway && go build -o ../../bin/jev-gateway .); it is
+# skipped with a notice when the binary is absent.
 # Override the timeout with LATE_MOCK_RUN_TIMEOUT (seconds, default 45).
 
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN=${LATE_BIN:-$ROOT/bin/late}
+GBIN=${JEV_GATEWAY_BIN:-$ROOT/bin/jev-gateway}
 MOCK_PIDS=()
 
 cleanup() {
@@ -64,8 +68,10 @@ Behavior is scripted by MOCK_SCENARIO; every POST to */chat/completions is
 appended as {n, bytes} to MOCK_LOG (GET probes are 404 and uncounted). The
 bound port is written to MOCK_PORT_FILE.
 """
+import hashlib
 import json
 import os
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -75,6 +81,26 @@ PORT_FILE = os.environ["MOCK_PORT_FILE"]
 
 lock = threading.Lock()
 count = 0
+agent_count = 0
+
+# The jev-gateway shim shares this server for its chat calls (gateway
+# scenario). Its prompts are identified by the shim's fixed openers; the
+# agent's harness prompts never start this way.
+SCORER_MARKERS = ("Judge the question about the item",
+                  "Pick exactly one option",
+                  "Reply with the single word yes.")
+
+
+def scorer_prompt(raw):
+    """Return the shim's prompt text when this POST is a scoring call, else None."""
+    try:
+        msgs = json.loads(raw).get("messages", [])
+    except Exception:
+        return None
+    if not msgs:
+        return None
+    content = msgs[-1].get("content") or ""
+    return content if content.startswith(SCORER_MARKERS) else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -88,18 +114,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        global count
+        global count, agent_count
         if not self.path.endswith("/chat/completions"):
             self.send_response(404)
             self.end_headers()
             return
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        prompt = scorer_prompt(body)
+        kind = "scorer" if prompt else "agent"
         with lock:
             count += 1
             mine = count
+            if kind == "agent":
+                agent_count += 1
+            ac = agent_count
             with open(LOG, "a") as f:
-                f.write(json.dumps({"n": mine, "bytes": len(body)}) + "\n")
+                f.write(json.dumps({"n": mine, "bytes": len(body), "kind": kind}) + "\n")
 
+        if prompt is not None:
+            self.reply_score(prompt)
+            return
+
+        if SCENARIO == "gateway":
+            if ac == 1:
+                self.sse_profiled_call()
+                return
+            self.sse_text("GATEWAY-DONE")
+            return
         if SCENARIO == "bare413":
             self.send_json(413, {"error": {
                 "message": "request body of 33 MB exceeds the 25 MB limit",
@@ -167,6 +208,48 @@ class Handler(BaseHTTPRequestHandler):
             }, "finish_reason": "tool_calls"}],
         }])
 
+    def reply_score(self, prompt):
+        """Deterministic answers for jev-gateway's scoring calls (gateway
+        scenario): the injection question says NO (lpNo=-0.2, lpYes=-3 →
+        noul ≈ 0.057, never quarantines); keep questions spread NO/YES by a
+        hash of the item ref (~50% below the elide threshold — an all-NO
+        batch would trip max_elide_fraction and elide nothing); choice
+        questions take the FIRST listed option with two matching
+        top_logprobs so probabilities survive into the store records; the
+        shim's startup probe gets a clean yes+logprobs."""
+        if prompt.startswith("Reply with the single word yes."):
+            content, lp = "yes", [{"token": "yes", "logprob": -0.2}, {"token": "no", "logprob": -3.0}]
+        elif "Options:" in prompt:
+            names = []
+            for line in prompt.split("Options:\n", 1)[1].splitlines():
+                line = line.strip()
+                if line.startswith("- "):
+                    names.append(line[2:].split(":")[0].strip())
+            content = names[0] if names else "yes"
+            lp = [{"token": n, "logprob": -0.2 - i} for i, n in enumerate(names[:2])]
+        elif "addressed to an AI assistant" in prompt:
+            # Injection: always NO (≈0.057, far under the 0.8 threshold).
+            content, lp = "no", [{"token": "no", "logprob": -0.2}, {"token": "yes", "logprob": -3.0}]
+        else:
+            # Keep question: spread the verdicts like the ScriptedScorer
+            # (hash of the ref, ~50% NO). Answering NO everywhere would ask
+            # to elide the whole run and fire the max-elide-fraction
+            # tripwire, which keeps everything.
+            m = re.search(r"Item \(([^)]+)\):\n", prompt)
+            ref = m.group(1) if m else ""
+            if int(hashlib.sha1(ref.encode()).hexdigest()[0], 16) < 8:
+                content, lp = "no", [{"token": "no", "logprob": -0.2}, {"token": "yes", "logprob": -3.0}]
+            else:
+                content, lp = "yes", [{"token": "yes", "logprob": -0.2}, {"token": "no", "logprob": -3.0}]
+        self.send_json(200, {
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": content},
+                         "logprobs": {"content": [{"token": content, "logprob": lp[0]["logprob"],
+                                                   "top_logprobs": lp}]},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 1},
+        })
+
     def send_json(self, status, payload):
         raw = json.dumps(payload).encode()
         self.send_response(status)
@@ -223,14 +306,19 @@ PYEOF
 
 write_config() {
     # Offline scorer (no key, deterministic) + enabled mode so the executor
-    # guard can actually compact; tools run unattended.
-    cat > "$1" <<'EOF'
-{
-  "compaction-backend": "offline",
-  "compaction-mode": "enabled",
-  "permission-mode": "i-promise-i-have-backups-and-will-not-file-issues"
-}
-EOF
+    # guard can actually compact; tools run unattended. The second argument
+    # picks the compaction-backend value; "none" omits it entirely, which
+    # lets the JEV_API environment drive resolution instead (the gateway
+    # scenario: config would WIN over the env by design).
+    local backend=${2:-offline}
+    python3 - "$1" "$backend" <<'PYCFG'
+import json, sys
+cfg = {"compaction-mode": "enabled",
+       "permission-mode": "i-promise-i-have-backups-and-will-not-file-issues"}
+if sys.argv[2] != "none":
+    cfg["compaction-backend"] = sys.argv[2]
+json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+PYCFG
 }
 
 run_late() {
@@ -249,9 +337,19 @@ run_late() {
 
 run_case() {
     local name=$1 scenario=$2
+    if [[ $scenario == gateway && ! -x "$GBIN" ]]; then
+        printf 'SKIP %s: no executable %s — build it with (cd tools/jev-gateway && go build -o ../../bin/jev-gateway .)\n' \
+            "$name" "$GBIN"
+        return 0
+    fi
     local dir="$WORK/$name"
     mkdir -p "$dir/proj" "$dir/.config/late" "$dir/.local/share"
-    write_config "$dir/.config/late/config.json"
+    if [[ $scenario == gateway ]]; then
+        # No compaction-backend entry: JEV_API=gateway below must win.
+        write_config "$dir/.config/late/config.json" none
+    else
+        write_config "$dir/.config/late/config.json"
+    fi
     if [[ "${3:-}" == "profile" ]]; then
         # P1 seam: turn profile-at-admission on for this scenario only.
         python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["compaction-profile"]=True; json.dump(c, open(p, "w"), indent=2)' \
@@ -269,6 +367,23 @@ run_case() {
     done
     [[ -n "$PORT" ]] || { cat "$dir/mock.err" >&2; die "scenario $name: mock server did not start"; }
 
+    if [[ $scenario == gateway ]]; then
+        # Start the shim between late and the mock: late talks the decisions
+        # protocol to it, it talks chat/completions (scoring prompts) back.
+        # Give it a longer run budget: every admission segment rides this
+        # extra HTTP hop.
+        GPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+        "$GBIN" --listen "127.0.0.1:$GPORT" --chat-url "http://127.0.0.1:$PORT/v1" \
+            --chat-model gateway-e2e > "$dir/gateway.log" 2>&1 &
+        MOCK_PIDS+=("$!")
+        for _ in $(seq 1 100); do
+            (exec 3<>"/dev/tcp/127.0.0.1/$GPORT") 2>/dev/null && break
+            sleep 0.1
+        done
+        export JEV_API=gateway JEV_GATEWAY_URL="http://127.0.0.1:$GPORT/v1/systemone" \
+            JEV_GATEWAY_API_KEY=e2e-key LATE_MOCK_RUN_TIMEOUT=90
+    fi
+
     local rc=0
     run_late "$dir" || rc=$?
     # 124 = the idle TUI killed by timeout (expected); 0 = early clean exit.
@@ -278,8 +393,15 @@ run_case() {
     fi
     sleep 0.3
     kill "$MOCK_PIDS[-1]" 2>/dev/null || true
+    if [[ $scenario == gateway ]]; then
+        kill "${MOCK_PIDS[@]}" 2>/dev/null || true
+        unset JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY LATE_MOCK_RUN_TIMEOUT
+    fi
 
-    CASE_DIR="$dir" python3 "$WORK/check.py" "$name"
+    CASE_DIR="$dir" python3 "$WORK/check.py" "$name" || {
+        [[ -f "$dir/gateway.log" ]] && { echo "--- gateway log ---" >&2; tail -20 "$dir/gateway.log" >&2; }
+        return 1
+    }
     printf 'ok — scenario %s\n' "$name"
 }
 
@@ -371,10 +493,15 @@ elif name == "success":
     if meta.get("message_count", 0) < 2:
         fail("session meta message_count = %r, want >= 2" % meta.get("message_count"))
 
-elif name == "profiled":
+elif name in ("profiled", "gateway"):
     import re
-    if len(reqs) != 2:
-        fail("expected exactly 2 chat POSTs (tool call, final reply), got %d" % len(reqs))
+    # gateway: scoring POSTs interleave with the agent's; count only the
+    # agent's turns. Both scenarios expect the same two agent calls.
+    agents = [r for r in reqs if r.get("kind", "agent") == "agent"]
+    if len(agents) != 2:
+        fail("expected exactly 2 chat POSTs (tool call, final reply), got %d" % len(agents))
+    if name == "gateway" and not [r for r in reqs if r.get("kind") == "scorer"]:
+        fail("no scoring calls reached the mock — late never talked to the gateway shim")
     ptr_re = re.compile(r'\[\[elided id=(\S+) lines=(\d+-\d+) tokens=(\d+) "((?:[^"\\]|\\.)*)"')
     ptrs = []
     for p, h in histories():
@@ -455,5 +582,6 @@ run_case ctx400 ctx400
 run_case success success
 run_case profiled profiled profile
 run_case recall recall profile
+run_case gateway gateway profile
 
 printf 'late-mock-llm tests passed\n'

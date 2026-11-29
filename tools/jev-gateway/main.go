@@ -7,10 +7,11 @@ package main
 //	JEV_GATEWAY_API_KEY=<whatever --api-key expects, or any value if unset>
 //
 // and the shim answers late's decision batches with a local chat model
-// (--mode logprob|json, phase G2) or without any model at all (--mode
-// static: every noul 0.5, every choice the alphabetically-first option —
-// enough for wiring checks and late's -check-compaction, which pins its
-// gate threshold at 1.0).
+// (--mode logprob: constrained yes/no with a token-logprob softmax;
+// --mode json: self-reported 0-100 confidence) or without any model at
+// all (--mode static: every noul 0.5, every choice the alphabetically-
+// first option — enough for wiring checks and late's -check-compaction,
+// which pins its gate threshold at 1.0).
 
 import (
 	"flag"

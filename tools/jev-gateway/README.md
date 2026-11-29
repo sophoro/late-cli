@@ -1,17 +1,127 @@
 # jev-gateway
 
-A local stand-in for the System One decisions endpoint: late points
-compaction at this shim and its Jev-scoring flow runs on a local chat model
-(or on no model at all, `--mode static`).
+A local stand-in for the hosted System One decisions endpoint. late
+points its compaction scoring at this shim and the whole Jev flow —
+shadow scoring, the profiled gate, pointers, `expand`, recall — runs on a
+local chat model (llama.cpp, vLLM, or any OpenAI-compatible server), or
+on no model at all (`--mode static`).
 
-Status: phase G1 (protocol plumbing + static mode). Chat-backed modes land
-in the next phase. See the repo plan for the full contract.
+```
+late (JEV_API=gateway, JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone,
+          JEV_GATEWAY_API_KEY=<anything the shim accepts>)
+  └─ DecisionClient ──POST decisions──▶ shim ──chat/completions──▶ local Qwen
+```
 
-## Wire contract
+Zero late-side code changes: the `gateway` backend this speaks is already
+late's. It is a nested module (`go.mod` here) — stdlib only, invisible to
+late's `./...` build, test, and lint.
 
-This module implements the decisions protocol late's
-`internal/compaction/client.go` speaks. Compatibility is pinned by golden
-fixtures generated FROM late's real client:
+## Building and running
+
+```sh
+go build -o bin/jev-gateway .
+./bin/jev-gateway --mode logprob --chat-model qwen3-coder   # primary
+```
+
+late-side wiring (environment only; config.json `compaction-backend`
+knows just `"offline"`, and a set config value would WIN over the env):
+
+```sh
+export JEV_API=gateway
+export JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
+export JEV_GATEWAY_API_KEY=local            # must match --api-key if set
+late -check-compaction
+```
+
+### Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--listen` | `127.0.0.1:8788` | bind address (loopback default; exposing it needs a real `--api-key`) |
+| `--mode` | `logprob` | `logprob` (yes/no token softmax), `json` (self-reported 0–100), `static` (no model) |
+| `--chat-url` | `http://127.0.0.1:8080/v1` | OpenAI-compatible base of the chat server |
+| `--chat-model` | — | served model name (required for chat modes) |
+| `--max-concurrency` | `4` | simultaneous chat calls per decisions request |
+| `--max-requests` | `16` | in-flight requests before answering 429 + Retry-After |
+| `--deadline` | `25s` | per-request budget; clamped below late's 30s attempt timeout; unanswered keys are dropped on expiry |
+| `--api-key` | — | required bearer token (empty accepts any) |
+| `--max-item-tokens` | `24000` | crude 4-chars/token gate; oversized items get their answers omitted (0 disables) |
+| `--log-prompts` | `false` | per-unit logging of refs and question instructions — **item text is never logged** |
+
+## How it answers
+
+- **noul / `logprob` mode**: the reply is grammar-constrained to
+  `yes|no` at temperature 0, and the probability is
+  `sigmoid(lpYes − lpNo)` from the first position's `top_logprobs` — a
+  measured number, not a self-report. Degradation ladder: emitted-token
+  logprob only → the missing side gets a soft floor (near-0/1, never
+  exact); no logprobs at all → clamped 0.95/0.05 (the startup probe logs
+  this loudly and suggests `--mode json`); unparseable reply → the key
+  is OMITTED, so late keeps the segment — a confused answer must never
+  read as "false" on a keep question.
+- **noul / `json` mode**: `response_format {"p": 0..100}`, with a prose
+  fallback (`p = 42`). Self-reported confidences are poorly calibrated
+  (they pile up at 90) — run the calibration loop below before trusting
+  thresholds.
+- **choice dimensions** (type/role/lifetime): grammar over the option
+  names from the request's own criteria; `probabilities` is a
+  renormalized softmax when ≥2 options appear in `top_logprobs`, omitted
+  (a shape late supports) when the forced option spans tokens.
+- **`static` mode**: noul 0.5, first option alphabetically, no model.
+  Mid-scale by design — above late's 0.35 elision default, below the
+  preflight's pinned 1.0 — so `late -check-compaction` passes with
+  nothing but this binary.
+- A server that rejects grammar/`response_format` (400/422) latches
+  no-constraints mode once per process; prompts demand the shape anyway.
+
+Prompt layout puts the task + item text as a shared prefix, byte-stable
+across an item's five profiled dimensions, so llama.cpp/vLLM prefix-KV
+caching reuses the prefill — scoring is prefill-dominated (generation is
+one token), and the worst profile batch (6 items × 5 dims = 30 calls)
+shares ≤6 prefills. Question and criterion wording is passed into the
+prompt VERBATIM; option vocabularies are read from the request, never
+hardcoded.
+
+## Failure semantics (the contract late implements)
+
+| Shim answer | late's reaction | When the shim does it |
+| --- | --- | --- |
+| 200 + answers | per-key scores | normal |
+| 200 + PARTIAL answers | missing keys keep the segment | internal deadline hit, per-key model confusion, oversized items |
+| 503 + Retry-After | retried ×4, then fail-open keep | chat server down from the start (nothing answered) |
+| 429 + Retry-After | honored (≤5 min ceiling) | over `--max-requests` capacity |
+| 400 | validation error, no retry | genuinely malformed request bodies |
+| 401 | **disables scoring for the session** | only on `--api-key` mismatch — a deliberate lever |
+| never 403 | (403 would quarantine per item) | the injection question does that job here |
+
+## Calibration loop (read this before trusting thresholds)
+
+Scores from a chat model are noisier than Jev's calibrated noul. After
+wiring: (1) run `compaction-mode: shadow` for a while and inspect the
+per-source score spread in the shadow log — an all-0.9 pileup means the
+server gives no usable logprobs, fix the server or switch modes;
+(2) `late -check-compaction` through the gateway; (3) `enabled` at a
+conservative threshold; (4) once expands/recall outcomes accumulate,
+`late -calibrate-compaction` refits per-tool thresholds to observed use.
+The fitter is model-agnostic by construction — that is what makes a
+local brain viable.
+
+## Server support tiers
+
+| Server | logprob mode | json mode | notes |
+| --- | --- | --- | --- |
+| llama.cpp server | yes (`logprobs` + `grammar`) | yes | primary target |
+| vLLM | yes (logprobs, guided decoding) | yes | equally good |
+| Ollama | partial (logprobs vary by version) | usable | startup probe says which; start in json if it warns |
+| anything OpenAI-ish | degrades via the ladder | yes | the floor |
+
+## Wire contract & goldens
+
+The protocol shapes (`state.items` as an ARRAY, task only in `state.task`,
+per-ref noul questions, `<ref>:<dim>` profile keys, answers as
+`{"type":"noul","noul":f}` / `{"type":"choice","choice":o,
+"probabilities":{…}}`) are pinned by golden fixtures generated FROM
+late's real `DecisionClient`:
 
 ```sh
 # from the repo root, inside the build container:
@@ -19,22 +129,19 @@ RUN_JEV_GOLDEN=/src/tools/jev-gateway/testdata \
   go test -count=1 -run TestGoldenGenerateForGateway ./internal/compaction/
 ```
 
-Regenerate whenever late's wire structs or question constants change; the
-tests in `wire_test.go` then fail loudly on drift in either direction.
+Regenerate whenever late's wire structs or question constants change;
+`wire_test.go` fails loudly on drift in either direction.
 
-## Running
+## Testing
 
-```sh
-go build -o bin/jev-gateway .
-./bin/jev-gateway --mode static                     # no model, wiring checks
-./bin/jev-gateway --mode logprob --chat-model qwen  # local llama.cpp/vLLM (next phase)
-```
-
-late-side wiring (env, no config needed):
-
-```sh
-export JEV_API=gateway
-export JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
-export JEV_GATEWAY_API_KEY=local                    # must match --api-key if set
-late -check-compaction                              # passes through static mode
-```
+- `go test ./...` here — golden codec round-trips, softmax math, every
+  degradation rung, the deadline/queue/size gates, the 429/503/400/401/
+  405 matrix, all against scripted fake chat servers. No GPU.
+- `internal/compaction/gateway_shim_test.go` (late's module) builds this
+  binary and drives it with late's REAL DecisionClient against a scripted
+  fake chat: exact ScoreBatch probabilities, full ProfileBatch, and the
+  injection → real-gate quarantine verdict. Skipped under `-short`.
+- `test/late-mock-llm-test.sh` scenario `gateway`: the full agent flow —
+  built late + built shim + scripted mock — asserting elided pointers
+  with profile summaries and store records. Skipped when
+  `bin/jev-gateway` is absent.

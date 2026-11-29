@@ -262,6 +262,21 @@ The gate score is a prior; whether the agent later *needed* an output is observa
 
 `compaction-backend: "offline"` swaps the System One scoring backend for a deterministic local scripted scorer: scores are a SHA-256 of the task and segment text mapped into [0,1), so the whole flow — shadow scoring, the gate, pointers, `expand`, `/jev-compact-context`, `-check-compaction` — runs with NO API key, NO network, and identical results every run. It exists for demos and tests only: the scores measure nothing about essentialness, so never ship it as a default (the value wins over `JEV_API`/auto-detection when set, and `-check-compaction` passes by construction on this backend).
 
+### Local-model scoring (`JEV_API=gateway` + the jev-gateway shim)
+
+The hosted System One endpoint is a closed model. To run the real scoring flow on open weights instead, the repo ships `tools/jev-gateway` — a small local server that speaks the decisions protocol and answers it with a local chat model (llama.cpp, vLLM, or any OpenAI-compatible server) via constrained yes/no decoding: the noul is a softmax over the two token logprobs, not a self-reported number. Build it and wire it with environment only (no config value exists for `gateway` on purpose):
+
+```bash
+(cd tools/jev-gateway && go build -o bin/jev-gateway .)
+bin/jev-gateway --chat-model qwen3-coder &          # loopback 127.0.0.1:8788
+export JEV_API=gateway
+export JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
+export JEV_GATEWAY_API_KEY=anything                  # must match --api-key if set
+late -check-compaction                               # protocol health through the shim
+```
+
+Operating loop after wiring: run `compaction-mode: shadow` for a while and inspect the score spread in the shadow log (a pileup at one value means the server gives no usable logprobs — the shim logs that at startup; switch `--mode json` or fix the server), then `-check-compaction`, then `enabled` at a conservative threshold, and once expands/recall outcomes accumulate, `-calibrate-compaction` refits thresholds to observed use — the fitter is model-agnostic by construction, which is what makes a local brain viable. Degradation is fail-open throughout: the shim answers partial batches within its deadline, and every failure path ends in "keep the segment". See `tools/jev-gateway/README.md` for flags, the degraded-path matrix, and the calibration notes.
+
 ### Full-History Compaction (`/jev-compact-context`)
 
 `/jev-compact-context` in the TUI compacts the whole conversation, not just tool outputs: every message after a frozen prefix (the first quarter of the history, so the system prompt and earliest exchanges stay byte-identical for prompt caching) is segmented and Jev-scored against the ongoing task. Low-scoring segments are replaced in place with `[[elided …]]` pointer lines and their originals move to the store, where the `expand` tool retrieves them on demand; user messages are never compacted. The command requires `compaction-mode` ≠ `off`; under `shadow` it runs report-only, showing what a real run would save without touching history.
