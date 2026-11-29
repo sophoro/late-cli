@@ -57,7 +57,7 @@ func TestBackendRegistry_PinnedValues(t *testing.T) {
 	}
 }
 
-// TestResolveBackend_Precedence walks the selection matrix: --api param >
+// TestResolveBackend_Precedence walks the selection matrix: name param >
 // JEV_API > first backend with a key (typesafe first); explicit selections
 // never fall through.
 func TestResolveBackend_Precedence(t *testing.T) {

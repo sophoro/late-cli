@@ -201,6 +201,20 @@ Scoring is fail-open: any backend error keeps the original tool output. Segments
 
 The scorer is keep-biased by design, so real scores on dense, code-heavy sessions cluster well above the default — 0.4–0.9 is normal for good content. If a compaction run "saved only a handful of tokens", that is usually the threshold, not a broken scorer: see the 413 playbook below for how to pick a better one from your own shadow log.
 
+### Scoring backends and API keys
+
+The scores come from the System One decisions service (Jev), reachable through one of three backends. Each backend finds its API key in the same two places, env var first, key file second:
+
+| Backend (`JEV_API`) | Env var (wins) | Key file (fallback) | Endpoint |
+| --- | --- | --- | --- |
+| `typesafe` — hosted Jev | `TYPESAFE_API_KEY` | `~/.config/late/compaction-typesafe.key` | `https://api.typesafe.ai/v1/systemone` |
+| `openrouter` — Jev via OpenRouter | `OPENROUTER_API_KEY` | `~/.config/late/compaction-openrouter.key` | `https://openrouter.ai/api/alpha/decisions` |
+| `gateway` — local shim | `JEV_GATEWAY_API_KEY` | `~/.config/late/compaction-gateway.key` | your own URL from `JEV_GATEWAY_URL` (see the jev-gateway section below) |
+
+Selection: `JEV_API=<name>` names the backend explicitly; with it unset, auto-detection tries `typesafe` → `openrouter` → `gateway` in that order and picks the first one that is fully configured (a key, and for the gateway also a URL). Key files are one-line files — surrounding whitespace is trimmed, so `printf '%s' "$KEY" > ~/.config/late/compaction-typesafe.key && chmod 600 ~/.config/late/compaction-typesafe.key` is the persistent setup; nothing else needs to be configured. If no backend resolves, the warning quotes the tailored error — the backend name, the env var, and the absolute key-file path that were consulted — and the staged rollout degrades safely: `enabled` warns and falls back to `shadow` (relocation without a scorer would fail open on every oversized output anyway), and `shadow` warns and simply logs nothing new.
+
+A set `compaction-backend` in `config.json` (value `"offline"`, the deterministic demo scorer) **wins over this whole env path** — if your key is configured but nothing ever reaches the network, that entry is the usual culprit. Verify any backend wiring with `late -check-compaction`: it resolves the backend exactly like a real session and the first failing stage names what broke (missing key, bad key, unreachable endpoint).
+
 ### If you hit 413 / context too large
 
 A provider that caps the request body (many proxies reject bodies over ~2 MB) answers every turn with `API error (413)` — Late renders it as *"request body exceeds this provider's limit (413): compact the context with /jev-compact-context (consider raising compaction-threshold in config.json) or start a new session with /new"*. With `compaction-mode: enabled`, the TUI also automatically runs ONE recovery compaction pass (never a loop — at most once per conversation, until `/new`). Work through this playbook:

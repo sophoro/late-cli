@@ -43,7 +43,12 @@ Layered exceptions to that order:
 * `max_async_subagents` — `--max-async-subagents` flag > `LATE_MAX_ASYNC_SUBAGENTS` env > config > default.
 * The three `permission-mode` flags are mutually exclusive: pass at most one.
 * `compaction-backend` — a set config value WINS over the `JEV_API` env-based
-  backend resolution; env is only consulted when the entry is absent.
+  backend resolution; env is only consulted when the entry is absent. That
+  env path (`JEV_API` plus the per-backend key vars `TYPESAFE_API_KEY`,
+  `OPENROUTER_API_KEY`, `JEV_GATEWAY_API_KEY` — each also readable from
+  `~/.config/late/compaction-<backend>.key`) is how the hosted Jev backends
+  and the local jev-gateway shim are selected and keyed; see the quickstart's
+  "Scoring backends and API keys".
 * Booleans are plain JSON booleans here: `true`, `false`, or absent.
 
 ## Strict parsing

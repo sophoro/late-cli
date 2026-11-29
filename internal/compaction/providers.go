@@ -33,7 +33,8 @@ import (
 	"late/internal/pathutil"
 )
 
-// Backend names accepted by --api / JEV_API and stored on Backend.Name.
+// Backend names accepted by JEV_API (and by ResolveBackend's name
+// parameter; the CLI exposes no --api flag — the env var is the user knob).
 const (
 	BackendTypesafe   = "typesafe"
 	BackendOpenRouter = "openrouter"
@@ -43,7 +44,7 @@ const (
 // Environment variables consulted by ResolveBackend.
 const (
 	// EnvJevAPI overrides backend auto-detection with an explicit backend
-	// name (the env form of the --api flag).
+	// name — the user-facing selection knob (late's CLI registers no --api flag).
 	EnvJevAPI = "JEV_API"
 	// EnvJevGatewayURL holds the gateway backend's decisions endpoint; the
 	// gateway is the one backend whose URL is user-provided rather than
@@ -57,7 +58,7 @@ const (
 // speak the same protocol; they differ only in endpoint, model id, and where
 // the API key lives.
 type Backend struct {
-	// Name is the stable identifier used by --api / JEV_API.
+	// Name is the stable identifier used by JEV_API (and ResolveBackend's name).
 	Name string
 	// URL is the absolute decisions endpoint. Empty for the gateway backend
 	// until ResolveBackend fills it in from EnvJevGatewayURL.
@@ -156,7 +157,7 @@ func (e *MissingKeyError) Error() string {
 		e.Backend, e.KeyEnv, e.KeyFile)
 }
 
-// UnknownBackendError reports an unrecognized --api / JEV_API name.
+// UnknownBackendError reports an unrecognized backend name.
 type UnknownBackendError struct {
 	Name string
 }
@@ -190,11 +191,12 @@ func (e *NoBackendError) Error() string {
 
 // ResolveBackend picks the System One backend for this run.
 //
-// Precedence: an explicit backend name (the --api param, name != "") beats
-// the JEV_API env var, which beats auto-detection — the first backend in
-// [typesafe, openrouter, gateway] that is fully usable (has a key and, for
-// the gateway, a URL). env is the environment lookup (os.Getenv); it is a
-// parameter so callers and tests can pin the environment.
+// Precedence: an explicit backend name (the name param, name != "" — no
+// CLI flag feeds it today) beats the JEV_API env var, which beats
+// auto-detection — the first backend in [typesafe, openrouter, gateway]
+// that is fully usable (has a key and, for the gateway, a URL). env is
+// the environment lookup (os.Getenv); it is a parameter so callers and
+// tests can pin the environment.
 //
 // An explicitly selected backend never falls through to another one: a
 // missing key or URL for the named backend is a typed error enumerating the
