@@ -770,3 +770,12 @@ func historyMessageTokens(history []client.ChatMessage) int {
 	}
 	return total
 }
+
+// CompactionTask exports the scorer's task derivation for wiring that
+// lives outside the session package (the recall tool's task digest): the
+// last user message's content, truncated, or the standard fallback.
+func (s *Session) CompactionTask() string {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return compactionTask(s.History)
+}

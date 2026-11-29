@@ -427,6 +427,9 @@ func TestMaybeCompactToolResult_Guards(t *testing.T) {
 	if got := maybeCompactToolResult(context.Background(), tool.ExpandToolName, big); got != big {
 		t.Error("expand results must be exempt from re-compaction")
 	}
+	if got := maybeCompactToolResult(context.Background(), tool.RecallToolName, big); got != big {
+		t.Error("recall results must be exempt from re-compaction (they are originals too)")
+	}
 	if got := maybeCompactToolResult(context.Background(), "large_dump", big); got != "compacted" {
 		t.Errorf("oversized results must reach the compactor, got %q", truncateForTest(got))
 	}

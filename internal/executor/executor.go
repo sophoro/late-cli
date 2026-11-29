@@ -152,15 +152,16 @@ func SetToolResultCompactor(c ToolResultCompactor) {
 }
 
 // maybeCompactToolResult returns the (possibly compacted) form of result for
-// history. Fail-safe: an oversized result of the expand tool is never
-// re-compacted (expand exists to return originals — compacting them again
-// would make them unreachable), and results at or under the size threshold
-// pass through untouched.
+// history. Fail-safe: an oversized result of the expand or recall tool is
+// never re-compacted (both exist to return originals — compacting them
+// again would make them unreachable), and results at or under the size
+// threshold pass through untouched.
 func maybeCompactToolResult(ctx context.Context, toolName, result string) string {
 	toolResultCompactorMu.RLock()
 	c := toolResultCompactor
 	toolResultCompactorMu.RUnlock()
-	if c == nil || len(result) <= MinCompactToolResultChars || toolName == tool.ExpandToolName {
+	if c == nil || len(result) <= MinCompactToolResultChars ||
+		toolName == tool.ExpandToolName || toolName == tool.RecallToolName {
 		return result
 	}
 	return c.CompactToolResult(ctx, toolName, result)

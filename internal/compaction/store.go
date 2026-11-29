@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -286,6 +289,100 @@ func (s *Store) Records() []*Record {
 		snap := *rec
 		snap.SegmentIDs = cloneStrings(rec.SegmentIDs)
 		out = append(out, &snap)
+	}
+	return out
+}
+
+// searchWordRe is the reference store's _WORD (`\w+` with UNICODE): runs of
+// letters, digits and underscores. Case is folded with ToLower — the
+// reference uses str.casefold, which agrees with ToLower on everything
+// tool output realistically contains.
+var searchWordRe = regexp.MustCompile(`[\p{L}\p{N}_]+`)
+
+// bm25K1 is the reference store's BM25-lite saturation constant.
+const bm25K1 = 1.2
+
+// Search is the BM25-lite prefilter over every record's summary+text (the
+// reference store.search): deterministic, no model call — the ranking
+// that matters happens later (recall reranks with the scorer). Ordering:
+// descending score, then oldest-first (created_turn), then id, so equal
+// scores are stable across processes. limit <= 0 means no cap. A query
+// without word characters or an empty store yields nothing.
+func (s *Store) Search(query string, limit int) []*Record {
+	if s == nil {
+		return nil
+	}
+	terms := searchTerms(query)
+	if len(terms) == 0 {
+		return nil
+	}
+	records := s.Records()
+	if len(records) == 0 {
+		return nil
+	}
+	tokenised := make([]map[string]int, len(records))
+	for i, r := range records {
+		counts := map[string]int{}
+		for t := range searchTerms(r.Summary + "\n" + r.Text) {
+			counts[t]++
+		}
+		tokenised[i] = counts
+	}
+	total := float64(len(records))
+	type row struct {
+		score float64
+		rec   *Record
+	}
+	var scored []row
+	for i, rec := range records {
+		score := 0.0
+		for term := range terms {
+			frequency := tokenised[i][term]
+			if frequency == 0 {
+				continue
+			}
+			documentFrequency := 0
+			for _, counts := range tokenised {
+				if counts[term] > 0 {
+					documentFrequency++
+				}
+			}
+			idf := math.Log(1 + total/float64(documentFrequency))
+			score += idf * float64(frequency) / (float64(frequency) + bm25K1)
+		}
+		if score > 0 {
+			scored = append(scored, row{score: score, rec: rec})
+		}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		a, b := scored[i], scored[j]
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		if a.rec.CreatedTurn != b.rec.CreatedTurn {
+			return a.rec.CreatedTurn < b.rec.CreatedTurn
+		}
+		return a.rec.ID < b.rec.ID
+	})
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]*Record, len(scored))
+	for i, r := range scored {
+		out[i] = r.rec
+	}
+	return out
+}
+
+// searchTerms tokenises and case-folds text for Search.
+func searchTerms(text string) map[string]bool {
+	words := searchWordRe.FindAllString(text, -1)
+	if len(words) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(words))
+	for _, w := range words {
+		out[strings.ToLower(w)] = true
 	}
 	return out
 }

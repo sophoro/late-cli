@@ -126,6 +126,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.sse_text("PROFILED-DONE")
             return
+        if SCENARIO == "recall":
+            if mine == 1:
+                self.sse_profiled_call()
+                return
+            if mine == 2:
+                # The agent half-remembers the output and searches for it
+                # by description (P4 recall tool over the profiled store).
+                self.sse([{
+                    "id": "mock-3", "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{"index": 0, "id": "call-r1", "type": "function",
+                                        "function": {"name": "recall",
+                                                     "arguments": json.dumps({"query": "profile seam paragraph filler src/seam"})}}],
+                    }, "finish_reason": "tool_calls"}],
+                }])
+                return
+            self.sse_text("RECALL-DONE")
+            return
         self.sse_text("PERSIST-CHECK-ME")
 
     def sse_profiled_call(self):
@@ -409,6 +428,22 @@ elif name == "profiled":
     if not any(e.get("decision") == "elide" for e in profiled):
         fail("no profiled elide decision was shadow-logged")
 
+elif name == "recall":
+    if len(reqs) != 3:
+        fail("expected exactly 3 chat POSTs (tool call, recall call, final reply), got %d" % len(reqs))
+    recall_msgs = []
+    for p, h in histories():
+        for m in h:
+            if m.get("role") == "tool" and ("[[record id=" in text_of(m.get("content"))
+                                            or "No stored output matched" in text_of(m.get("content"))):
+                recall_msgs.append(text_of(m.get("content")))
+    if not recall_msgs:
+        fail("the recall tool result never reached history (no record header, no empty-line)")
+    for p, h in histories():
+        for m in h:
+            if m.get("role") == "tool" and "Error executing tool recall" in text_of(m.get("content")):
+                fail("recall tool errored: %s" % text_of(m.get("content"))[:200])
+
 else:
     fail("unknown scenario %r" % name)
 PYEOF
@@ -419,5 +454,6 @@ run_case bare413 bare413
 run_case ctx400 ctx400
 run_case success success
 run_case profiled profiled profile
+run_case recall recall profile
 
 printf 'late-mock-llm tests passed\n'

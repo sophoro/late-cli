@@ -919,6 +919,10 @@ func main() {
 				// the main registry before any spawn: subagents inherit it
 				// (and the same store) from the parent registry.
 				sess.Registry.Register(tool.ExpandTool{Store: store, Notes: pipeline})
+				// Recall (P4): the description-shaped search over the same
+				// store (reference registers it only in the gate-"on"
+				// mode — elided originals are exactly its subject).
+				sess.Registry.Register(&tool.RecallTool{Backend: pipeline, Task: sess.CompactionTask})
 				compactionStore = store
 			}
 			// Shared by the root agent and every subagent: ExecuteToolCalls
