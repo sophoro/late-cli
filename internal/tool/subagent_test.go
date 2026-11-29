@@ -162,7 +162,7 @@ func TestSpawnSubagentsTool_Validation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(res, "unknown agent_type 'unsupported'") {
+	if !strings.Contains(res, `unknown agent_type "unsupported"`) {
 		t.Errorf("expected unknown agent_type error, got: %s", res)
 	}
 
@@ -325,5 +325,86 @@ func TestSpawnSubagentsTool_MixedAsyncAndSync(t *testing.T) {
 	pos4 := strings.Index(res, "### Subagent 4 (coder) - Goal: a2")
 	if pos1 < 0 || pos2 <= pos1 || pos3 <= pos2 || pos4 <= pos3 {
 		t.Errorf("expected original input ordering preserved, got:\n%s", res)
+	}
+}
+
+// TestSpawnSubagentsTool_FreshSpawnValidation (F-finding): the batch path
+// must vet the SAME fresh-spawn surface as the single subagent tool — an
+// empty goal and unusable ctx_files entries are retryable error results,
+// never a spawned child — and it vets against its own (possibly injected)
+// subagent list, one source of truth with the schema.
+func TestSpawnSubagentsTool_FreshSpawnValidation(t *testing.T) {
+	var calls int32
+	tool := SpawnSubagentsTool{
+		Runner: func(ctx context.Context, goal string, ctxFiles []string, agentType string) (string, error) {
+			atomic.AddInt32(&calls, 1)
+			return "done", nil
+		},
+		MaxConcurrent: 4,
+		Subagents: func() []assets.SubagentConfig {
+			return []assets.SubagentConfig{{Name: "coder", Description: "edits", Async: true}}
+		},
+	}
+	ctx := context.Background()
+
+	dir := t.TempDir()
+
+	// Empty goal (whitespace-only counts as empty): rejected at index 0.
+	res, err := tool.Execute(ctx, json.RawMessage(`{"subagents":[{"goal":"   ","agent_type":"coder"}]}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(res, "Subagent at index 0") || !strings.Contains(res, "empty goal") {
+		t.Errorf("empty goal = %q, want the shared hint named with the index", res)
+	}
+
+	// Batch: the SECOND entry's directory ctx_file blocks the whole call,
+	// named with its index.
+	res, err = tool.Execute(ctx, json.RawMessage(fmt.Sprintf(
+		`{"subagents":[{"goal":"one","agent_type":"coder"},{"goal":"two","agent_type":"coder","ctx_files":[%q]}]}`, dir)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(res, "Subagent at index 1") || !strings.Contains(res, "is a directory, not a file") {
+		t.Errorf("directory ctx_file = %q, want the shared hint at index 1", res)
+	}
+
+	// Missing ctx_file.
+	res, err = tool.Execute(ctx, json.RawMessage(`{"subagents":[{"goal":"one","agent_type":"coder","ctx_files":["/definitely/not/here.txt"]}]}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(res, "does not exist") {
+		t.Errorf("missing ctx_file = %q, want the shared hint", res)
+	}
+
+	// The injected list is the source of truth: "researcher" is valid for
+	// the embedded registry but NOT for this tool's one-agent registry.
+	isEmbedded := false
+	for _, c := range assets.GetSubagents() {
+		if c.Name == "researcher" {
+			isEmbedded = true
+		}
+	}
+	if isEmbedded {
+		res, err = tool.Execute(ctx, json.RawMessage(`{"subagents":[{"goal":"one","agent_type":"researcher"}]}`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(res, `unknown agent_type "researcher"`) || !strings.Contains(res, "valid types: coder") {
+			t.Errorf("injected-list validation = %q, want rejection naming only coder", res)
+		}
+	}
+
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Errorf("Runner invoked %d times on validation failures, want 0", got)
+	}
+
+	// A valid batch still runs.
+	if _, err := tool.Execute(ctx, json.RawMessage(`{"subagents":[{"goal":"one","agent_type":"coder"}]}`)); err != nil {
+		t.Fatalf("valid spawn: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("valid spawn calls = %d, want 1", got)
 	}
 }

@@ -105,9 +105,10 @@ const (
 	configFilePerm os.FileMode = 0o600
 )
 
-// DefaultCompactionThresholdPercent is the context-usage percentage at which
-// compaction happens when config.json does not set
-// compaction-threshold-percent (or sets an invalid value).
+// DefaultCompactionThresholdPercent is the fallback for
+// compaction-threshold-percent when config.json does not set it (or sets an
+// invalid value). Note that the key is currently parsed and validated but
+// not consumed at runtime — see the CompactionThresholdPercent field.
 const DefaultCompactionThresholdPercent = 80
 
 // Compaction modes (staged rollout of the jev-compaction port). The
@@ -243,11 +244,13 @@ type Config struct {
 	Models      []ModelSetting    `json:"models,omitempty"`
 	AgentModels map[string]string `json:"agent_models,omitempty"`
 
-	// CompactionThresholdPercent is the context-usage percentage at which
-	// compaction should trigger (surfaced by the TUI info bar as the
-	// remaining headroom). 0 means DefaultCompactionThresholdPercent;
-	// values outside 1-100 are invalid and resolve back to the default
-	// with a warning (see ResolveCompactionThreshold).
+	// CompactionThresholdPercent is a context-usage percentage that is
+	// parsed and validated at startup but not yet consumed by any runtime
+	// behavior (the info bar reports headroom from real context usage);
+	// reserved for a future headroom display. 0 means
+	// DefaultCompactionThresholdPercent; values outside 1-100 are invalid
+	// and resolve back to the default with a warning (see
+	// ResolveCompactionThreshold).
 	CompactionThresholdPercent int `json:"compaction-threshold-percent,omitempty"`
 
 	// CompactionMode selects the staged rollout stage of the tool-output

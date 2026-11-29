@@ -94,15 +94,28 @@ func (t SpawnSubagentTool) Execute(ctx context.Context, args json.RawMessage) (s
 //     (os.ReadFile error → skipped), so the model believed context was
 //     attached when it was not.
 func validateFreshSpawnArgs(goal, agentType string, ctxFiles []string) string {
+	return validateFreshSpawnArgsAgainst(goal, agentType, ctxFiles, assets.GetSubagents())
+}
+
+// validateFreshSpawnArgsAgainst is the shared validator behind both spawn
+// tools: the single SpawnSubagentTool passes the embedded registry, and the
+// batch SpawnSubagentsTool passes the SAME list its schema and async/sync
+// classification already use (t.subagents()) — one source of truth, so
+// neither path can let an empty goal or an unusable ctx_files entry through
+// to the runner while the other rejects it.
+func validateFreshSpawnArgsAgainst(goal, agentType string, ctxFiles []string, configs []assets.SubagentConfig) string {
 	if strings.TrimSpace(goal) == "" {
 		return `Error: empty goal — pass the task for the subagent in the "goal" field`
 	}
 
 	if strings.TrimSpace(agentType) == "" {
-		return fmt.Sprintf("Error: empty agent_type — valid types: %s", configuredAgentTypes())
+		return fmt.Sprintf("Error: empty agent_type — valid types: %s", agentTypeList(configs))
 	}
-	if !isConfiguredAgentType(agentType) {
-		return fmt.Sprintf("Error: unknown agent_type %q — valid types: %s", agentType, configuredAgentTypes())
+	// An empty/broken registry disables the type check (spawns then fail
+	// deeper in the runner with the historical "unknown agent type" error
+	// instead of being bricked at the door).
+	if len(configs) > 0 && !hasAgentType(configs, agentType) {
+		return fmt.Sprintf("Error: unknown agent_type %q — valid types: %s", agentType, agentTypeList(configs))
 	}
 
 	if len(ctxFiles) > 0 {
@@ -125,15 +138,8 @@ func validateFreshSpawnArgs(goal, agentType string, ctxFiles []string) string {
 	return ""
 }
 
-// isConfiguredAgentType reports whether name is a configured subagent type.
-// A broken/empty embedded registry disables the check (spawns then fail
-// deeper in the runner with the historical "unknown agent type" error
-// instead of being bricked at the door).
-func isConfiguredAgentType(name string) bool {
-	configs := assets.GetSubagents()
-	if len(configs) == 0 {
-		return true
-	}
+// hasAgentType reports whether configs names the given subagent type.
+func hasAgentType(configs []assets.SubagentConfig, name string) bool {
 	for _, c := range configs {
 		if c.Name == name {
 			return true
@@ -142,11 +148,8 @@ func isConfiguredAgentType(name string) bool {
 	return false
 }
 
-// configuredAgentTypes renders the configured subagent type names for
-// model-facing hints (falls back to a pointer at the config when the
-// embedded registry is unavailable).
-func configuredAgentTypes() string {
-	configs := assets.GetSubagents()
+// agentTypeList renders the valid type names for an error hint.
+func agentTypeList(configs []assets.SubagentConfig) string {
 	names := make([]string, 0, len(configs))
 	for _, c := range configs {
 		names = append(names, c.Name)
@@ -157,6 +160,9 @@ func configuredAgentTypes() string {
 	return strings.Join(names, ", ")
 }
 
+// configuredAgentTypes renders the configured subagent type names for
+// model-facing hints (falls back to a pointer at the config when the
+// embedded registry is unavailable).
 func (t SpawnSubagentTool) RequiresConfirmation(args json.RawMessage) bool { return false }
 
 func (t SpawnSubagentTool) CallString(args json.RawMessage) string {
@@ -290,15 +296,17 @@ func (t SpawnSubagentsTool) Execute(ctx context.Context, args json.RawMessage) (
 
 	configs := t.subagents()
 	knownMap := make(map[string]assets.SubagentConfig, len(configs))
-	knownNames := make([]string, 0, len(configs))
 	for _, c := range configs {
 		knownMap[c.Name] = c
-		knownNames = append(knownNames, c.Name)
 	}
 
 	for i, task := range taskList {
-		if _, ok := knownMap[task.AgentType]; !ok {
-			return fmt.Sprintf("Error: Subagent at index %d specified unknown agent_type '%s'. Valid types are: %s.", i, task.AgentType, strings.Join(knownNames, ", ")), nil
+		// The same fresh-spawn surface the single subagent tool vets: an
+		// empty goal or an unusable ctx_files entry is a retryable error
+		// RESULT here too — never a child spawned without instructions or
+		// believing context was attached when it was not.
+		if hint := validateFreshSpawnArgsAgainst(task.Goal, task.AgentType, task.CtxFiles, configs); hint != "" {
+			return fmt.Sprintf("Subagent at index %d: %s", i, hint), nil
 		}
 	}
 
