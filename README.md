@@ -212,7 +212,7 @@ export OPENAI_MODEL="model-name"
 * **Offline Demo & Shadow Replay Tooling:** `-replay-shadow=0.10,0.35` re-decides the shadow log at your own thresholds (kept/relocated/tokens-saved table + false-negative rate, no scorer round trips), and `compaction-backend: "offline"` runs the whole compaction flow — including `-check-compaction` — against a deterministic local scripted scorer with no API key and no network. Demo/tests only, never a production default (see the Quickstart).
 * **Git Worktree Support:** Run independent, parallel agent instances across multiple branches simultaneously with zero context bleeding.
 
-The context-compaction feature set is a Go port of [jev-compaction](https://github.com/Waxmell114514/jev-compaction) (MIT); the port follows that repo's staged `shadow` → `enabled` rollout, so scoring starts out as pure observation and only ever elides once you explicitly opt into `enabled` mode.
+The context-compaction feature set is a Go port of [jev-compaction](https://github.com/Waxmell114514/jev-compaction) (MIT); the port follows that repo's staged `shadow` → `enabled` rollout, so scoring starts out as pure observation and only ever elides once you explicitly opt into `enabled` mode. **This fork centralizes its compaction configuration and operations — default backend (OpenRouter alpha), the local `jev-gateway` shim and its deployment lessons, and the shadow-log workflow — in [docs/jev-compaction.md](docs/jev-compaction.md).**
 
 ---
 

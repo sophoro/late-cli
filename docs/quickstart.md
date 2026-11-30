@@ -278,7 +278,7 @@ The gate score is a prior; whether the agent later *needed* an output is observa
 
 ### Local-model scoring (`JEV_API=gateway` + the jev-gateway shim)
 
-The hosted System One endpoint is a closed model. To run the real scoring flow on open weights instead, the repo ships `tools/jev-gateway` — a small local server that speaks the decisions protocol and answers it with a local chat model (llama.cpp, vLLM, or any OpenAI-compatible server) via constrained yes/no decoding: the noul is a softmax over the two token logprobs, not a self-reported number. Build it and wire it with environment only (no config value exists for `gateway` on purpose):
+The hosted System One endpoint is a closed model. To run the real scoring flow on open weights instead, the repo ships `tools/jev-gateway` — a small local server that speaks the decisions protocol and answers it with a local chat model (llama.cpp, vLLM, or any OpenAI-compatible server) via constrained yes/no decoding: the noul is a softmax over the two token logprobs, not a self-reported number. Reasoning-style servers are handled too (the shim asks every chat call to answer without thinking; details in [jev-compaction.md](jev-compaction.md)). Build it and wire it with environment only (no config value exists for `gateway` on purpose):
 
 ```bash
 (cd tools/jev-gateway && go build -o bin/jev-gateway .)
@@ -289,7 +289,7 @@ export JEV_GATEWAY_API_KEY=anything                  # must match --api-key if s
 late -check-compaction                               # protocol health through the shim
 ```
 
-Operating loop after wiring: run `compaction-mode: shadow` for a while and inspect the score spread in the shadow log (a pileup at one value means the server gives no usable logprobs — the shim logs that at startup; switch `--mode json` or fix the server), then `-check-compaction`, then `enabled` at a conservative threshold, and once expands/recall outcomes accumulate, `-calibrate-compaction` refits thresholds to observed use — the fitter is model-agnostic by construction, which is what makes a local brain viable. Degradation is fail-open throughout: the shim answers partial batches within its deadline, and every failure path ends in "keep the segment". See `tools/jev-gateway/README.md` for flags, the degraded-path matrix, and the calibration notes.
+Operating loop after wiring: run `compaction-mode: shadow` for a while and inspect the score spread in the shadow log (a pileup at one value means the server gives no usable logprobs — the shim logs that at startup; switch `--mode json` or fix the server), then `-check-compaction`, then `enabled` at a conservative threshold, and once expands/recall outcomes accumulate, `-calibrate-compaction` refits thresholds to observed use — the fitter is model-agnostic by construction, which is what makes a local brain viable. Degradation is fail-open throughout: the shim answers partial batches within its deadline, and every failure path ends in "keep the segment". See `tools/jev-gateway/README.md` for the step-by-step walkthrough, flags, the degraded-path matrix, and the calibration notes.
 
 Inside a `late-podman` container the trio is forwarded automatically (like `OPENAI_BASE_URL`), and the run shares the host network, so a loopback shim on the same machine is reachable; with a remote Podman service, `127.0.0.1` means the service host — `late-podman` warns, and the shim (or your chat server) has to live there.
 
@@ -374,6 +374,18 @@ late-podman -- --continue
 ```
 
 Your current workspace is mounted read-write at `/workspace`. Late keeps its own session and cache volumes, forwards your SSH agent when available, and mounts your Late configuration read-only if present. Your host home directory and container socket are not exposed by default.
+
+To customize Late's `config.json` inside Podman differently from your host setup (for example, different model URLs, `permission-mode`, `max_async_subagents`, or `compaction-mode`) while keeping other files in `~/.config/late` (skills, plugins, `mcp_config.json`, keys) available, `late-podman` resolves a container-specific config file in this order:
+
+1. `--config FILE`
+2. `LATE_PODMAN_CONFIG`
+3. `.late/podman-config.json` (project-local)
+4. `~/.config/late/podman-config.json` (user-level; honors `XDG_CONFIG_HOME`)
+5. Fallback: `~/.config/late/config.json`
+
+```bash
+late-podman --config ~/.config/late/podman-config.json
+```
 
 > **Note:** `late-podman` requires Linux with Podman installed. Includes additional SELinux support. Works out of the box with Silverblue and Universal Blue images.
 
