@@ -213,6 +213,11 @@ not a stuck scorer — contrast with the 0.95/0.05 clamp signature above.
   `~/.config/late` (keys, skills, plugins) still available, so compaction
   backend resolution is identical inside and outside the container; runs
   use `--network=host`, so the loopback model URL carries over verbatim.
+  Gotcha found 2026-11-29: the container launcher used to hard-code
+  `--i-promise-i-have-backups-and-will-not-file-issues` on late's command
+  line (upstream's "yolo" default), and CLI flags beat config — `podman-config.json`
+  could not turn approval on. The flag is gone; the mounted config decides,
+  and with no config at all late defaults to `ask-for-user-approval`.
 - Both the main agent and the shim's scoring brain share one gufo server
   here; heavy parallel sessions slow scoring (still far inside the 25 s
   shim deadline). The independent-scorer option is in

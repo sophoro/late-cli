@@ -76,8 +76,8 @@ assert_arg 'OPENAI_BASE_URL=http://localhost:9931'
 assert_arg $'dnf install -y golang\nnpm ci'
 assert_arg --continue
 assert_arg 'two words'
-grep -F -- '--i-promise-i-have-backups-and-will-not-file-issues' "$TEST_ROOT/args" >/dev/null || {
-    echo "expected container script to execute late with --i-promise-i-have-backups-and-will-not-file-issues" >&2
+grep -F -- '--i-promise-i-have-backups-and-will-not-file-issues' "$TEST_ROOT/args" >/dev/null && {
+    echo "container script must not force the permission mode: config.json (or its default) decides approval" >&2
     exit 1
 }
 
