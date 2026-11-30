@@ -24,12 +24,15 @@ package main
 // "false" on a keep question.
 //
 // Degradation, mirroring the plan's constraint ladder: constrained-decoding
-// fields (llama.cpp's top-level "grammar", the OpenAI "response_format")
-// are offered, and a server that rejects them with 400/422 is retried once
-// without them — the refusal latches, so the probe costs one call per
-// process, not per question. A server that answers but sends no logprobs
-// at all degrades to a clamped verdict (yes→0.95 / no→0.05): coarse,
-// labelled, never silently fabricated mid-scale.
+// fields (llama.cpp's top-level "grammar", the OpenAI "response_format") and
+// the thinking-off pair (every scoring call wants a one-token verdict; a
+// reasoning model would spend the whole token budget on its chain of
+// thought and return empty content) are offered, and a server that rejects
+// them with 400/422 is retried once without them — the refusal latches, so
+// the probe costs one call per process, not per question. A server that
+// answers but sends no logprobs at all degrades to a clamped verdict
+// (yes→0.95 / no→0.05): coarse, labelled, never silently fabricated
+// mid-scale.
 
 import (
 	"bytes"
@@ -109,8 +112,9 @@ func (a *chatAnswerer) Answer(ctx context.Context, in AnswerInput) (AnswerResult
 }
 
 // ProbeLogprobs is the startup feature probe (plan §6: logprobs support
-// varies by server and version). One unconstrained logprobs request — a
-// server that answers without logprobs will run logprob mode's ladder
+// varies by server and version). One logprobs request with no grammar — the
+// thinking-off pair still ships, since a thinking reply would answer nothing
+// — and a server that answers without logprobs will run logprob mode's ladder
 // down to the clamped 0.95/0.05 verdicts, which is worth saying out loud.
 // Never fatal: the chat server may still be loading, and the per-key
 // failure path classifies everything anyway.
@@ -330,7 +334,25 @@ type chatRequest struct {
 	TopLogProbs    int             `json:"top_logprobs,omitempty"`
 	Grammar        string          `json:"grammar,omitempty"`
 	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+	// The thinking-off pair: reasoning models spend the shim's few-token
+	// budget entirely on the chain of thought and return empty content
+	// (reasoning lands in reasoning_content), so every scoring call asks
+	// the server to answer directly. Servers honor one idiom and ignore
+	// the other, so both ship; a server that REJECTS them is stripped by
+	// the same latch as grammar/response_format. (A server that silently
+	// ignores them AND cannot be stopped from thinking — a
+	// thinking-mandatory model — degrades per key: empty answers are
+	// unparseable, the keys are omitted, late keeps the segment.)
+	Thinking           json.RawMessage `json:"thinking,omitempty"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
 }
+
+// noThinking is the OpenAI-style thinking off-switch;
+// noThinkingTemplate is the vLLM/SGLang chat-template spelling.
+var (
+	noThinking         = json.RawMessage(`{"type":"disabled"}`)
+	noThinkingTemplate = json.RawMessage(`{"enable_thinking":false}`)
+)
 
 type logprobEntry struct {
 	Token   string  `json:"token"`
@@ -391,7 +413,8 @@ func (r *chatResponse) emittedLogprob() float64 {
 }
 
 func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, grammar string, format json.RawMessage) (*chatResponse, error) {
-	if a.noConstraints.Load() {
+	constrained := !a.noConstraints.Load()
+	if !constrained {
 		grammar, format = "", nil
 	}
 	reqBody := chatRequest{
@@ -402,6 +425,10 @@ func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, g
 		Grammar:        grammar,
 		ResponseFormat: format,
 	}
+	if constrained {
+		reqBody.Thinking = noThinking
+		reqBody.ChatTemplateKwargs = noThinkingTemplate
+	}
 	if !a.cfg.JSON {
 		reqBody.LogProbs = true
 		reqBody.TopLogProbs = topLogprobK
@@ -410,10 +437,11 @@ func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, g
 	if err != nil {
 		return nil, err
 	}
-	// Structured-constraint rejection: strip the constraint fields once
-	// (latched) and retry — the prompt itself already demands the shape.
-	if (outcome.status == http.StatusBadRequest || outcome.status == http.StatusUnprocessableEntity) &&
-		(grammar != "" || format != nil) && !a.noConstraints.Load() {
+	// Structured-constraint rejection: strip the constraint fields
+	// (grammar, response_format, and the thinking-off pair) once (latched)
+	// and retry — the prompt itself already demands the shape and a direct
+	// answer.
+	if (outcome.status == http.StatusBadRequest || outcome.status == http.StatusUnprocessableEntity) && constrained {
 		a.noConstraints.Store(true)
 		return a.call(ctx, prompt, maxTokens, "", nil)
 	}
