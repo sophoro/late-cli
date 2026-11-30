@@ -320,6 +320,10 @@ grep -F -- 'git config --global user.name' "$TEST_ROOT/args-git-ssh" >/dev/null 
     echo "expected git config --global user.name in container args" >&2
     exit 1
 }
+grep -F -- 'command -v git' "$TEST_ROOT/args-git-ssh" >/dev/null || {
+    echo "expected the container git setup to be guarded by command -v git (images without git must not die on it)" >&2
+    exit 1
+}
 grep -F -- 'git config --global gpg.format ssh' "$TEST_ROOT/args-git-ssh" >/dev/null || {
     echo "expected git config --global gpg.format ssh in container args" >&2
     exit 1

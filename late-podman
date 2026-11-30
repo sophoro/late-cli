@@ -1009,7 +1009,13 @@ per_run_cmd=$4
 shift 4
 
 if [[ -n "$git_setup" ]]; then
-    eval "$git_setup"
+    # The git identity/safe.directory plumbing is a convenience late-podman
+    # injects — an image without git must not die on it before late starts.
+    if command -v git >/dev/null 2>&1; then
+        eval "$git_setup"
+    else
+        echo "=> [late-podman] git is not installed in the container; skipping the git setup" >&2
+    fi
 fi
 
 if [[ -n "$post_create_cmd" ]]; then
