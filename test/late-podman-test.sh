@@ -324,6 +324,10 @@ grep -F -- 'command -v git' "$TEST_ROOT/args-git-ssh" >/dev/null || {
     echo "expected the container git setup to be guarded by command -v git (images without git must not die on it)" >&2
     exit 1
 }
+grep -F -- 'late-podman] git is missing from the container image' "$TEST_ROOT/args-git-ssh" >/dev/null || {
+    echo "expected the container script to ensure git via the image package manager" >&2
+    exit 1
+}
 grep -F -- 'git config --global gpg.format ssh' "$TEST_ROOT/args-git-ssh" >/dev/null || {
     echo "expected git config --global gpg.format ssh in container args" >&2
     exit 1
