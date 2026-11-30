@@ -48,6 +48,39 @@ late -check-compaction
 | `--max-item-tokens` | `24000` | crude 4-chars/token gate; oversized items get their answers omitted (0 disables) |
 | `--log-prompts` | `false` | per-unit logging of refs and question instructions — **item text is never logged** |
 
+## Usage walkthrough
+
+1. **Start a chat server** — any OpenAI-compatible one (llama.cpp, vLLM,
+   Ollama, a custom proxy) reachable from the shim; `--chat-url` defaults
+   to `http://127.0.0.1:8080/v1`. Confirm the served name with
+   `GET <base>/models` — `--chat-model` must match it exactly (quote it if
+   it contains spaces).
+2. **Start the shim** and read its two startup lines — the bind line and
+   the logprobs probe verdict (`static` sends no chat calls, so no probe):
+   ```sh
+   bin/jev-gateway --mode logprob --chat-model qwen3-coder  # primary
+   bin/jev-gateway --mode json --chat-model qwen3-coder     # probe warned: no usable logprobs
+   bin/jev-gateway --mode static                            # wiring test, no model
+   ```
+3. **Wire late** with the env trio (above) and run `late -check-compaction`
+   — backend, questions, gate, and expand must all pass through the shim.
+   This is the smoke test: it scores real probe items end to end.
+4. **Pick the mode honestly**: `logprob` on llama.cpp/vLLM gives the
+   measured softmax; `json` on servers whose logprobs are missing or fake
+   gives self-reports that MUST go through the calibration loop before any
+   threshold is trusted; `static` proves plumbing and measures nothing.
+5. **Operate before trusting**: shadow → inspect the score spread →
+   `enabled` at a conservative threshold → `-calibrate-compaction`
+   (§Calibration loop).
+6. **Inside `late-podman`** the trio is forwarded automatically and the run
+   shares host networking, so a loopback shim on the same machine is
+   reachable; with a remote Podman service `127.0.0.1` means the service
+   host, where the shim (or the chat server) then has to live — the
+   quickstart covers this.
+7. **Verify changes** with §Testing — `go test ./...` here needs no GPU;
+   `internal/compaction/gateway_shim_test.go` drives the built binary with
+   late's real `DecisionClient`.
+
 ## How it answers
 
 - **noul / `logprob` mode**: the reply is grammar-constrained to
@@ -71,8 +104,19 @@ late -check-compaction
   Mid-scale by design — above late's 0.35 elision default, below the
   preflight's pinned 1.0 — so `late -check-compaction` passes with
   nothing but this binary.
-- A server that rejects grammar/`response_format` (400/422) latches
-  no-constraints mode once per process; prompts demand the shape anyway.
+- **Thinking off by default** (both chat modes): every scoring call ships
+  `thinking {"type":"disabled"}` *and* `chat_template_kwargs
+  {"enable_thinking":false}`, because a reasoning model otherwise spends
+  the few-token budget entirely on its chain of thought and returns an
+  empty `content` (the thinking lands in `reasoning_content`) — an empty
+  answer is unparseable, so every key would be omitted. Servers honor one
+  spelling and ignore the other, so both ship; a server that *rejects*
+  them sheds them through the same latch as grammar. A model that cannot
+  be stopped from thinking (thinking-mandatory) performs poorly here —
+  answers stay empty and late keeps everything; run an instruct variant.
+- A server that rejects grammar/`response_format`/the thinking pair
+  (400/422) latches no-constraints mode once per process; prompts demand
+  the shape anyway.
 
 Prompt layout puts the task + item text as a shared prefix, byte-stable
 across an item's five profiled dimensions, so llama.cpp/vLLM prefix-KV
@@ -113,6 +157,7 @@ local brain viable.
 | llama.cpp server | yes (`logprobs` + `grammar`) | yes | primary target |
 | vLLM | yes (logprobs, guided decoding) | yes | equally good |
 | Ollama | partial (logprobs vary by version) | usable | startup probe says which; start in json if it warns |
+| reasoning-style servers (thinking model behind any of the above) | yes — via the auto-sent thinking-off pair | usable | some such servers silently ignore `grammar` (no 400, so no latch) and lean on the prompt; the shadow score spread is the judge |
 | anything OpenAI-ish | degrades via the ladder | yes | the floor |
 
 ## Wire contract & goldens
