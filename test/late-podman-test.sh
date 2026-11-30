@@ -23,6 +23,12 @@ if [[ "${1:-}" == "build" ]]; then
     touch "$TEST_ROOT/mock-image-exists"
     exit 0
 fi
+if [[ -n "${PODMAN_SYNC_CONFIG_CAPTURE:-}" ]] && printf '%s\n' "$*" | grep -Fq 'source=late-podman-config-' && printf '%s\n' "$*" | grep -Fq 'dst=/late-sync'; then
+    cat > "$PODMAN_SYNC_CONFIG_CAPTURE"
+fi
+if [[ -n "${PODMAN_RUN_CAPTURE:-}" && "${1:-}" == "run" ]] && printf '%s\n' "$*" | grep -Fq '/workspace'; then
+    printf '%s\0' "$@" > "$PODMAN_RUN_CAPTURE"
+fi
 printf '%s\0' "$@" > "$PODMAN_CAPTURE"
 EOF
 chmod +x "$TEST_ROOT/bin/podman"
@@ -550,5 +556,354 @@ if grep -F -- 'JEV_' "$TEST_ROOT/args-gateway-off" >/dev/null; then
     echo "JEV_* forwarded although unset on the host" >&2
     exit 1
 fi
+
+# Test 15: Separate podman config file resolution, mounts, and staging
+mkdir -p "$TEST_ROOT/cfg-default-project/.late" \
+    "$TEST_ROOT/cfg-xdg/late/skills/demo" \
+    "$TEST_ROOT/cfg-project/.late" \
+    "$TEST_ROOT/cfg-explicit"
+printf '%s\n' 'registry.example/cfg:1' > "$TEST_ROOT/cfg-default-project/.late/podman-image"
+printf '%s\n' 'registry.example/cfg:1' > "$TEST_ROOT/cfg-project/.late/podman-image"
+printf '{"openai_model":"host-model"}\n' > "$TEST_ROOT/cfg-xdg/late/config.json"
+printf '{"mcpServers":{"demo":{"command":"echo"}}}\n' > "$TEST_ROOT/cfg-xdg/late/mcp_config.json"
+printf 'skill-file\n' > "$TEST_ROOT/cfg-xdg/late/skills/demo/SKILL.md"
+printf 'secret-dotfile\n' > "$TEST_ROOT/cfg-xdg/late/.hidden-marker"
+
+# 15a: Default behavior when no podman-config.json exists
+(
+    cd "$TEST_ROOT/cfg-default-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-default" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-default" > "$TEST_ROOT/args-cfg-default"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-xdg/late,target=/root/.config/late,ro=true" "$TEST_ROOT/args-cfg-default"
+refute_arg "type=bind,src=$TEST_ROOT/cfg-xdg/late,target=/late-podman/host-config,ro=true" "$TEST_ROOT/args-cfg-default"
+
+# 15b: Auto-discovery of $XDG_CONFIG_HOME/late/podman-config.json
+printf '{"openai_model":"user-podman-model"}\n' > "$TEST_ROOT/cfg-xdg/late/podman-config.json"
+(
+    cd "$TEST_ROOT/cfg-default-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-user" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+) 2> "$TEST_ROOT/cfg-user-stderr"
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-user" > "$TEST_ROOT/args-cfg-user"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-xdg/late,target=/late-podman/host-config,ro=true" "$TEST_ROOT/args-cfg-user"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-xdg/late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-user"
+refute_arg "type=bind,src=$TEST_ROOT/cfg-xdg/late,target=/root/.config/late,ro=true" "$TEST_ROOT/args-cfg-user"
+grep -F -- "note: using Late config $TEST_ROOT/cfg-xdg/late/podman-config.json" "$TEST_ROOT/cfg-user-stderr" >/dev/null || {
+    echo "expected notice naming user podman-config.json" >&2
+    exit 1
+}
+grep -F -- 'cp /late-podman/config.json /root/.config/late/config.json' "$TEST_ROOT/args-cfg-user" >/dev/null || {
+    echo "expected container script to stage /late-podman/config.json" >&2
+    exit 1
+}
+
+# 15c: Precedence: .late/podman-config.json > $XDG_CONFIG_HOME/late/podman-config.json
+printf '{"openai_model":"project-podman-model"}\n' > "$TEST_ROOT/cfg-project/.late/podman-config.json"
+(
+    cd "$TEST_ROOT/cfg-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-project" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-project" > "$TEST_ROOT/args-cfg-project"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-project/.late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-project"
+
+# 15d: Precedence: LATE_PODMAN_CONFIG > .late/podman-config.json
+printf '{"openai_model":"env-podman-model"}\n' > "$TEST_ROOT/cfg-explicit/env-config.json"
+(
+    cd "$TEST_ROOT/cfg-project"
+    LATE_PODMAN_CONFIG="$TEST_ROOT/cfg-explicit/env-config.json" \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-env" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-env" > "$TEST_ROOT/args-cfg-env"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-explicit/env-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-env"
+
+# 15e: Precedence: --config FILE and --config=FILE (relative path) > LATE_PODMAN_CONFIG
+printf '{"openai_model":"cli-podman-model"}\n' > "$TEST_ROOT/cfg-project/custom-podman.json"
+(
+    cd "$TEST_ROOT/cfg-project"
+    LATE_PODMAN_CONFIG="$TEST_ROOT/cfg-explicit/env-config.json" \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-cli" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --config ./custom-podman.json
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-cli" > "$TEST_ROOT/args-cfg-cli"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-project/custom-podman.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-cli"
+
+(
+    cd "$TEST_ROOT/cfg-project"
+    LATE_PODMAN_CONFIG="$TEST_ROOT/cfg-explicit/env-config.json" \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-cli-eq" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --config=./custom-podman.json
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-cli-eq" > "$TEST_ROOT/args-cfg-cli-eq"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-project/custom-podman.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-cli-eq"
+
+# 15f: Works when $XDG_CONFIG_HOME/late does not exist at all
+(
+    cd "$TEST_ROOT/cfg-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/no-such-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-no-dir" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --config "$TEST_ROOT/cfg-explicit/env-config.json"
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-no-dir" > "$TEST_ROOT/args-cfg-no-dir"
+assert_arg "type=bind,src=$TEST_ROOT/cfg-explicit/env-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-cfg-no-dir"
+if grep -F -- 'target=/late-podman/host-config' "$TEST_ROOT/args-cfg-no-dir" >/dev/null; then
+    echo "unexpected /late-podman/host-config mount when host config dir does not exist" >&2
+    exit 1
+fi
+
+# 15g: Error handling for --config and LATE_PODMAN_CONFIG
+if (cd "$TEST_ROOT/cfg-project" && PATH="$TEST_ROOT/bin:$PATH" TEST_ROOT="$TEST_ROOT" \
+    XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" PODMAN_CAPTURE="$TEST_ROOT/capture" \
+    PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+    late-podman --config 2> "$TEST_ROOT/cfg-err-1"); then
+    echo "expected missing --config argument to fail" >&2
+    exit 1
+fi
+grep -F -- '--config requires an argument' "$TEST_ROOT/cfg-err-1" >/dev/null
+
+if (cd "$TEST_ROOT/cfg-project" && PATH="$TEST_ROOT/bin:$PATH" TEST_ROOT="$TEST_ROOT" \
+    XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" PODMAN_CAPTURE="$TEST_ROOT/capture" \
+    PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+    late-podman --config= 2> "$TEST_ROOT/cfg-err-2"); then
+    echo "expected empty --config= to fail" >&2
+    exit 1
+fi
+grep -F -- '--config requires an argument' "$TEST_ROOT/cfg-err-2" >/dev/null
+
+if (cd "$TEST_ROOT/cfg-project" && PATH="$TEST_ROOT/bin:$PATH" TEST_ROOT="$TEST_ROOT" \
+    XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" PODMAN_CAPTURE="$TEST_ROOT/capture" \
+    PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+    late-podman --config "$TEST_ROOT/does-not-exist.json" 2> "$TEST_ROOT/cfg-err-3"); then
+    echo "expected nonexistent --config file to fail" >&2
+    exit 1
+fi
+grep -F -- '--config file not found' "$TEST_ROOT/cfg-err-3" >/dev/null
+
+if (cd "$TEST_ROOT/cfg-project" && LATE_PODMAN_CONFIG="$TEST_ROOT/does-not-exist.json" \
+    PATH="$TEST_ROOT/bin:$PATH" TEST_ROOT="$TEST_ROOT" \
+    XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" PODMAN_CAPTURE="$TEST_ROOT/capture" \
+    PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+    late-podman 2> "$TEST_ROOT/cfg-err-4"); then
+    echo "expected nonexistent LATE_PODMAN_CONFIG file to fail" >&2
+    exit 1
+fi
+grep -F -- 'LATE_PODMAN_CONFIG file not found' "$TEST_ROOT/cfg-err-4" >/dev/null
+
+# 15h: Remote mode stages podman config + host siblings into config volume,
+# skips re-sync when unchanged, re-syncs on edit, and handles missing host dir
+mkdir -p "$TEST_ROOT/cfg-remote-project/.late"
+printf '%s\n' 'registry.example/cfg:1' > "$TEST_ROOT/cfg-remote-project/.late/podman-image"
+printf '{"openai_model":"remote-podman-v1"}\n' > "$TEST_ROOT/cfg-remote-project/.late/podman-config.json"
+chmod 0644 "$TEST_ROOT/cfg-remote-project/.late/podman-config.json"
+
+rm -f "$TEST_ROOT/sync-cfg-tar-1"
+(
+    cd "$TEST_ROOT/cfg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-remote-1-last" \
+        PODMAN_RUN_CAPTURE="$TEST_ROOT/capture-cfg-remote-1" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        PODMAN_SYNC_CONFIG_CAPTURE="$TEST_ROOT/sync-cfg-tar-1" \
+        late-podman
+)
+[[ -s "$TEST_ROOT/sync-cfg-tar-1" ]] || {
+    echo "expected remote config sync tar archive" >&2
+    exit 1
+}
+mkdir -p "$TEST_ROOT/sync-extract-1"
+tar -xf "$TEST_ROOT/sync-cfg-tar-1" -C "$TEST_ROOT/sync-extract-1"
+grep -Fx -- '{"openai_model":"remote-podman-v1"}' "$TEST_ROOT/sync-extract-1/config.json" >/dev/null || {
+    echo "expected podman-config.json staged as config.json in remote volume" >&2
+    exit 1
+}
+[[ "$(stat -c '%a' "$TEST_ROOT/sync-extract-1/config.json")" == "600" ]] || {
+    echo "expected staged config.json mode 600 in remote volume" >&2
+    exit 1
+}
+grep -Fx -- '{"mcpServers":{"demo":{"command":"echo"}}}' "$TEST_ROOT/sync-extract-1/mcp_config.json" >/dev/null || {
+    echo "expected sibling mcp_config.json preserved in remote volume" >&2
+    exit 1
+}
+[[ -f "$TEST_ROOT/sync-extract-1/skills/demo/SKILL.md" ]] || {
+    echo "expected sibling skills preserved in remote volume" >&2
+    exit 1
+}
+tr '\0' '\n' < "$TEST_ROOT/capture-cfg-remote-1" > "$TEST_ROOT/args-cfg-remote-1"
+assert_arg 'type=volume,source=late-podman-config-cfg-remote-project,target=/root/.config/late,ro=true' "$TEST_ROOT/args-cfg-remote-1"
+
+# Second run with unchanged config skips config sync
+rm -f "$TEST_ROOT/sync-cfg-tar-2"
+(
+    cd "$TEST_ROOT/cfg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-remote-2" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        PODMAN_SYNC_CONFIG_CAPTURE="$TEST_ROOT/sync-cfg-tar-2" \
+        late-podman
+)
+if [[ -e "$TEST_ROOT/sync-cfg-tar-2" ]]; then
+    echo "expected unchanged config not to re-sync in remote mode" >&2
+    exit 1
+fi
+
+# Editing podman-config.json triggers re-sync
+printf '{"openai_model":"remote-podman-v2"}\n' > "$TEST_ROOT/cfg-remote-project/.late/podman-config.json"
+rm -f "$TEST_ROOT/sync-cfg-tar-3"
+(
+    cd "$TEST_ROOT/cfg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-remote-3" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        PODMAN_SYNC_CONFIG_CAPTURE="$TEST_ROOT/sync-cfg-tar-3" \
+        late-podman
+)
+mkdir -p "$TEST_ROOT/sync-extract-3"
+tar -xf "$TEST_ROOT/sync-cfg-tar-3" -C "$TEST_ROOT/sync-extract-3"
+grep -Fx -- '{"openai_model":"remote-podman-v2"}' "$TEST_ROOT/sync-extract-3/config.json" >/dev/null || {
+    echo "expected updated podman-config.json after edit in remote mode" >&2
+    exit 1
+}
+
+# Remote mode without host $XDG_CONFIG_HOME/late still syncs podman-config.json
+rm -f "$TEST_ROOT/sync-cfg-tar-4"
+(
+    cd "$TEST_ROOT/cfg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/no-such-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-remote-4" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        PODMAN_SYNC_CONFIG_CAPTURE="$TEST_ROOT/sync-cfg-tar-4" \
+        late-podman
+)
+mkdir -p "$TEST_ROOT/sync-extract-4"
+tar -xf "$TEST_ROOT/sync-cfg-tar-4" -C "$TEST_ROOT/sync-extract-4"
+grep -Fx -- '{"openai_model":"remote-podman-v2"}' "$TEST_ROOT/sync-extract-4/config.json" >/dev/null || {
+    echo "expected podman-config.json synced even without host config dir" >&2
+    exit 1
+}
+
+# Remote mode with LATE_PODMAN_SYNC=none warns about config not copied
+(
+    cd "$TEST_ROOT/cfg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    LATE_PODMAN_SYNC=none \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/cfg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-cfg-remote-none" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+) 2> "$TEST_ROOT/cfg-remote-none-stderr"
+grep -F -- 'not copied to the service host (LATE_PODMAN_SYNC=none)' "$TEST_ROOT/cfg-remote-none-stderr" >/dev/null || {
+    echo "expected warning when LATE_PODMAN_SYNC=none skips config sync" >&2
+    exit 1
+}
+
+# 15i: Verify container staging snippet behavior directly (symlinks siblings + dotfiles,
+# skips host config.json, copies podman config as 0600, sets dir 0700)
+stage_test="$TEST_ROOT/stage-test"
+mkdir -p "$stage_test/late-podman/host-config/skills/demo" "$stage_test/root/.config"
+printf '{"host":true}\n' > "$stage_test/late-podman/host-config/config.json"
+printf '{"mcp":true}\n' > "$stage_test/late-podman/host-config/mcp_config.json"
+printf 'dot\n' > "$stage_test/late-podman/host-config/.hidden"
+printf '{"podman":true}\n' > "$stage_test/late-podman/config.json"
+chmod 0644 "$stage_test/late-podman/config.json"
+
+bash -c '
+set -e
+root=$1
+if [[ -f "$root/late-podman/config.json" ]]; then
+    mkdir -p "$root/root/.config/late"
+    chmod 0700 "$root/root/.config/late"
+    if [[ -d "$root/late-podman/host-config" ]]; then
+        for entry in "$root/late-podman/host-config"/* "$root/late-podman/host-config"/.[!.]* "$root/late-podman/host-config"/..?*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            name=$(basename "$entry")
+            [[ "$name" == "config.json" ]] && continue
+            ln -sfn "$entry" "$root/root/.config/late/$name"
+        done
+    fi
+    cp "$root/late-podman/config.json" "$root/root/.config/late/config.json"
+    chmod 0600 "$root/root/.config/late/config.json"
+fi
+' _ "$stage_test"
+
+[[ "$(stat -c '%a' "$stage_test/root/.config/late")" == "700" ]] || {
+    echo "expected staged config dir mode 700" >&2
+    exit 1
+}
+[[ "$(stat -c '%a' "$stage_test/root/.config/late/config.json")" == "600" ]] || {
+    echo "expected staged config.json mode 600" >&2
+    exit 1
+}
+[[ ! -L "$stage_test/root/.config/late/config.json" ]] || {
+    echo "expected staged config.json to be a regular file copy, not symlink" >&2
+    exit 1
+}
+grep -Fx -- '{"podman":true}' "$stage_test/root/.config/late/config.json" >/dev/null || {
+    echo "expected staged config.json to contain podman config" >&2
+    exit 1
+}
+[[ -L "$stage_test/root/.config/late/mcp_config.json" ]] || {
+    echo "expected mcp_config.json to be symlinked" >&2
+    exit 1
+}
+[[ -L "$stage_test/root/.config/late/.hidden" ]] || {
+    echo "expected dotfile .hidden to be symlinked" >&2
+    exit 1
+}
+[[ -L "$stage_test/root/.config/late/skills" ]] || {
+    echo "expected skills dir to be symlinked" >&2
+    exit 1
+}
 
 echo 'late-podman tests passed'

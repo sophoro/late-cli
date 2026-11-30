@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: late-podman [--image IMAGE] [--exec COMMAND] [--rebuild] [-e VAR[=VAL]] [--] [LATE_ARGS...]
+Usage: late-podman [--image IMAGE] [--config FILE] [--exec COMMAND] [--rebuild] [-e VAR[=VAL]] [--] [LATE_ARGS...]
 
 Run Late in a rootless Podman container with the current directory mounted at
 /workspace. The image must be Linux, glibc-based, and contain bash plus the
@@ -15,6 +15,9 @@ podman client using a machine/socket/SSH URI) are both supported.
 
 Options:
   --image IMAGE    OCI image to run (otherwise read .late/podman-image)
+  --config FILE    Late config.json to use inside the container (overrides
+                   LATE_PODMAN_CONFIG, .late/podman-config.json,
+                   ~/.config/late/podman-config.json, else ~/.config/late/config.json)
   --exec COMMAND   Run a Bash command before Late (may be specified repeatedly)
   -e, --env VAR    Set or forward environment variable (may be specified repeatedly)
   --rebuild        Force rebuild of devcontainer image and re-run setup commands
@@ -25,6 +28,7 @@ Options:
 
 Environment:
   PODMAN_BIN               Client binary to use (default: podman, else podman-remote)
+  LATE_PODMAN_CONFIG       Path to Late config.json to use inside the container
   LATE_PODMAN_REMOTE       force|disable: override remote detection (default: auto)
   LATE_PODMAN_SYNC         auto|full|in|out|none: workspace copying (remote only)
   LATE_PODMAN_SYNC_IMAGE   Image used to copy files on the service host
@@ -32,6 +36,11 @@ Environment:
                            Apply devcontainer.json mounts even over a connection
   LATE_PODMAN_SKIP_BIND_PROBE
                            Assume this machine's directories are not shared
+
+When a separate config file is selected (via --config, LATE_PODMAN_CONFIG,
+.late/podman-config.json, or ~/.config/late/podman-config.json), it is presented
+as /root/.config/late/config.json inside the container while keeping other files
+from ~/.config/late (skills, plugins, MCP config, keys) available.
 
 When the Podman service runs on another host, directories of this machine are
 not visible to it, so the workspace is kept in a named volume on the service
@@ -86,6 +95,7 @@ podman() {
 }
 
 image=""
+cli_config=""
 rebuild=false
 resync=false
 startup_command=""
@@ -102,6 +112,16 @@ while (($#)); do
         --image=*)
             image=${1#*=}
             [[ -n "$image" ]] || die "--image requires an argument"
+            shift
+            ;;
+        --config)
+            (($# >= 2)) || die "--config requires an argument"
+            cli_config=$2
+            shift 2
+            ;;
+        --config=*)
+            cli_config=${1#*=}
+            [[ -n "$cli_config" ]] || die "--config requires an argument"
             shift
             ;;
         --exec)
@@ -245,6 +265,34 @@ fi
 workspace=$(pwd -P)
 image_file="$workspace/.late/podman-image"
 state_dir="$workspace/.late/podman"
+config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}
+
+podman_config=""
+if [[ -n "$cli_config" ]]; then
+    [[ -f "$cli_config" ]] || die "--config file not found: $cli_config"
+    [[ -r "$cli_config" ]] || die "--config file is not readable: $cli_config"
+    podman_config=$(readlink -f "$cli_config")
+elif [[ -n "${LATE_PODMAN_CONFIG:-}" ]]; then
+    [[ -f "$LATE_PODMAN_CONFIG" ]] || die "LATE_PODMAN_CONFIG file not found: $LATE_PODMAN_CONFIG"
+    [[ -r "$LATE_PODMAN_CONFIG" ]] || die "LATE_PODMAN_CONFIG file is not readable: $LATE_PODMAN_CONFIG"
+    podman_config=$(readlink -f "$LATE_PODMAN_CONFIG")
+elif [[ -f "$workspace/.late/podman-config.json" ]]; then
+    [[ -r "$workspace/.late/podman-config.json" ]] || die "podman config file is not readable: $workspace/.late/podman-config.json"
+    podman_config=$(readlink -f "$workspace/.late/podman-config.json")
+elif [[ -f "$config_home/late/podman-config.json" ]]; then
+    [[ -r "$config_home/late/podman-config.json" ]] || die "podman config file is not readable: $config_home/late/podman-config.json"
+    podman_config=$(readlink -f "$config_home/late/podman-config.json")
+fi
+
+has_config_dir=false
+[[ -d "$config_home/late" ]] && has_config_dir=true
+
+has_podman_config=false
+if [[ -n "$podman_config" ]]; then
+    has_podman_config=true
+    notice "note: using Late config $podman_config"
+fi
+
 devcontainer_env=()
 devcontainer_mounts=()
 devcontainer_post_create=""
@@ -672,13 +720,13 @@ if [[ -z "$image" ]]; then
 fi
 
 base_image=$image
-config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}
 
 # What the service host can read of this machine. A machine may share every
 # path, none of them, or only some, so each one is asked separately.
 shared_workspace=true
 shared_late_binary=true
 shared_config=true
+shared_podman_config=true
 
 if [[ "$remote_mode" == true ]]; then
     # The probe and the copying runs need the image on the service host, so make
@@ -708,6 +756,7 @@ if [[ "$remote_mode" == true ]]; then
         shared_workspace=false
         shared_late_binary=false
         shared_config=false
+        shared_podman_config=false
     else
         probe_dir="$state_dir/bind-probe"
         probe_token="late-podman-$$-${RANDOM:-0}"
@@ -723,7 +772,7 @@ if [[ "$remote_mode" == true ]]; then
         path_shared "$(dirname "$late_binary")" "$(basename "$late_binary")" &&
             shared_late_binary=true || shared_late_binary=false
 
-        if [[ -d "$config_home/late" ]]; then
+        if $has_config_dir; then
             config_probe_entry=$(
                 cd "$config_home/late" &&
                     find . -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort |
@@ -732,9 +781,23 @@ if [[ "$remote_mode" == true ]]; then
             path_shared "$config_home/late" "${config_probe_entry:-.}" &&
                 shared_config=true || shared_config=false
         fi
+
+        if $has_podman_config; then
+            if $has_config_dir && [[ "$(dirname "$podman_config")" == "$(readlink -f "$config_home/late")" ]]; then
+                shared_podman_config=$shared_config
+            else
+                path_shared "$(dirname "$podman_config")" "$(basename "$podman_config")" &&
+                    shared_podman_config=true || shared_podman_config=false
+            fi
+        fi
     fi
 
-    if $shared_workspace && $shared_late_binary && $shared_config; then
+    config_shared_all=true
+    if { $has_config_dir && ! $shared_config; } || { $has_podman_config && ! $shared_podman_config; }; then
+        config_shared_all=false
+    fi
+
+    if $shared_workspace && $shared_late_binary && $config_shared_all; then
         echo "=> The Podman service reads this machine's files, using bind mounts."
     else
         echo "=> The Podman service is remote and cannot read everything here ($remote_reason)."
@@ -742,16 +805,27 @@ if [[ "$remote_mode" == true ]]; then
             echo "=> The workspace is kept in the $workspace_volume volume, copied in and back."
         $shared_late_binary ||
             echo "=> The late binary is added to a derived image instead of mounted."
-        $shared_config || [[ ! -d "$config_home/late" ]] ||
-            echo "=> $config_home/late is copied into the $config_volume volume."
+        if ! $config_shared_all; then
+            if $has_podman_config && $has_config_dir; then
+                echo "=> $config_home/late (with $podman_config as config.json) is copied into the $config_volume volume."
+            elif $has_podman_config; then
+                echo "=> $podman_config is copied into the $config_volume volume."
+            else
+                echo "=> $config_home/late is copied into the $config_volume volume."
+            fi
+        fi
     fi
+else
+    config_shared_all=true
 fi
 
 volume_mode=false
 sync_in_allowed=true
-if [[ "$remote_mode" == true && $shared_workspace == false ]]; then
-    volume_mode=true
+if [[ "$remote_mode" == true ]]; then
     [[ "$sync_mode" == auto || "$sync_mode" == full || "$sync_mode" == in ]] || sync_in_allowed=false
+    if [[ $shared_workspace == false ]]; then
+        volume_mode=true
+    fi
 fi
 
 if [[ "$remote_mode" == true && $shared_late_binary == false ]]; then
@@ -970,18 +1044,55 @@ if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
     fi
 fi
 
-if [[ -d "$config_home/late" ]]; then
-    if $shared_config; then
-        run_args+=(--mount "type=bind,src=$config_home/late,target=/root/.config/late,ro=true")
+if $has_config_dir || $has_podman_config; then
+    if $config_shared_all; then
+        if $has_podman_config; then
+            if $has_config_dir; then
+                run_args+=(--mount "type=bind,src=$config_home/late,target=/late-podman/host-config,ro=true")
+            fi
+            run_args+=(--mount "type=bind,src=$podman_config,target=/late-podman/config.json,ro=true")
+        else
+            run_args+=(--mount "type=bind,src=$config_home/late,target=/root/.config/late,ro=true")
+        fi
     elif ! $sync_in_allowed; then
-        notice "warning: $config_home/late is not copied to the service host (LATE_PODMAN_SYNC=$sync_mode)"
+        if $has_podman_config && $has_config_dir; then
+            notice "warning: $config_home/late and $podman_config are not copied to the service host (LATE_PODMAN_SYNC=$sync_mode)"
+        elif $has_podman_config; then
+            notice "warning: $podman_config is not copied to the service host (LATE_PODMAN_SYNC=$sync_mode)"
+        else
+            notice "warning: $config_home/late is not copied to the service host (LATE_PODMAN_SYNC=$sync_mode)"
+        fi
     else
         config_marker="$state_dir/config-hash"
-        current_config_hash=$(tree_manifest "$config_home/late")
+        config_hash_input=""
+        if $has_config_dir; then
+            config_hash_input+="dir:$(tree_manifest "$config_home/late")"$'\n'
+        fi
+        if $has_podman_config; then
+            podman_config_hash=$(compute_hash "$podman_config" 2>/dev/null || true)
+            [[ -n "$podman_config_hash" ]] || podman_config_hash=$(hash_string "$(stat -c '%s-%Y' "$podman_config" 2>/dev/null || printf '%s' "$podman_config")")
+            config_hash_input+="override:$podman_config_hash"$'\n'
+        fi
+        current_config_hash=$(hash_string "$config_hash_input")
         if [[ "$resync" == true ]] ||
             [[ ! -f "$config_marker" || "$(cat "$config_marker" 2>/dev/null)" != "$current_config_hash" ]] ||
             ! podman volume exists "$config_volume" 2>/dev/null; then
-            sync_in "$config_volume" "Late configuration" "$config_home/late"
+            if $has_podman_config; then
+                config_stage=$(mktemp -d)
+                trap 'rm -rf "$config_stage"' EXIT
+                if $has_config_dir; then
+                    cp -a "$config_home/late/." "$config_stage/"
+                fi
+                rm -f "$config_stage/config.json"
+                cp "$podman_config" "$config_stage/config.json"
+                chmod 0700 "$config_stage"
+                chmod 0600 "$config_stage/config.json"
+                sync_in "$config_volume" "Late configuration" "$config_stage"
+                rm -rf "$config_stage"
+                trap - EXIT
+            else
+                sync_in "$config_volume" "Late configuration" "$config_home/late"
+            fi
             mkdir -p "$state_dir"
             printf '%s\n' "$current_config_hash" > "$config_marker"
         fi
@@ -1007,6 +1118,21 @@ post_create_cmd=$2
 post_create_hash=$3
 per_run_cmd=$4
 shift 4
+
+if [[ -f /late-podman/config.json ]]; then
+    mkdir -p /root/.config/late
+    chmod 0700 /root/.config/late
+    if [[ -d /late-podman/host-config ]]; then
+        for entry in /late-podman/host-config/* /late-podman/host-config/.[!.]* /late-podman/host-config/..?*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            name=$(basename "$entry")
+            [[ "$name" == "config.json" ]] && continue
+            ln -sfn "$entry" "/root/.config/late/$name"
+        done
+    fi
+    cp /late-podman/config.json /root/.config/late/config.json
+    chmod 0600 /root/.config/late/config.json
+fi
 
 # git is a hard expectation of a late session (the agent commits), so
 # late-podman ensures it regardless of what the image ships: images with
