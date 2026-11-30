@@ -58,11 +58,13 @@ mkdir -p "$ROOT/bin"
 # build_in_container <package dir> <out path under /src>
 # go build lands on a .new path and the mv swaps it in atomically, so a
 # failed compile can never replace a working binary. The mv creates a
-# ROOT-owned file through the bind mount, so the container chowns it to
-# the invoking host user (rootless setups map this automatically; rootful
-# daemons do not). The ldflags string must stay on one line: backslash-
-# newline continuations inside the double quotes become literal
-# backslashes in the -X list.
+# ROOT-owned file through the bind mount, so the container chowns it —
+# AND the artifacts directory, which a first containerized build once
+# created root-owned; a root-owned dir then blocks the host user (and
+# late-podman's remote copy-back) from replacing anything inside it.
+# The ldflags string must stay on one line: backslash-newline
+# continuations inside the double quotes become literal backslashes in
+# the -X list.
 build_in_container() {
     local pkg_dir=$1 out=$2
     "$RUNTIME" run --rm \
@@ -78,7 +80,7 @@ build_in_container() {
             set -euo pipefail
             go build -ldflags "-X late/internal/common.Version=${VERSION} -X late/internal/common.BuildNumber=${BUILD_NUMBER} -X late/internal/common.Commit=${GIT_COMMIT} -X late/internal/common.BuildDate=${BUILD_DATE}" -o "'"$out"'.new" .
             mv "'"$out"'.new" "'"$out"'"
-            chown "${HOST_UID}:${HOST_GID}" "'"$out"'"
+            chown "${HOST_UID}:${HOST_GID}" "'"$out"'" "'"${out%/*}"'"
         '
 }
 

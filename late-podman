@@ -405,6 +405,17 @@ sync_out() {
         tar -xf - --no-same-owner -C "$target" || status=$?
     if ((status != 0)); then
         notice "warning: could not copy $label back; the contents of the $volume volume are newer"
+        # The usual cause: files or directories made root-owned by a
+        # containerized build inside the workspace. This unprivileged
+        # extraction cannot replace a file it may not unlink, nor stamp a
+        # directory it does not own. Name the offenders and give the fix.
+        local stuck
+        stuck=$(find "$target" -mindepth 1 -name .git -prune -o ! -user "$(id -u)" -print 2>/dev/null | head -5)
+        if [[ -n "$stuck" ]]; then
+            notice "hint: these workspace paths are not owned by uid $(id -u) (root-owned leftovers of a container build):"
+            printf '%s\n' "$stuck" | sed "s/^/late-podman:   /" >&2
+            notice "hint: repair with: docker run --rm -v \"$target:/ws\" <any-image> chown -R $(id -u):$(id -g) /ws — then pull the newer volume contents back before the next run syncs over them"
+        fi
         return 1
     fi
     return 0
