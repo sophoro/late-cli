@@ -200,24 +200,25 @@ not a stuck scorer — contrast with the 0.95/0.05 clamp signature above.
   open: `sleep 300 | timeout 60 script -qec 'late -prompt "…"' /dev/null`
   (bare `script` with closed stdin hangs before first render; without a
   TTY at all it exits with the bubbletea `/dev/tty` error).
-- **Approval policy is split across two config files** (the separate
-  late-podman config, see quickstart "Running Late in a Container" and the
-  resolver chain `--config` > `LATE_PODMAN_CONFIG` > `.late/podman-config.json`
-  > `~/.config/late/podman-config.json` > `config.json`):
-  `~/.config/late/podman-config.json` sets `permission-mode:
-  "ask-for-user-approval"` (approval ON inside containers), while the host
-  `~/.config/late/config.json` keeps
-  `"i-promise-i-have-backups-and-will-not-file-issues"` (approval OFF —
-  unattended tool execution, by choice, on a backup'd box). The podman file
-  is presented as `/root/.config/late/config.json` with the rest of
-  `~/.config/late` (keys, skills, plugins) still available, so compaction
-  backend resolution is identical inside and outside the container; runs
-  use `--network=host`, so the loopback model URL carries over verbatim.
-  Gotcha found 2026-11-29: the container launcher used to hard-code
-  `--i-promise-i-have-backups-and-will-not-file-issues` on late's command
-  line (upstream's "yolo" default), and CLI flags beat config — `podman-config.json`
-  could not turn approval on. The flag is gone; the mounted config decides,
-  and with no config at all late defaults to `ask-for-user-approval`.
+- **Approval policy is config-driven, and bypassed on purpose here** (the
+  separate late-podman config, see quickstart "Running Late in a Container"
+  and the resolver chain `--config` > `LATE_PODMAN_CONFIG` >
+  `.late/podman-config.json` > `~/.config/late/podman-config.json` >
+  `config.json`): BOTH `~/.config/late/config.json` (host) and
+  `~/.config/late/podman-config.json` (containers) set `permission-mode:
+  "i-promise-i-have-backups-and-will-not-file-issues"` — unattended tool
+  execution everywhere on this box, by choice, on backups. Beware the TUI
+  indicator wording: "approval off" means commands are auto-approved, not
+  that something is watching them. Historically the container launcher
+  hard-coded `--i-promise-i-have-backups-and-will-not-file-issues` on
+  late's command line (upstream's "yolo" default), which beat any config;
+  the flag is gone — the mounted config decides now (with no config at
+  all, late defaults to `ask-for-user-approval`), so the podman file sets
+  the same bypass mode explicitly instead. The podman file is presented as
+  `/root/.config/late/config.json` with the rest of `~/.config/late`
+  (keys, skills, plugins) still available, so compaction backend
+  resolution is identical inside and outside the container; runs use
+  `--network=host`, so the loopback model URL carries over verbatim.
 - Both the main agent and the shim's scoring brain share one gufo server
   here; heavy parallel sessions slow scoring (still far inside the 25 s
   shim deadline). The independent-scorer option is in
