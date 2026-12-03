@@ -8,6 +8,8 @@
 #   ./build.sh              # bin/late
 #   ./build.sh --gateway    # bin/jev-gateway (tools/jev-gateway, nested module)
 #   ./build.sh --all        # both
+#   ./build.sh --test       # run tests before building (combinable with --gateway / --all)
+#   ./build.sh --test -- ./cmd/late/...   # pass custom args to go test -race
 #
 # Knobs (environment): CONTAINER_RUNTIME (docker|podman, auto-detected),
 # LATE_BUILD_IMAGE (default golang:1.27.4-bookworm), GOMOD_CACHE_VOLUME
@@ -25,15 +27,30 @@ GOCACHE_VOLUME=${GOCACHE_VOLUME:-late-gocache}
 
 TARGET_LATE=true
 TARGET_GATEWAY=false
-case "${1:-}" in
-    "") ;;
-    --gateway) TARGET_LATE=false; TARGET_GATEWAY=true ;;
-    --all)     TARGET_GATEWAY=true ;;
-    -h|--help)
-        awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
-        exit 0 ;;
-    *) printf 'build.sh: unknown argument %s (see --help)\n' "$1" >&2; exit 2 ;;
-esac
+RUN_TESTS=false
+TEST_ARGS=()
+while (($#)); do
+    case "$1" in
+        --gateway) TARGET_LATE=false; TARGET_GATEWAY=true ;;
+        --all)     TARGET_LATE=true; TARGET_GATEWAY=true ;;
+        --test)    RUN_TESTS=true ;;
+        --)
+            shift
+            TEST_ARGS=("$@")
+            break
+            ;;
+        -h|--help)
+            awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+            exit 0 ;;
+        *) printf 'build.sh: unknown argument %s (see --help)\n' "$1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+if ! $RUN_TESTS && ((${#TEST_ARGS[@]} > 0)); then
+    printf 'build.sh: extra arguments after -- require --test\n' >&2
+    exit 2
+fi
 
 # Container runtime: explicit choice wins, else docker, else podman.
 RUNTIME=${CONTAINER_RUNTIME:-}
@@ -83,6 +100,38 @@ build_in_container() {
             chown "${HOST_UID}:${HOST_GID}" "'"$out"'" "'"${out%/*}"'"
         '
 }
+
+test_in_container() {
+    local mod_dir=$1
+    shift
+    local args=("$@")
+    if ((${#args[@]} == 0)); then
+        args=(./...)
+    fi
+    "$RUNTIME" run --rm \
+        -v "$ROOT:/src" \
+        -v "$GOMOD_CACHE_VOLUME:/go/pkg/mod" \
+        -v "$GOCACHE_VOLUME:/root/.cache/go-build" \
+        -w "/src/$mod_dir" \
+        -e GOFLAGS=-buildvcs=false \
+        "$LATE_BUILD_IMAGE" \
+        go test -race "${args[@]}"
+}
+
+if $RUN_TESTS; then
+    if $TARGET_LATE; then
+        echo "=> Testing late in ${LATE_BUILD_IMAGE} via ${RUNTIME}..."
+        test_in_container "." ${TEST_ARGS[@]+"${TEST_ARGS[@]}"}
+        if ((${#TEST_ARGS[@]} == 0)) && [[ -x "$ROOT/test/late-podman-test.sh" ]]; then
+            echo "=> Testing late-podman..."
+            "$ROOT/test/late-podman-test.sh"
+        fi
+    fi
+    if $TARGET_GATEWAY; then
+        echo "=> Testing jev-gateway in ${LATE_BUILD_IMAGE} via ${RUNTIME}..."
+        test_in_container "tools/jev-gateway" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"}
+    fi
+fi
 
 artifacts=()
 if $TARGET_LATE; then
