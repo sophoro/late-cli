@@ -336,9 +336,13 @@ func (p *Pipeline) EnableRelocation(store *Store, threshold float64) {
 		threshold = DefaultRelocationThreshold
 	}
 	p.relocMu.Lock()
-	defer p.relocMu.Unlock()
 	p.reloc = store
 	p.threshold = threshold
+	p.relocMu.Unlock()
+	// Arm/disarm is the shadow↔enabled transition a status indicator exists
+	// to show, so push it. relocMu is released first because Status() takes
+	// it (and the sink may call straight back in): see publishStatus.
+	p.publishStatus()
 }
 
 // relocationArmed reports the armed store (nil when relocation is off) and
@@ -654,10 +658,32 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 		// segment.)
 		out.Elided = nil
 		out.CompactText = output
+		if out.Tripwire != "" || fullOutputID != "" {
+			p.publishAdmission(AdmissionEvent{
+				ToolName:  toolName,
+				StoreSize: store.Len(),
+				Tripwire:  out.Tripwire != "",
+			})
+		}
 		return out, nil
 	}
 
 	out.CompactText = b.String()
+	tokensSaved := common.EstimateTokenCount(output) - common.EstimateTokenCount(out.CompactText)
+	if tokensSaved < 0 {
+		tokensSaved = 0
+	}
+	elidedSegs := 0
+	for _, e := range out.Elided {
+		elidedSegs += e.Segments
+	}
+	p.publishAdmission(AdmissionEvent{
+		ToolName:       toolName,
+		TokensSaved:    tokensSaved,
+		SegmentsElided: elidedSegs,
+		StoreSize:      store.Len(),
+		Tripwire:       out.Tripwire != "",
+	})
 	return out, nil
 }
 

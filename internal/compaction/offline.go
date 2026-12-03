@@ -123,7 +123,12 @@ var _ Profiler = ScriptedScorer{}
 // Demos and tests only: the scripted scorer's scores do not measure
 // essentiality (see the package-level note).
 func NewOfflinePipeline(opts PipelineOptions) *Pipeline {
-	return newPipelineWithScorer(ScriptedScorer{}, opts.Shadow, opts.MaxSegChars)
+	p := newPipelineWithScorer(ScriptedScorer{}, opts.Shadow, opts.MaxSegChars)
+	// The scripted scorer IS the backend here: report its name so the
+	// status surface can tell an offline demo apart from an unnamed test
+	// pipeline (Status().Backend).
+	p.backendName = OfflineBackendName
+	return p
 }
 
 // offlineBackendDetail is stage 0's opening line in the offline preflight

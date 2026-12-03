@@ -302,6 +302,11 @@ type CompactionReport struct {
 	// elided in that message (the tool-output path's CompactResult.Tripwire
 	// analog, per message). Zero without a gate or when no message tripped.
 	Tripwires int
+	// FrozenPrefix is how many leading history messages were frozen out of
+	// scoring scope at the start of this run (the persisted high-water mark).
+	// It is what makes a "nothing to do" report explain itself: the low-scoring
+	// material may simply be inside the prefix no run is allowed to re-score.
+	FrozenPrefix int
 }
 
 // CompactContext compacts the session history in place (unless
@@ -324,6 +329,10 @@ type CompactionReport struct {
 func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, store ElideStore, opts CompactionOptions) (CompactionReport, error) {
 	var report CompactionReport
 	if scorer == nil {
+		// A wiring bug, reported as an all-zero report: the walk never
+		// started, so there is no scoring scope to report — no frozen
+		// prefix included (computing one would read a history this path
+		// never touches).
 		return report, fmt.Errorf("context compaction: no scorer provided")
 	}
 	// Zero values are production defaults (mirrors Pipeline.EnableRelocation
@@ -380,6 +389,13 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 		return report, fmt.Errorf("compaction: high-water mark %d is beyond the %d-message history: %w", mark, len(s.History), ErrFrozenPrefix)
 	}
 	frozen := max(mark, frozenPrefix(len(s.History), opts.FrozenPercent))
+	// The scoring boundary is report material, not just a loop bound: every
+	// return path from here on (the nil-store return, both mid-walk aborts,
+	// and the clean tail) carries it, so a run that saved nothing can say how
+	// much of history sat outside the scorer's reach. It is recorded here, at
+	// the single place the value is validated and clamped, rather than at
+	// each return.
+	report.FrozenPrefix = frozen
 	// startLen is the history length this walk covers: a completing walk
 	// advances the mark to it (never mid-walk, never in shadow mode).
 	startLen := len(s.History)

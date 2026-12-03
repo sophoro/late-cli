@@ -230,6 +230,8 @@ export OPENAI_MODEL="model-name"
 
 * **Git Worktree 支持：** 可在多个分支上同时运行彼此独立的并行智能体实例，且不会发生上下文串扰。
 
+* **常驻的页脚状态：** 状态栏常驻显示一个 `jev` 状态标签（`compacting…`、`jev ⚠ no backend`、`jev ⚠ fail-open`、`jev ⚠ disarmed`、`shadow·N↩M`、`jev −Nk·M`、`jev ▸P%`、`jev on`），信息栏（状态栏下方由 `/infobar` 切换的第二行）附带对应的详情段，因此实际生效的上下文压缩模式、auth-poison 导致的 fail-open 状态、自动触发器的待命水位、累计节省的 token 与 shadow 决策计数都不再随 toast 一同消失。页脚只渲染推送来的快照，绝不读取 `compaction-shadow.jsonl` 或记录存储（详见[页脚中的压缩状态](./docs/jev-compaction.md#compaction-status-in-the-footer)）。
+
 ---
 
 ## 许可证

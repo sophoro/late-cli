@@ -1871,6 +1871,18 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return clearToastMsg{}
 		})
 
+	case CompactionStatusMsg:
+		// A pushed snapshot replaces the footer's compaction state wholesale.
+		// Nothing is merged or accumulated here — main.go owns the counters,
+		// and adding them up a second time in the TUI is how they would start
+		// to disagree with the runs that produced them. The viewport holds no
+		// part of this (the chip and the info-bar segment are built from
+		// m.Compaction at screen-build time), so there is no updateViewport()
+		// call: the exit path through present() marks the screen dirty and
+		// the next frame repaints the footer.
+		m.Compaction = msg.Facts
+		return m, nil
+
 	case OrchestratorEventMsg:
 		s := m.GetAgentState(msg.Event.OrchestratorID())
 		// restoredToast delivers the recovery toast through the existing

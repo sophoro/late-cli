@@ -178,9 +178,24 @@ func HashTask(task string) string {
 // ShadowLog is a JSONL appender for decision records. Appends are
 // goroutine-safe (mutex) and crash-atomic per line (one Write call on an
 // O_APPEND descriptor, so concurrent late processes interleave whole lines).
+//
+// The tally fields are the session-scoped, O(1) view of what this handle has
+// appended (see SessionTally): maintained inline by Append under the same mu
+// that serializes the writes, so they can never disagree with a successful
+// line, and no new lock is needed.
 type ShadowLog struct {
 	path string
 	mu   sync.Mutex
+
+	// Session tally (guarded by mu, updated only after a successful write).
+	// The maps hold short item ids only, so they stay bounded by the session's
+	// distinct expand/hit targets — never by the log's size.
+	tallyDecisions int
+	tallyElided    int
+	tallyRuns      int
+	tallyTripwires int
+	tallyExpanded  map[string]struct{}
+	tallyHit       map[string]struct{}
 }
 
 // DefaultShadowPath returns the shadow log location:
@@ -217,14 +232,30 @@ func NewShadowLogAt(path string) (*ShadowLog, error) {
 	return &ShadowLog{path: path}, nil
 }
 
-// Path returns the log file path.
-func (l *ShadowLog) Path() string { return l.path }
+// Path returns the log file path. A nil receiver reports "": the whole
+// read-side accessor family (Path, SessionTally) is nil-safe because these are
+// cheap accessors reachable from the UI snapshot path (Pipeline.Status →
+// p.shadow.Path()), where shadow logging may be disabled and the handle nil.
+// A guard here must not depend on the caller remembering to add one.
+// The heavy accessors (Stats, Replay, ReplayTable, FalseNegativeRate,
+// UsageSamples) stay non-nil-safe: they re-read the log and must never be
+// called from a render path at all.
+func (l *ShadowLog) Path() string {
+	if l == nil {
+		return ""
+	}
+	return l.path
+}
 
 // Append writes one shadow-log line. Zero fields are defaulted: a zero TS
 // becomes time.Now() and a decision entry's empty Decision becomes
 // DecisionKeep — outcomes (Type "expand"/"hit") and run summaries carry no
 // decision and are never defaulted. The entry is serialized first so a
 // marshal failure cannot leave a torn line behind.
+//
+// A successful append also updates the session tally (see SessionTally)
+// while the mutex is still held: a failed open or write leaves the counters
+// alone, because nothing reached the log.
 func (l *ShadowLog) Append(e ShadowEntry) error {
 	if e.Decision == "" && e.isDecision() {
 		e.Decision = DecisionKeep
@@ -248,7 +279,46 @@ func (l *ShadowLog) Append(e ShadowEntry) error {
 	if _, err := f.Write(line); err != nil {
 		return fmt.Errorf("compaction: append shadow log %s: %w", l.path, err)
 	}
+	l.tallyLocked(e)
 	return nil
+}
+
+// tallyLocked folds one successfully written entry into the session tally.
+// Callers hold l.mu (the same mutex that serialized the write, so the
+// counters and the file advance together and no reader sees a tally entry for
+// a line that is not on disk).
+//
+// Classification reuses the very predicates Stats applies when it re-reads
+// the file — isElideDecision for the decision counters (kind=retrieve
+// decisions excluded, exactly as there), distinct ItemID for the outcome
+// counters — so SessionTally() and Stats() agree by construction on the
+// entries this handle wrote.
+func (l *ShadowLog) tallyLocked(e ShadowEntry) {
+	switch {
+	case e.isElideDecision():
+		// Elide decisions only, matching Stats: retrieve decisions (Step 17)
+		// carry a relevance score and are not counted here. An entry with no
+		// recorded threshold can never count as elided — an unknown floor
+		// vouches for nothing.
+		l.tallyDecisions++
+		if e.Threshold > 0 && e.Score < e.Threshold {
+			l.tallyElided++
+		}
+	case e.Type == EntryTypeExpand && e.ItemID != "":
+		if l.tallyExpanded == nil {
+			l.tallyExpanded = make(map[string]struct{})
+		}
+		l.tallyExpanded[e.ItemID] = struct{}{}
+	case e.Type == EntryTypeHit && e.ItemID != "":
+		if l.tallyHit == nil {
+			l.tallyHit = make(map[string]struct{})
+		}
+		l.tallyHit[e.ItemID] = struct{}{}
+	case e.Type == EntryTypeHistoryRun:
+		l.tallyRuns++
+	case e.Type == EntryTypeTripwire:
+		l.tallyTripwires++
+	}
 }
 
 // AppendRun writes one history-compaction run summary line (Type
@@ -420,6 +490,51 @@ func (l *ShadowLog) Stats() (Stats, error) {
 	st.Expands = len(expanded)
 	st.Hits = len(hit)
 	return st, nil
+}
+
+// ShadowTally is the O(1) view of what has been appended to a shadow log
+// through one ShadowLog handle since it was opened.
+type ShadowTally struct {
+	// Decisions is the number of per-segment elide decisions appended (the
+	// same population Stats.Decisions counts).
+	Decisions int
+	// ElidedDecisions is how many of those were recorded strictly below the
+	// threshold recorded with them — elided when relocation is armed,
+	// "would have been" in shadow mode.
+	ElidedDecisions int
+	// Runs counts appended history-run summaries.
+	Runs int
+	// Tripwires counts appended gate-tripwire overrides.
+	Tripwires int
+	// Expands is the number of DISTINCT item ids with an expand outcome.
+	Expands int
+	// Hits is the number of DISTINCT item ids with a hit outcome.
+	Hits int
+}
+
+// SessionTally returns the session-scoped tally. It never reads the log file:
+// the counters are maintained by Append, so this is safe to call from a UI
+// render path (unlike Stats, Replay, FalseNegativeRate, ReplayTable and
+// UsageSamples, each of which re-reads and JSON-decodes the WHOLE log while
+// holding the log mutex, and must never be called from a render path).
+//
+// It counts only what THIS process appended through THIS handle — since
+// launch. A log with pre-existing content reports a zero tally until new
+// appends arrive; for the on-disk lifetime view use Stats().
+func (l *ShadowLog) SessionTally() ShadowTally {
+	if l == nil {
+		return ShadowTally{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return ShadowTally{
+		Decisions:       l.tallyDecisions,
+		ElidedDecisions: l.tallyElided,
+		Runs:            l.tallyRuns,
+		Tripwires:       l.tallyTripwires,
+		Expands:         len(l.tallyExpanded),
+		Hits:            len(l.tallyHit),
+	}
 }
 
 // FalseNegativeRate reports the share of elided segments the agent later had

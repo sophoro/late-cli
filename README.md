@@ -61,6 +61,21 @@ One binary. Zero configuration. If `llama-server` is already running, Late finds
 
 📖 [**Read the Quickstart Guide**](./docs/quickstart.md) for setup details on persistent settings, fully autonomous containerized workflows, MCP and Skills setup, Git worktrees, keybindings, and more.
 
+📖 [**Read the JEV Compaction Quick Start**](./docs/jev-compaction.md#part-1-quick-start) to configure a scoring backend, calibrate thresholds from shadow traffic, and enable context compaction (including `late-podman` workflows).
+
+
+## JEV Compaction (Deviation from Upstream)
+
+This repository forks upstream [`mlhher/late-cli`](https://github.com/mlhher/late-cli) and diverges from it by integrating **JEV Compaction**—initially inspired by [`Emasoft/late-cli` `feat/jev-compaction`](https://github.com/Emasoft/late-cli/tree/feat/jev-compaction) and ported from [`jev-compaction`](https://github.com/Waxmell114514/jev-compaction) (MIT)—to complement Late's subagent isolation with cache-preserving, lossless context compaction:
+
+* **Selective relocation without breaking prompt caches:** Segments and scores oversized tool results (`> 4000` bytes and `>= 400` estimated tokens) and post-prefix conversation history, relocating low-value runs into a persistent content-addressed store (`compaction-store.jsonl`) behind `[[elided id=r:...]]` pointers while keeping the frozen prefix byte-identical.
+* **Lossless recovery & proactive retrieval:** Registers `expand` (byte-exact reconstruction) and `recall` (BM25 + scorer-reranked search) tools in `enabled` mode, tracks action-derived supersession (`superseded`/`stale` warnings), and supports optional ephemeral per-turn retrieval (`compaction-retrieval`).
+* **Staged rollout & empirical calibration:** Defaults to observation-only `shadow` mode (no context mutation) until you opt into `enabled` mode, with offline `-replay-shadow` analysis, `-calibrate-compaction` empirical per-tool/per-kind threshold fitting, and 5-dimension profiling with prompt-injection quarantine (`compaction-profile`).
+* **Flexible scoring backends & `late-podman` support:** Works with hosted System One (`typesafe` / `openrouter`), the bundled local OpenAI-compatible [`tools/jev-gateway`](./tools/jev-gateway/README.md) shim (`JEV_API=gateway`), or `"compaction-backend": "offline"` for non-production demos, and persists container shadow logs and record stores inside `late-podman`'s `late-podman-sessions` volume.
+* **Persistent footer status:** The status bar carries a `jev` chip (`compacting…`, `jev ⚠ no backend`, `jev ⚠ fail-open`, `jev ⚠ disarmed`, `shadow·N↩M`, `jev −Nk·M`, `jev ▸P%`, `jev on`) and the info bar (the second row under the status bar) a matching detail segment, so the live mode, auth-poison fail-open state, auto-trigger arm, tokens saved and shadow decision count no longer expire with a toast. The footer renders pushed snapshots only and never reads `compaction-shadow.jsonl` or the record store ([Compaction Status in the Footer](./docs/jev-compaction.md#compaction-status-in-the-footer)).
+
+👉 **Start here:** Follow the step-by-step [**JEV Compaction Quick Start**](./docs/jev-compaction.md#part-1-quick-start) to wire a backend, collect shadow scores, switch to `enabled` mode, and calibrate empirical thresholds (or read the full theory and implementation guide in [docs/jev-compaction.md](./docs/jev-compaction.md)).
+
 
 ## The Architectural Bottleneck
 
@@ -212,7 +227,7 @@ export OPENAI_MODEL="model-name"
 * **Offline Demo & Shadow Replay Tooling:** `-replay-shadow=0.10,0.35` re-decides the shadow log at your own thresholds (kept/relocated/tokens-saved table + false-negative rate, no scorer round trips), and `compaction-backend: "offline"` runs the whole compaction flow — including `-check-compaction` — against a deterministic local scripted scorer with no API key and no network. Demo/tests only, never a production default (see the Quickstart).
 * **Git Worktree Support:** Run independent, parallel agent instances across multiple branches simultaneously with zero context bleeding.
 
-The context-compaction feature set is a Go port of [jev-compaction](https://github.com/Waxmell114514/jev-compaction) (MIT); the port follows that repo's staged `shadow` → `enabled` rollout, so scoring starts out as pure observation and only ever elides once you explicitly opt into `enabled` mode. **This fork centralizes its compaction configuration and operations — default backend (OpenRouter alpha), the local `jev-gateway` shim and its deployment lessons, and the shadow-log workflow — in [docs/jev-compaction.md](docs/jev-compaction.md).**
+The context-compaction feature set is a fork deviation ported from [jev-compaction](https://github.com/Waxmell114514/jev-compaction) (MIT); it follows a staged `shadow` → `enabled` → `calibrate` rollout, so scoring starts out as pure observation and only ever elides once you explicitly opt into `enabled` mode. **Follow the [JEV Compaction Quick Start](docs/jev-compaction.md#part-1-quick-start) to enable and calibrate it, or see [docs/jev-compaction.md](docs/jev-compaction.md) for the full theory, configuration, local `jev-gateway` shim, and `late-podman` workflow.**
 
 ---
 

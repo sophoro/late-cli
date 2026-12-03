@@ -771,6 +771,31 @@ func (m *Model) statusBarView() string {
 	}
 
 	rightSection := strings.Join(rightItems, "  ")
+
+	// The JEV chip reads best left of the context bar (its ▸ percent is the
+	// context usage the auto-trigger fires on), and it is the segment that
+	// yields when the row is tight: drop the chip, never the context bar or
+	// the centre status. statusBarView has no final ansi.Truncate, so an
+	// over-long right section would WRAP the row — this fit check is what
+	// keeps that from happening. It runs before withWorkerTokens so the
+	// workers chip stays the first thing dropped on a crowded row.
+	//
+	// avail is usableW's expression (computed below, out of scope here): the
+	// same clamp of w to the bar's inner width, so the two fit checks can
+	// never disagree by a column.
+	if chip := m.compactionChip(); chip != "" && w >= compactionChipMinWidth {
+		const chipMinGap = 2
+		avail := max(w-2, 1)
+		room := avail - lipgloss.Width(leftSection) - lipgloss.Width(rightSection) - chipMinGap
+		if rightSection != "" {
+			room -= 2 // the "  " join the section is assembled with
+		}
+		if lipgloss.Width(chip) <= room {
+			rightItems = append([]string{chip}, rightItems...)
+			rightSection = strings.Join(rightItems, "  ")
+		}
+	}
+
 	rightSection = m.withWorkerTokens(rightSection, lipgloss.Width(leftSection), max(w-2, 1))
 
 	// Layout spacing

@@ -1062,6 +1062,43 @@ func main() {
 		model.CommandHandler = pluginManager.HandleCommand
 	}
 
+	// Compaction facts: the one authoritative copy of the numbers the footer's
+	// jev chip renders (tui.CompactionFacts). cmd/late owns them outright —
+	// internal/tui never accumulates and never calls into internal/compaction
+	// (whose cheap-looking accessors decode whole files under a mutex), so
+	// every value the bar shows is pushed from here: the seed below, the
+	// pipeline status sink, the shadow tally tick, and the shared history
+	// runner's wrapper.
+	//
+	// compactionPush is the same local-var indirection diagSink uses (declared
+	// just below, assigned once the program exists): the runner, the seed and
+	// the wrappers are wired long before tea.NewProgram is called, so p.Send
+	// cannot be captured where those closures are built — only assigned later
+	// and read through this variable when they fire. The write is ordered
+	// before every goroutine that can read it (the TUI loop, the bootstrap
+	// goroutine, the startup probe), exactly like diagSink's.
+	var compactionPush func(tui.CompactionFacts)
+	// compactionFactsMu guards the facts value alone. Runs finish on executor
+	// or TUI goroutines, the pipeline's status sink fires on whichever
+	// goroutine tripped it, and the shadow tick has its own, so the value
+	// needs a lock even though its only consumer (the TUI) is single-celled.
+	var compactionFactsMu sync.Mutex
+	var compactionFacts tui.CompactionFacts
+	// pushCompaction applies mut, snapshots the WHOLE value under the lock,
+	// and delivers the copy AFTER releasing it: the real sink re-enters the
+	// program through p.Send, and holding a lock across a UI send is how a
+	// push triggered from inside another push self-deadlocks (the pipeline's
+	// own publishStatus discipline, mirrored here).
+	pushCompaction := func(mut func(*tui.CompactionFacts)) {
+		compactionFactsMu.Lock()
+		mut(&compactionFacts)
+		snapshot := compactionFacts
+		compactionFactsMu.Unlock()
+		if compactionPush != nil {
+			compactionPush(snapshot)
+		}
+	}
+
 	// History compaction for /jev-compact-context + the auto-trigger: the
 	// session's CompactContext shares the pipeline's scoring client and its
 	// elide-id space (the same store the expand tool reads). Shadow mode
@@ -1076,7 +1113,16 @@ func main() {
 		}
 		historyRunner := historyCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
 			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate)
-		model.Compactor = historyRunner
+		// ONE wrapper around the ONE shared runner, and it is the wrapper —
+		// not the inner runner — that every caller gets: the manual
+		// /jev-compact-context command and the auto-trigger through
+		// model.Compactor, the context guard through the SetContextCompactor
+		// below. That is what makes the since-launch counters exact: three
+		// triggers, one accumulation site, no double counting and no trigger
+		// counted twice. Accumulating inside historyCompactionRunner instead
+		// would tie the totals to however many closures happen to wrap it.
+		compactedRunner := countCompactionRun(historyRunner, compactionStore, pushCompaction)
+		model.Compactor = compactedRunner
 		// Upstream's context-exhaustion safeguard (internal/executor/
 		// context_guard.go) expects the compaction port to install its
 		// history runner here so the executor can compact-and-retry once
@@ -1087,8 +1133,13 @@ func main() {
 		// guidance instead of retry-storming. This is the token-level
 		// companion of the byte-level 413 one-shot below (which only fires
 		// for a bare 413 whose body does not name the limit).
+		//
+		// It installs the WRAPPED runner on purpose: a guard-driven
+		// compaction rewrites the same history and spends the same scoring
+		// requests as a manual one, and a footer that stayed silent through
+		// it would understate what compaction did to this session.
 		executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
-			report, err := historyRunner(ctx)
+			report, err := compactedRunner(ctx)
 			return toExecutorCompactionReport(report), err
 		})
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
@@ -1104,6 +1155,19 @@ func main() {
 		// startup race is closed by construction, not by synchronization.
 		model.CompactionApplies = compactionMode == appconfig.CompactionModeEnabled
 	}
+
+	// Seed the footer facts from values that are FINAL at this point — above
+	// all compactionMode (including any enabled->shadow fallback), the store
+	// size, and the pipeline's initial Status() — and copy them directly onto
+	// model.Compaction before tea.NewProgram(model, ...) takes model by value.
+	// That gives frame 1 the exact initial state (including "no backend" or
+	// "offline") without a synchronous p.Send before p.Run().
+	seedBackend := ""
+	if compactionBackend != nil {
+		seedBackend = compactionBackend.Backend.Name
+	}
+	compactionFacts = seedCompactionFacts(compactionMode, seedBackend, compactionThreshold, compactionStore, compactionPipeline)
+	model.Compaction = compactionFacts
 
 	// Retrieval hooks (Step 17): BaseOrchestrator runs the hook at every
 	// turn start — right before that turn's stream request — so each agent
@@ -1235,8 +1299,69 @@ func main() {
 	// scoring call after a key is revoked) and must not paint raw stderr
 	// over the alt-screen either.
 	diagSink = diag
+	// Same indirection, same reason, for the compaction facts: the runner
+	// wrapper was built before p existed (see pushCompaction above) and reads
+	// compactionPush only when a run or background transition fires. Assigning
+	// it HERE — before the shadow tally tick, TUI integration goroutine, and
+	// startup probe — ensures every live transition reaches p.Run().
+	//
+	// Initial facts (including compactionPipeline.Status()) were already seeded
+	// onto model.Compaction before tea.NewProgram; never call pushCompaction /
+	// p.Send synchronously on main() before p.Run(), because Bubble Tea's
+	// message channel is unbuffered and blocks until p.Run() starts draining it.
+	compactionPush = func(f tui.CompactionFacts) {
+		p.Send(tui.CompactionStatusMsg{Facts: f})
+	}
 	if compactionPipeline != nil {
 		compactionPipeline.SetWarningSink(diag)
+		// Live compaction state (auth-poison, relocation armed, backend down)
+		// arrives as facts, never as a render-time Status() call: the sink
+		// fires on a transition, on the goroutine that caused it, with no
+		// pipeline lock held — which is exactly why the push here must not
+		// hold compactionFactsMu across p.Send either (pushCompaction's
+		// contract).
+		compactionPipeline.SetStatusSink(func(st compaction.PipelineStatus) {
+			pushCompaction(func(f *tui.CompactionFacts) { applyPipelineStatus(f, st, compactionThreshold) })
+		})
+		compactionPipeline.SetAdmissionSink(func(ev compaction.AdmissionEvent) {
+			pushCompaction(func(f *tui.CompactionFacts) { applyAdmissionEvent(f, ev) })
+		})
+	}
+	// Shadow tally tick: in shadow mode the decision counters move without
+	// any run (every scored tool output appends), and SessionTally is the
+	// O(1) in-memory view, so a 2s poll is the cheapest way to keep the
+	// chip's "shadow·N" honest. It runs ONLY in shadow mode: in enabled mode
+	// nothing moves between runs, so a tick would be an idle wakeup bought for
+	// nothing. It is equally inert when the shadow log could not be opened
+	// (nil) — there is then nothing to count.
+	//
+	// Lifetime is the program's: shadowTickDone closes when main returns —
+	// i.e. after p.Run() has returned — so no goroutine outlives the TUI and
+	// no ticker keeps firing once the alt-screen is gone (p.Send would be a
+	// no-op by then anyway; the close is what stops the loop). Nothing here
+	// writes stderr: the alt-screen owns the terminal, which is why diag
+	// exists.
+	if compactionShadowLog != nil && compactionMode == appconfig.CompactionModeShadow {
+		shadowTickDone := make(chan struct{})
+		defer close(shadowTickDone)
+		go func() {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-shadowTickDone:
+					return
+				case <-ticker.C:
+					tally := compactionShadowLog.SessionTally()
+					pushCompaction(func(f *tui.CompactionFacts) {
+						f.Decisions = tally.Decisions
+						f.ElidedDecisions = tally.ElidedDecisions
+						f.Expands = tally.Expands
+						f.Hits = tally.Hits
+					})
+				}
+			}
+		}()
 	}
 
 	// toolSync serializes plugin/MCP tool-registry refreshes triggered by
@@ -1647,11 +1772,140 @@ func runCalibrate(samplesPath string, maxLoss float64, minUsed int, showCurve bo
 // nothing, and a guard that lost the flag would spend a retry round
 // re-sending the identical over-limit request. Kept as a named function so
 // the seam test (compaction_seam_test.go) pins the mapping directly.
+//
+// The map is deliberately still three fields after the session report grew
+// FrozenPrefix: the guard's only decision is "did the conversation shrink",
+// and a frozen-prefix count cannot answer it — the port type carries no such
+// field, and inventing one there would put display state inside a recovery
+// contract. FrozenPrefix reaches the footer through countCompactionRun below,
+// which reads the session report directly. When a new session field IS guard
+// material, add it to executor.CompactionReport and to this map together;
+// compaction_seam_test.go pins the three that exist.
 func toExecutorCompactionReport(r session.CompactionReport) executor.CompactionReport {
 	return executor.CompactionReport{
 		TokensSaved:       r.TokensSaved,
 		MessagesCompacted: r.MessagesCompacted,
 		ShadowOnly:        r.ShadowOnly,
+	}
+}
+
+// countCompactionRun wraps the ONE shared history-compaction runner so the
+// footer's since-launch counters accumulate exactly once per run: the manual
+// /jev-compact-context command, the auto-trigger and the executor's context
+// guard are all handed THIS wrapper, so there is one accumulation site for
+// three triggers — which is the only reason the numbers cannot double-count
+// or miss a run (see the wiring above model.Compactor).
+//
+// Error-neutral by contract: the inner (report, err) is returned untouched,
+// and a facts update can never fail a compaction — a display number is not
+// worth losing the run the user asked for, and the executor guard's
+// retry/recovery decision must see exactly what the walk reported.
+//
+// A shadow run counts as a Run but adds no savings: its TokensSaved is a
+// would-save number, and adding would-be frees to "saved" is precisely the
+// lie the chip exists to prevent. StoreSize is read from the live store
+// instead of accumulated: the store is the truth about what is retrievable —
+// content-addressed puts collapse duplicates, and its records outlive /new,
+// which resets history but not the store. FrozenPrefix only ever moves on an
+// applied run (a shadow walk advances no high-water mark), so it is
+// overwritten, not added.
+func countCompactionRun(inner tui.CompactionRunner, store *compaction.Store, push func(mut func(*tui.CompactionFacts))) tui.CompactionRunner {
+	return func(ctx context.Context) (session.CompactionReport, error) {
+		report, err := inner(ctx)
+		push(func(f *tui.CompactionFacts) {
+			f.Runs++
+			if !report.ShadowOnly {
+				f.TokensSaved += report.TokensSaved
+				f.SegmentsElided += report.SegmentsElided
+				f.StoreSize = store.Len()
+				f.FrozenPrefix = report.FrozenPrefix
+			}
+			// A tripwire is a veto the gate exercised even when it kept
+			// everything: the count is the evidence that the scorer was
+			// distrusted, so it accumulates in both modes.
+			f.Tripwires += report.Tripwires
+			f.LastRun = time.Now()
+			f.LastErr = ""
+			if err != nil {
+				f.LastErr = err.Error()
+			}
+		})
+		return report, err
+	}
+}
+
+// applyPipelineStatus maps the pipeline's live compaction state onto the
+// footer facts. It is a function, not inline sink code, because it runs
+// twice: on every transition the pipeline reports AND once right after the
+// sink is installed — a poison applied before the sink existed (the startup
+// probe) emits no transition of its own, so without that first push the bar
+// would advertise a fail-open session as healthy until the session ended.
+//
+// displayThreshold exists because PipelineStatus.Threshold is the ARMED
+// relocation threshold and reports 0 for a pipeline that was never armed —
+// every pure shadow session — while the info bar must still show the floor
+// the user actually configured (main's own resolved compactionThreshold).
+func applyPipelineStatus(f *tui.CompactionFacts, st compaction.PipelineStatus, displayThreshold float64) {
+	// An unnamed scorer (a pipeline built straight from a scorer, tests)
+	// must not erase the name the backend resolution already established.
+	if st.Backend != "" {
+		f.Backend = st.Backend
+	}
+	f.Degraded = st.AuthDisabled || st.BackendDown
+	switch {
+	case st.AuthDisabled:
+		// The one-shot poison toast expires; this line does not.
+		f.Reason = st.AuthReason
+	case st.BackendDown:
+		f.Reason = "backend unavailable"
+	default:
+		f.Reason = ""
+	}
+	if st.Threshold > 0 {
+		f.Threshold = st.Threshold
+	} else {
+		f.Threshold = displayThreshold
+	}
+}
+
+// seedCompactionFacts builds the initial CompactionFacts snapshot before
+// tea.NewProgram starts so the TUI renders the right compaction state on
+// frame 1 without a synchronous p.Send before p.Run().
+func seedCompactionFacts(mode, resolvedBackendName string, threshold float64, store *compaction.Store, pipeline *compaction.Pipeline) tui.CompactionFacts {
+	if mode == "" || mode == appconfig.CompactionModeOff {
+		return tui.CompactionFacts{}
+	}
+	if pipeline == nil {
+		return tui.CompactionFacts{Mode: mode}
+	}
+	f := tui.CompactionFacts{
+		Mode:      mode,
+		Backend:   resolvedBackendName,
+		Threshold: threshold,
+	}
+	if store != nil {
+		f.StoreSize = store.Len()
+	}
+	applyPipelineStatus(&f, pipeline.Status(), threshold)
+	return f
+}
+
+// applyAdmissionEvent folds one live tool-result admission pass (from the root
+// agent or any subagent) into the footer facts so the status chip ("jev −Nk·M")
+// and info bar reflect tool-output compaction immediately without waiting for
+// a full-history compaction run.
+func applyAdmissionEvent(f *tui.CompactionFacts, ev compaction.AdmissionEvent) {
+	if ev.TokensSaved > 0 {
+		f.TokensSaved += ev.TokensSaved
+	}
+	if ev.SegmentsElided > 0 {
+		f.SegmentsElided += ev.SegmentsElided
+	}
+	if ev.StoreSize > 0 {
+		f.StoreSize = ev.StoreSize
+	}
+	if ev.Tripwire {
+		f.Tripwires++
 	}
 }
 

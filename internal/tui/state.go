@@ -256,6 +256,17 @@ type Model struct {
 	// tests set it directly.
 	CompactionApplies bool
 
+	// Compaction is the display-only snapshot of compaction state the footer
+	// renders (see CompactionFacts): mode and backend, whether scoring is
+	// degraded, and the since-launch counters. It is written only by the
+	// Update goroutine, on the CompactionStatusMsg case, so the render path
+	// reads it without a lock.
+	//
+	// It does NOT drive behaviour: CompactionApplies above stays authoritative
+	// for the 413 payload-recovery gate. The two cannot drift — main.go
+	// derives both from the same resolved-mode local.
+	Compaction CompactionFacts
+
 	// Info bar (toggled via /infobar, persisted as config show-info-bar).
 	// A view-level setting, not per-agent. PermissionMode is the resolved
 	// config.PermissionMode* value, set once from cmd/late/main.go. turn
@@ -560,6 +571,19 @@ type BootstrapStatusMsg struct {
 type DiagnosticMsg struct {
 	Text string
 }
+
+// CompactionStatusMsg pushes an immutable snapshot of live JEV compaction
+// state into the TUI update loop. It is sent by cmd/late/main.go — the sole
+// owner of the counters — after every history run (all three triggers, the
+// manual command, the auto-trigger and the executor's context guard, pass
+// through the one shared runner), when the pipeline's auth/backend state
+// changes, and on the shadow-tally tick.
+//
+// The direction is deliberate: the view never calls into the compaction
+// package and never reads disk (its log and store accessors decode whole
+// files under their own mutexes), it renders m.Compaction verbatim. State the
+// TUI cannot afford to compute is state someone has to hand it.
+type CompactionStatusMsg struct{ Facts CompactionFacts }
 
 // FindOrchestrator recursively searches for an orchestrator by ID.
 func (m *Model) FindOrchestrator(id string) common.Orchestrator {

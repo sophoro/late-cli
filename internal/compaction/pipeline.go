@@ -41,6 +41,12 @@ type Pipeline struct {
 	maxSegChars int
 	// now is the clock for shadow-log timestamps; a var solely for tests.
 	now func() time.Time
+	// backendName is the resolved backend's stable name ("typesafe",
+	// "openrouter", "gateway") or OfflineBackendName, set by the two named
+	// constructors. Written once at construction and read only by Status, so
+	// it needs no lock; pipelines built straight from a scorer (tests, the
+	// preflight) have no name and report "".
+	backendName string
 
 	// Relocation state (stage 2). relocMu guards the armed store, the
 	// elision threshold, and the gate configuration: one pipeline is shared
@@ -75,6 +81,18 @@ type Pipeline struct {
 	// write painting over the alt-screen. nil (the default, and every
 	// headless/CLI flow) keeps the warnTo behavior.
 	warnFn func(msg string)
+
+	// Status sink: statusFn receives an immutable PipelineStatus snapshot
+	// whenever live compaction state changes (auth-poison, relocation
+	// armed, gate applied) so the TUI can render it without ever calling
+	// into the scoring path. statusMu guards ONLY statusFn — the snapshot
+	// itself is read through the existing accessors — so there is no lock
+	// ordering between the sink and authMu/relocMu to get wrong. The
+	// invariant (see publishStatus): statusFn is copied under statusMu and
+	// always invoked with NO lock held.
+	statusMu sync.Mutex
+	statusFn func(PipelineStatus)
+	admitFn  func(AdmissionEvent)
 
 	// profileWarned guards the one-time warning for "the gate asked for
 	// profiling but this scorer cannot profile" (a keep-only fallback).
@@ -113,7 +131,12 @@ func NewPipeline(backend ResolvedBackend, apiKey string, shadow *ShadowLog, opts
 	if opts.HTTPClient != nil {
 		c.http = opts.HTTPClient
 	}
-	return newPipelineWithScorer(c, shadow, opts.MaxSegChars)
+	p := newPipelineWithScorer(c, shadow, opts.MaxSegChars)
+	// The resolved name is what the status bar shows ("typesafe",
+	// "openrouter", "gateway"); ResolveBackend always fills it in, and the
+	// chip treats "" as "no named backend" rather than guessing.
+	p.backendName = backend.Backend.Name
+	return p
 }
 
 // newPipelineWithScorer is the shared constructor: one Scorer behind a
@@ -137,8 +160,9 @@ func (p *Pipeline) noteAuthFailure(reason string) {
 		return
 	}
 	p.authMu.Lock()
-	defer p.authMu.Unlock()
 	if p.authDead {
+		// Already poisoned: no second warning, no second status push.
+		p.authMu.Unlock()
 		return
 	}
 	p.authDead = true
@@ -157,6 +181,12 @@ func (p *Pipeline) noteAuthFailure(reason string) {
 		// best-effort, never fails the pipeline.
 		common.LogErrorf("compaction", "scoring disabled for this session (auth): %v", reason)
 	}
+	p.authMu.Unlock()
+	// The warning is one-shot; the STATE is permanent. Push it after the
+	// transition into poison so a status bar can show "fail-open" for the
+	// rest of the session instead of letting the toast expire unnoticed
+	// (publishStatus calls with NO lock held — see its contract).
+	p.publishStatus()
 }
 
 // SetWarningSink installs fn as the live-console surface for the pipeline's
@@ -214,6 +244,146 @@ func (p *Pipeline) noteProfileUnavailable() {
 		fmt.Fprint(warnTo, msg)
 	}
 	common.LogErrorf("compaction", "profile gate on but scorer implements no Profiler; keep-only fallback")
+}
+
+// PipelineStatus is an immutable snapshot of the pipeline's live compaction
+// state, built for the TUI status bar. It carries no locks and no pointers.
+//
+// Like the shadow log's SessionTally it is O(1) and safe from a render path
+// in the sense of doing no I/O — but it DOES take the pipeline's short-lived
+// state mutexes, so a 60 fps view should render a copy pushed to it (via
+// SetStatusSink), not call this every frame.
+type PipelineStatus struct {
+	// Backend is the resolved backend name; "" when the scorer has no name
+	// (a pipeline built straight from a scorer, e.g. in tests).
+	Backend string
+	// RelocationArmed is stage 2's armed state (EnableRelocation with a
+	// non-nil store): true means elision is live, false means shadow-only.
+	RelocationArmed bool
+	// Threshold is the score floor in force — the relocation threshold,
+	// 0 while relocation was never armed.
+	Threshold float64
+	// AuthDisabled is the auth-poison verdict: scoring is off for the rest
+	// of the session, so compaction silently fails open.
+	AuthDisabled bool
+	// AuthReason is the rejection recorded with the poison, "" unless
+	// AuthDisabled.
+	AuthReason string
+	// BackendDown reports that the decision client tripped its unavailable
+	// flag (an auth rejection seen on a direct scoring call). A scorer that
+	// is not a *DecisionClient — the offline ScriptedScorer — cannot go
+	// down and reports false.
+	BackendDown bool
+	// ShadowPath is the shadow log's path; "" when shadow logging is
+	// disabled.
+	ShadowPath string
+}
+
+// Status snapshots the pipeline's live compaction state. It reads only
+// through the accessors that already own the state's locks (authDisabled,
+// relocationArmed), plus the immutable backendName, the shadow log's path,
+// and the decision client's atomic unavailable flag — so it is safe to call
+// concurrently with scoring, and never blocks on the network. A nil pipeline
+// reports the zero status.
+func (p *Pipeline) Status() PipelineStatus {
+	if p == nil {
+		return PipelineStatus{}
+	}
+	dead, reason := p.authDisabled()
+	store, threshold := p.relocationArmed()
+	st := PipelineStatus{
+		Backend:         p.backendName,
+		RelocationArmed: store != nil,
+		Threshold:       threshold,
+		AuthDisabled:    dead,
+		AuthReason:      reason,
+	}
+	if dc, ok := p.client.(*DecisionClient); ok {
+		st.BackendDown = dc.Unavailable()
+	}
+	if p.shadow != nil {
+		st.ShadowPath = p.shadow.Path()
+	}
+	return st
+}
+
+// SetStatusSink installs fn to receive a PipelineStatus snapshot whenever
+// live compaction state changes, and nil removes it. The sink is called on
+// the goroutine that changed the state (a scoring call, an EnableRelocation,
+// a gate apply), always with no pipeline lock held — see publishStatus — so
+// a sink may call back into Status or Send a UI message freely.
+//
+// Installing a sink does NOT emit: a poison applied before the sink existed
+// (the startup auth probe) would otherwise be missed exactly as the
+// one-time warning is, so callers push the current Status() themselves right
+// after wiring.
+func (p *Pipeline) SetStatusSink(fn func(PipelineStatus)) {
+	if p == nil {
+		return
+	}
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	p.statusFn = fn
+}
+
+// publishStatus pushes a fresh snapshot to the installed status sink, if any.
+//
+// LOCK DISCIPLINE (the noteProfileUnavailable precedent, and load-bearing):
+// the snapshot is built first, fn is copied under statusMu, and fn is called
+// AFTER unlocking. Never call a sink while holding statusMu, authMu or
+// relocMu — the real sink (main.go's TUI push) calls back into Status and
+// into p.Send, so emitting under a lock self-deadlocks. Emission is
+// best-effort: it cannot change a caller's error path or return values.
+func (p *Pipeline) publishStatus() {
+	if p == nil {
+		return
+	}
+	st := p.Status()
+	p.statusMu.Lock()
+	fn := p.statusFn
+	p.statusMu.Unlock()
+	if fn != nil {
+		fn(st)
+	}
+}
+
+// AdmissionEvent summarizes one completed tool-result admission pass
+// (CompactToolOutput) when relocation was armed and something changed
+// (segments elided, a whole-output record stored, or the max-elide tripwire
+// fired). It carries only O(1) counts so a UI sink can update live footer
+// stats for both the root agent and every subagent without touching disk.
+type AdmissionEvent struct {
+	ToolName       string
+	TokensSaved    int  // net tokens saved (before - after), clamped at >= 0
+	SegmentsElided int  // source segments relocated into pointers
+	StoreSize      int  // live Store.Len() after admission
+	Tripwire       bool // true when MaxElideFraction vetoed score-based elisions
+}
+
+// SetAdmissionSink installs fn to receive an AdmissionEvent after an armed
+// CompactToolOutput pass changes store/savings/tripwire state, and nil
+// removes it. The sink is always called with no pipeline lock held.
+func (p *Pipeline) SetAdmissionSink(fn func(AdmissionEvent)) {
+	if p == nil {
+		return
+	}
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	p.admitFn = fn
+}
+
+// publishAdmission delivers ev to the installed admission sink, if any,
+// always after releasing statusMu.
+func (p *Pipeline) publishAdmission(ev AdmissionEvent) {
+	if p == nil {
+		return
+	}
+	p.statusMu.Lock()
+	fn := p.admitFn
+	p.statusMu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
 
 // HistoryScorer exposes the pipeline's scorer as the scorer for full-history

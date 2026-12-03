@@ -373,12 +373,18 @@ func (p *Pipeline) ApplyGateConfig(cfg GateConfig) {
 	}
 	g := cfg.clamped()
 	p.relocMu.Lock()
-	defer p.relocMu.Unlock()
 	p.gate = g
 	p.gateSet = true
 	if g.KeepThreshold > 0 {
 		p.threshold = g.KeepThreshold
 	}
+	p.relocMu.Unlock()
+	// The threshold in force just changed (and possibly the mode's elision
+	// behaviour): push the new snapshot so a status bar shows what is
+	// actually applied. Unlocking first is required, not stylistic —
+	// Status takes relocMu, and the sink may call back in
+	// (publishStatus calls with no lock held).
+	p.publishStatus()
 }
 
 // logTripwire records one tripwire entry in the shadow log: the scorer

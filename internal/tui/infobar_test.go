@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -515,5 +516,241 @@ func TestInfoBarCommandListed(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("/infobar missing from AvailableCommands")
+	}
+}
+
+// --- compaction detail segment -------------------------------------------
+//
+// The segment carries what the session's context compaction has done (mode,
+// backend, savings, store) or is only looking at (shadow). It is dropped
+// whole like every other optional piece: the model name and the approval mode
+// are the row's identity and never yield to it.
+
+// infoBarDropModel is an info bar with every segment live at once: host,
+// model, approval, todos, a running subagent and a running turn — and, once
+// the caller pushes facts, the compaction detail.
+func infoBarDropModel(t *testing.T) Model {
+	t.Helper()
+	t.Setenv("OPENAI_BASE_URL", "http://h.test:1")
+	m := NewModel(&mockOrchestrator{}, nil, &config.Config{})
+	m.ShowInfoBar = true
+	m.ModelName = "model-x"
+	m.PermissionMode = config.PermissionModeAskForUserApproval
+	m.GetAgentState("coder-subagent-1").State = StateStreaming
+	m.GetAgentState(m.Focused.ID()).State = StateThinking
+	m.turn.observe(true, time.Now().Add(-90*time.Second))
+	return m
+}
+
+// infoBarDropOrder narrows the bar from widest to narrowest and returns the
+// segments in the order they first disappear (each listed once).
+func infoBarDropOrder(m *Model, widest, narrowest int) []string {
+	keys := []string{"host", "turn", "todos", "subagents", "compaction", "approval", "model"}
+	seen := map[string]bool{}
+	dropped := map[string]bool{}
+	var order []string
+	for w := widest; w >= narrowest; w-- {
+		m.Width = w
+		plain := ansi.Strip(m.infoBarView())
+		now := map[string]bool{
+			"host":       strings.Contains(plain, "h.test:1"),
+			"turn":       strings.Contains(plain, "turn "),
+			"todos":      strings.Contains(plain, "todos"),
+			"subagents":  strings.Contains(plain, "subagents"),
+			"compaction": strings.Contains(plain, "jev"),
+			"approval":   strings.Contains(plain, "approval"),
+			"model":      strings.Contains(plain, "model-x"),
+		}
+		for _, k := range keys {
+			// Only a segment that was on the row at some point can be
+			// dropped, and only its first disappearance counts.
+			if seen[k] && !now[k] && !dropped[k] {
+				dropped[k] = true
+				order = append(order, k)
+			}
+		}
+		for _, k := range keys {
+			seen[k] = seen[k] || now[k]
+		}
+	}
+	return order
+}
+
+func TestInfoBarShowsCompactionSegment(t *testing.T) {
+	m := infoBarDropModel(t)
+	m.Width = 160
+
+	// Enabled mode with numbers: the mode, the savings with the run count,
+	// and the retrievable records ("saved" never means "lost").
+	m.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, TokensSaved: 4200, Runs: 3, StoreSize: 12,
+	}
+	if plain := ansi.Strip(m.infoBarView()); !strings.Contains(plain, "jev enabled · −4k 3runs · 12 stored") {
+		t.Fatalf("enabled bar = %q, want the savings detail", plain)
+	}
+
+	// An idle enabled session with nothing to report says only that
+	// compaction is on.
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled}
+	if plain := ansi.Strip(m.infoBarView()); !strings.Contains(plain, "jev enabled") {
+		t.Fatalf("idle enabled bar = %q", plain)
+	}
+
+	// Shadow mode reports its calibration numbers instead of savings:
+	// 400 would-elide of 1234 scored is 32% (integer division).
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeShadow, Decisions: 1234, ElidedDecisions: 400}
+	if plain := ansi.Strip(m.infoBarView()); !strings.Contains(plain, "jev shadow · 1234 scored 32%") {
+		t.Fatalf("shadow bar = %q", plain)
+	}
+
+	// The degrade reason belongs to this row, where there is room for it;
+	// the status-bar chip stays the short "jev ⚠ fail-open".
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled, Degraded: true, Reason: "auth rejected"}
+	if plain := ansi.Strip(m.infoBarView()); !strings.Contains(plain, "jev enabled · ⚠ auth rejected") {
+		t.Fatalf("degraded bar = %q", plain)
+	}
+
+	// Off, and never wired: the segment is absent entirely rather than shown
+	// empty — no "jev" anywhere on the row.
+	for name, facts := range map[string]CompactionFacts{
+		"off":     {Mode: config.CompactionModeOff, TokensSaved: 4200, Runs: 3, StoreSize: 12, Decisions: 9},
+		"unwired": {TokensSaved: 4200, Runs: 3, StoreSize: 12, Decisions: 9},
+	} {
+		m.Compaction = facts
+		if plain := ansi.Strip(m.infoBarView()); strings.Contains(plain, "jev") {
+			t.Errorf("%s: bar = %q, want no compaction segment", name, plain)
+		}
+	}
+}
+
+// TestInfoBarDropsCompactionAtSubagentTier pins the tier-3 tie-break. The
+// compaction detail and subagents share keep = 3, and within a tier the drop
+// loop yields the candidate inserted FIRST — so the compaction candidate is
+// inserted BEFORE the subagents candidate: a running or approval-waiting
+// subagent is operational state the user may have to act on, while the
+// compaction detail is static context about the session's history. The
+// explanatory segment must therefore disappear at or BEFORE the actionable
+// one, and model (keep 0) and approval (keep 4) must outlive both.
+func TestInfoBarDropsCompactionAtSubagentTier(t *testing.T) {
+	// With the detail on the row it is the first optional segment to go at its
+	// tier: host, then the turn time, then todos (keep 2), then compaction and
+	// only then subagents (both keep 3, compaction inserted first).
+	withCompaction := infoBarDropModel(t)
+	withCompaction.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, TokensSaved: 4200, Runs: 3, StoreSize: 12,
+	}
+	if order := infoBarDropOrder(&withCompaction, 200, 30); !reflect.DeepEqual(
+		order, []string{"host", "turn", "todos", "compaction", "subagents"}) {
+		t.Errorf("drop order with the compaction segment = %v, want host, turn, todos, compaction, subagents", order)
+	}
+
+	// The same contract as a scan, so it cannot pass on a fixture that merely
+	// happens to order the two segments differently: narrowing must never show
+	// subagents gone while the compaction detail is still on the row.
+	m := infoBarDropModel(t)
+	m.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, TokensSaved: 4200, Runs: 3, StoreSize: 12,
+	}
+	compactionGoneAt, subagentsGoneAt := 0, 0
+	for w := 200; w >= 30; w-- {
+		m.Width = w
+		plain := ansi.Strip(m.infoBarView())
+		hasCompaction := strings.Contains(plain, "jev")
+		hasSubagents := strings.Contains(plain, "subagents")
+		if compactionGoneAt == 0 && !hasCompaction {
+			compactionGoneAt = w
+		}
+		if subagentsGoneAt == 0 && !hasSubagents {
+			subagentsGoneAt = w
+		}
+		if hasCompaction && !hasSubagents {
+			t.Errorf("width %d: subagents yielded while the compaction detail is still on the row: %q", w, plain)
+		}
+		if !hasCompaction && !hasSubagents &&
+			(!strings.Contains(plain, "model-x") || !strings.Contains(plain, "approval")) {
+			t.Fatalf("width %d: yielding both tier-3 segments took an identity segment with it: %q", w, plain)
+		}
+	}
+	if compactionGoneAt == 0 || subagentsGoneAt == 0 {
+		t.Fatalf("segments never both yielded (compaction gone at %d, subagents at %d)",
+			compactionGoneAt, subagentsGoneAt)
+	}
+	if compactionGoneAt < subagentsGoneAt {
+		t.Errorf("compaction disappears at width %d but subagents only at %d: the compaction detail must yield first",
+			compactionGoneAt, subagentsGoneAt)
+	}
+
+	// Without it the order of the existing segments is unchanged: the new
+	// segment did not re-rank anybody else, it only shares the subagents tier
+	// and takes the yield there.
+	withoutCompaction := infoBarDropModel(t)
+	if order := infoBarDropOrder(&withoutCompaction, 200, 30); !reflect.DeepEqual(
+		order, []string{"host", "turn", "todos", "subagents"}) {
+		t.Errorf("drop order without the compaction segment = %v, want the unchanged host, turn, todos, subagents", order)
+	}
+}
+
+// Whenever the compaction segment yields to a narrow window, the row must
+// still name the model and the approval mode.
+func TestInfoBarCompactionNeverEvictsModelOrApproval(t *testing.T) {
+	m := infoBarDropModel(t)
+	m.Compaction = CompactionFacts{
+		Mode: config.CompactionModeShadow, Backend: "offline", Decisions: 1234, ElidedDecisions: 900,
+	}
+	for w := 200; w >= 30; w-- {
+		m.Width = w
+		plain := ansi.Strip(m.infoBarView())
+		if strings.Contains(plain, "jev") {
+			continue // segment still on the row, nothing to check here
+		}
+		if !strings.Contains(plain, "model-x") || !strings.Contains(plain, "approval") {
+			t.Fatalf("width %d: dropping the compaction segment took an identity segment with it: %q", w, plain)
+		}
+	}
+}
+
+func TestInfoBarCompactionKeepsRowInvariants(t *testing.T) {
+	m := infoBarDropModel(t)
+
+	// A detail that fits its own cap: segments drop whole, so no ellipsis
+	// appears anywhere on a row wide enough to hold them.
+	m.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, TokensSaved: 4200, Runs: 3, StoreSize: 12,
+	}
+	for _, w := range []int{140, 90, 70, 48} {
+		m.Width = w
+		row := m.infoBarView()
+		if strings.Contains(row, "\n") {
+			t.Errorf("width %d: the info bar must stay one row, got %q", w, row)
+		}
+		if got := lipgloss.Width(row); got != w {
+			t.Errorf("width %d: row is %d wide, want exactly m.Width (padded, never short)", w, got)
+		}
+		if plain := ansi.Strip(row); w >= 70 && strings.Contains(plain, "…") {
+			t.Errorf("width %d: segments must drop whole, not truncate: %q", w, plain)
+		}
+	}
+
+	// A detail longer than compactionInfoMaxCols bounds itself, which is what
+	// keeps the free-form provider text from crowding the model and approval
+	// segments out — the row still comes out exactly m.Width wide and one row.
+	m.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, Backend: "gateway", TokensSaved: 4200,
+		Runs: 3, StoreSize: 12, FrozenPrefix: 44, Decisions: 1234, ElidedDecisions: 900,
+	}
+	if info := m.compactionInfoText(); lipgloss.Width(info) > compactionInfoMaxCols ||
+		!strings.Contains(ansi.Strip(info), "…") {
+		t.Errorf("compactionInfoText() = %q (width %d), want it clipped to %d columns",
+			ansi.Strip(info), lipgloss.Width(info), compactionInfoMaxCols)
+	}
+	for _, w := range []int{140, 90, 70, 48} {
+		m.Width = w
+		row := m.infoBarView()
+		if strings.Contains(row, "\n") {
+			t.Errorf("width %d with a long detail: the info bar must stay one row, got %q", w, row)
+		}
+		if got := lipgloss.Width(row); got != w {
+			t.Errorf("width %d with a long detail: row is %d wide, want exactly m.Width", w, got)
+		}
 	}
 }

@@ -2,18 +2,21 @@
 
 `late-cli` implements JEV compaction to score, relocate, index, and selectively retrieve context without breaking prompt caches or losing recoverable data. The integration was initially inspired by [Emasoft/late-cli `feat/jev-compaction`](https://github.com/Emasoft/late-cli/tree/feat/jev-compaction) and draws heavily from the [jev-compaction](https://github.com/Waxmell114514/jev-compaction) (MIT) reference implementation for the scoring protocol, gate semantics, profiling, retrieval, calibration, and supersession design.
 
-This guide starts with a quick configuration summary, then explains the theory behind the design, and finishes with a complete walk-through of the Go implementation and local scoring gateway.
+This guide walks you end-to-end through setting up, calibrating, and enabling JEV compaction in the Quick Start, then explains the theory behind the design, and finishes with a complete walk-through of the Go implementation and local scoring gateway.
 
 > **Companion references:** [config-reference.md](config-reference.md) (exhaustive `config.json` schema), [architecture.md](architecture.md) (broader agent/runtime architecture), [quickstart.md](quickstart.md) (general setup and container usage), [../tools/jev-gateway/README.md](../tools/jev-gateway/README.md) (gateway CLI flags and golden tests), and [plans/jev-gateway-local-scorer.md](plans/jev-gateway-local-scorer.md) (independent local scorer design notes).
 
 ## Contents
 
 - [Part 1: Quick Start](#part-1-quick-start)
-  - [1. Rollout Modes](#1-rollout-modes)
-  - [2. Configure a Scoring Backend](#2-configure-a-scoring-backend)
-  - [3. Verify Wiring (`-check-compaction`)](#3-verify-wiring--check-compaction)
-  - [4. Configure `config.json`](#4-configure-configjson)
-  - [5. Shadow → Enabled → Calibrate Workflow](#5-shadow--enabled--calibrate-workflow)
+  - [Shadow Mode vs. Enabled Mode](#shadow-mode-vs-enabled-mode)
+  - [Step 1: Configure a Scoring Backend](#step-1-configure-a-scoring-backend)
+  - [Step 2: Verify Backend Wiring](#step-2-verify-backend-wiring)
+  - [Step 3: Collect Shadow Traffic and Pick an Initial Threshold](#step-3-collect-shadow-traffic-and-pick-an-initial-threshold)
+  - [Step 4: Switch to Enabled Mode and Accumulate Outcomes](#step-4-switch-to-enabled-mode-and-accumulate-outcomes)
+  - [Step 5: Calibrate Empirical Thresholds](#step-5-calibrate-empirical-thresholds)
+  - [Step 6: Re-Verify Final Calibrated Config](#step-6-re-verify-final-calibrated-config)
+  - [Reference: Threshold Knobs, Config Keys, and CLI Flags](#reference-threshold-knobs-config-keys-and-cli-flags)
 - [Part 2: Theory — What and Why](#part-2-theory--what-and-why)
   - [Why Selective Relocation Beats Truncation and Summarization](#why-selective-relocation-beats-truncation-and-summarization)
   - [System One vs. System Two](#system-one-vs-system-two)
@@ -38,17 +41,45 @@ This guide starts with a quick configuration summary, then explains the theory b
 
 ## Part 1: Quick Start
 
-### 1. Rollout Modes
+By the end of Part 1, you will have a configured System One scoring backend, an empirically calibrated set of thresholds in `~/.config/late/config.json` (Windows: `%APPDATA%\late\config.json`), and a verified `enabled` compaction setup.
 
-Compaction uses a three-stage rollout controlled by `compaction-mode` in `config.json` (or `--compaction-mode` on the CLI):
+The path takes six steps:
+1. Configure a scoring backend (hosted or local `jev-gateway`).
+2. Verify end-to-end protocol wiring with `late -check-compaction`.
+3. Run in `shadow` mode to collect score distributions and choose a safe initial threshold with `late -replay-shadow`.
+4. Switch to `enabled` mode (with your starting threshold, profiling, retrieval, and auto-compaction), verify with `-check-compaction`, and use `late` normally so real `expand` and `recall` usage outcomes accumulate.
+5. Run `late -calibrate-compaction -calibrate-curve` to fit empirical global and per-tool thresholds from those outcomes and copy them into your config (renaming `"keep_threshold"` → `"compaction-threshold"` and `"thresholds"` → `"compaction-thresholds"`).
+6. Re-verify your final calibrated config with `-check-compaction` and confirm live operation.
 
-| Mode | Behavior |
-| --- | --- |
-| `off` | Disables scoring, shadow logging, and relocation completely. |
-| `shadow` *(default)* | Segments and scores oversized tool results (`> 4000` chars and `>= 400` estimated tokens) and writes verdicts to `~/.local/share/late/compaction-shadow.jsonl`. Leaves tool results untouched. |
-| `enabled` | Relocates below-threshold (and quarantined) runs into `~/.local/share/late/compaction-store.jsonl`, replaces them in-place with `[[elided id=r:...]]` pointers, and registers the `expand` and `recall` tools. |
+### Shadow Mode vs. Enabled Mode
 
-### 2. Configure a Scoring Backend
+Compaction uses a three-stage rollout controlled by `compaction-mode` in `config.json` (or `--compaction-mode` on the CLI, which overrides `config.json`):
+
+- `off` — Disables scoring, shadow logging, relocation, history compaction, and retrieval tools completely.
+- `shadow` *(default)* — Pure observation mode. Segments and scores oversized tool results, writes score records to `~/.local/share/late/compaction-shadow.jsonl`, and leaves every tool output and conversation message untouched.
+- `enabled` — Full active compaction. Relocates below-threshold and quarantined segments to `~/.local/share/late/compaction-store.jsonl`, replaces them in-place with `[[elided id=r:...]]` pointers, enables full-history compaction, and exposes retrieval tools (`expand` and `recall`).
+
+The exact runtime differences between `shadow` and `enabled`:
+
+| Capability / Surface | `shadow` *(default)* | `enabled` |
+| --- | --- | --- |
+| **Tool results (`> 4000` bytes and `>= 400` est. tokens)** | Segments and scores outputs, then returns the original text verbatim. Logs `decision: "keep"` for every segment. | Relocates segments scoring below their floor (plus quarantined segments) into `compaction-store.jsonl`, replaces runs with `[[elided id=r:<8hex> ...]]` pointers and an `expand` trailer, and logs `"elide"` or `"keep"`. |
+| **Record store (`~/.local/share/late/compaction-store.jsonl`)** | Never opened or written. | Persists elided runs (`r:<8hex>`) and, when `compaction-profile: true`, whole-output records (`o:<8hex>`) for `recall`. |
+| **Agent retrieval tools (`expand`, `recall`)** | **Not registered.** The model cannot expand pointers or search relocated outputs. | **Registered** on the session registry (inherited by subagents). `expand` restores exact bytes; `recall` searches and excerpts stored records. |
+| **Outcome logging (`expand` / `hit` lines in `compaction-shadow.jsonl`)** | Writes **zero** outcome lines (nothing is elided and neither retrieval tool exists). | Appends `type: "expand"` on every `expand` call and `type: "hit"` on every `recall` hit (recording both the record ID and each contributing segment ID). |
+| **`late -replay-shadow=...`** | Shows `kept`, `relocated`, and `tokens saved` across candidate thresholds. `still missed` is always `0` and `false-negative rate` is always `0.0%`. | Shows the same threshold replay table, and `still missed` / `false-negative rate` reflect real `expand` calls where the agent had to fetch elided content back. |
+| **`late -calibrate-compaction`** | **Cannot calibrate** from `compaction-shadow.jsonl` alone (fails with `fewer than 10 used samples overall`) because no `expand`/`hit` outcomes exist—unless given an external `-calibrate-samples=<file.jsonl>`. | Fits empirical thresholds directly from `compaction-shadow.jsonl` once at least `-calibrate-min-used` (default `10`) used segments accumulate. |
+| **Full-history compaction (`/jev-compact-context`, `jev-autocompact`, context-exceeded retries, HTTP `413` recovery)** | `/jev-compact-context` runs **report-only** (never mutates history or advances `CompactionHighWater`); `jev-autocompact`, context-limit retries, and `413` recovery do not shrink history. | All four paths compact eligible post-prefix messages, persist `[[elided ...]]` pointers, and advance `CompactionHighWater` in session `.meta.json`. |
+| **Proactive retrieval (`compaction-retrieval: true`)** | **Inert** (prints a startup warning because the store never fills). | **Active**: scores the store's digest before every turn and stages up to 5 relevant records into the outgoing request's ephemeral `"Retrieved context"` block. |
+| **Profiling (`compaction-profile: true`) & quarantine** | Scores all 5 dimensions (`keep`, `injection`, `type`, `role`, `lifetime`) and logs profiles + `quarantined` flags for inspection without withholding any text. | Stores whole-output records, prefixes pointers with `<role>, <type>: `, applies `compaction-gate-on` / `compaction-protected-roles`, and actively withholds high-injection (`>= compaction-injection-threshold-percent`) or `403`-refused segments behind untrusted-data warning pointers. |
+| **Missing scoring backend** | Logs a startup warning and runs without compaction. | Logs a startup warning and **automatically degrades to `shadow`**. |
+
+> **Why calibration requires a two-phase rollout (`shadow` → `enabled` → `calibrate`):**
+> `shadow` mode lets you safely verify your scorer and inspect its score distribution via `-replay-shadow` so you can pick a conservative *initial* threshold without risking lost context. However, `-calibrate-compaction` fits thresholds against **observed utility** (`expand` and `hit` outcome lines in `compaction-shadow.jsonl`). Those outcomes only exist once the agent has worked with relocated pointers in `enabled` mode. You must run `shadow` first to pick a safe starting threshold, then run `enabled` at that threshold to collect usage outcomes, and finally run `-calibrate-compaction` to fit your production thresholds.
+
+---
+
+### Step 1: Configure a Scoring Backend
 
 Scores come from a System One decisions backend. Resolution precedence (`internal/compaction/providers.go` and `cmd/late/main.go`):
 
@@ -63,50 +94,129 @@ Scores come from a System One decisions backend. Resolution precedence (`interna
 | `gateway` | `$JEV_GATEWAY_URL` (POSTed verbatim) | `jev-latest` | `JEV_GATEWAY_API_KEY` or `~/.config/late/compaction-gateway.key` |
 | `offline` | In-process `ScriptedScorer` | — | None (deterministic SHA-256 hash scores; demos/tests only) |
 
-Key files hold a single trimmed token (no JSON wrapper):
+Choose one of the following options:
+
+#### Option A: Hosted backend (`openrouter` or `typesafe`)
+
+Write a single trimmed token (no JSON wrapper) to the matching key file under `~/.config/late/` (Windows: `%APPDATA%\late\`), or export the environment variable (`OPENROUTER_API_KEY` / `TYPESAFE_API_KEY`):
 
 ```bash
-# Option A: Hosted backend (OpenRouter or Typesafe)
+mkdir -p ~/.config/late
 printf '%s' 'sk-or-v1-...' > ~/.config/late/compaction-openrouter.key
 chmod 600 ~/.config/late/compaction-openrouter.key
 ```
 
+#### Option B: Local chat model via `jev-gateway`
+
+If you want scoring to run against a local OpenAI-compatible server (`llama.cpp`, `vLLM`, `Ollama`, etc.), build and start the bundled `jev-gateway` shim:
+
 ```bash
-# Option B: Local chat model via the bundled jev-gateway shim
-./build.sh --gateway                          # builds bin/jev-gateway (or cd tools/jev-gateway && go build -o bin/jev-gateway .)
+# 1. Build the shim (outputs bin/jev-gateway)
+./build.sh --gateway
+# (Alternatively: cd tools/jev-gateway && go build -o bin/jev-gateway .)
+
+# 2. Confirm the exact model name served by your chat server (defaults to http://127.0.0.1:8080/v1)
+curl -s http://127.0.0.1:8080/v1/models
+
+# 3. Start jev-gateway (use --chat-url if your server is not on http://127.0.0.1:8080/v1)
 bin/jev-gateway --mode logprob --chat-model qwen3-coder &
-export JEV_API=gateway
-export JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
-export JEV_GATEWAY_API_KEY=local              # must match --api-key if set on the shim
 ```
 
+Read the two startup lines printed by `jev-gateway`: the bind address (`127.0.0.1:8788`) and the logprobs probe verdict. If the probe warns that your server does not return usable `top_logprobs`, restart `jev-gateway` with `--mode json` (Steps 3–5 will calibrate the JSON score scale for you). Do **not** use `--mode static` for real compaction—it returns a constant `0.5` for wiring checks only.
+
+Next, wire `late` to the shim via environment variables (there is no `config.json` entry for `gateway`):
+
+```bash
+export JEV_API=gateway
+export JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone
+export JEV_GATEWAY_API_KEY=local   # must match --api-key if set on jev-gateway; any non-empty value if unset
+```
+
+#### Option C: Offline deterministic demo (non-production only)
+
+For local plumbing demos or tests without network access or a local model, set `"compaction-backend": "offline"` in `config.json`:
+
 ```json
-// Option C: Offline deterministic demo (never use in production; overrides env vars)
 {
   "compaction-mode": "enabled",
   "compaction-backend": "offline"
 }
 ```
 
-> **Note on `late-podman`:** `late-podman` forwards `JEV_API`, `JEV_GATEWAY_URL`, and `JEV_GATEWAY_API_KEY` automatically and runs with `--network=host`, so a host loopback shim is reachable inside the container (with a remote Podman service, `127.0.0.1` resolves on the service host and `late-podman` warns). Even when using a separate Podman config file (`--config`, `LATE_PODMAN_CONFIG`, `.late/podman-config.json`, or `~/.config/late/podman-config.json`), sibling files in `~/.config/late/`—including `compaction-*.key`—remain mounted/synced into `/root/.config/late`.
+> **Warning:** `"compaction-backend": "offline"` computes deterministic SHA-256 content hashes rather than real relevance judgments, and it overrides `JEV_API` and auto-detection. Never leave `"compaction-backend": "offline"` in a production `config.json`.
 
-### 3. Verify Wiring (`-check-compaction`)
+#### Using `late-podman` (local Linux `podman` and `podman-remote`)
 
-Run the preflight before starting a session:
+`late-podman` supports both a **local Podman installation** (e.g., native Linux `podman`) and a **remote Podman service** (`podman-remote`, e.g., WSL with Podman Desktop or an SSH connection). Keep three container behaviors in mind throughout Quick Start:
+
+1. **Data volume isolation (`late-podman-sessions`):**
+   In **both** local `podman` and `podman-remote`, `late-podman` mounts the named volume `late-podman-sessions` at `/root/.local/share/late` rather than binding your host's `~/.local/share/late`. Your container sessions' `compaction-shadow.jsonl`, `compaction-store.jsonl`, and `late-errors.log` live inside that volume—running bare `late -replay-shadow` or `late -calibrate-compaction` on the host only reads the host's own log. Run the compaction commands inside `late-podman` instead (same syntax for local `podman` and `podman-remote`):
+   ```bash
+   late-podman -- -check-compaction
+   late-podman -- -replay-shadow=0.10,0.20,0.35,0.50,0.65
+   late-podman -- -calibrate-compaction
+   late-podman -- -calibrate-compaction -calibrate-curve
+   ```
+   To inspect the raw shadow log or record store inside the `late-podman-sessions` volume without starting the TUI:
+   ```bash
+   late-podman --exec 'wc -l /root/.local/share/late/compaction-shadow.jsonl && tail -n 5 /root/.local/share/late/compaction-shadow.jsonl' -- -version
+   ```
+2. **Config and key files:**
+   `late-podman` selects `config.json` in order `--config` > `LATE_PODMAN_CONFIG` > `.late/podman-config.json` > `~/.config/late/podman-config.json` > `~/.config/late/config.json`, so apply the Quick Start JSON edits to whichever file `late-podman` resolves. Sibling files in `~/.config/late/`—including `compaction-*.key`—remain available at `/root/.config/late/` (bind-mounted directly under local `podman`, or hash-synced into the config volume under `podman-remote`; pass `--resync` if you want to force a remote sync).
+3. **Networking to `jev-gateway`:**
+   `late-podman` forwards `JEV_API`, `JEV_GATEWAY_URL`, and `JEV_GATEWAY_API_KEY` automatically and runs with `--network=host`:
+   - **Local `podman` (native Linux):** The container shares the host network stack directly, so a `jev-gateway` listening on `127.0.0.1:8788` on your host is directly reachable inside the container.
+   - **`podman-remote` (WSL + Podman Desktop, or SSH):** `127.0.0.1` resolves on the Podman service host rather than your client shell (`late-podman` warns on `localhost`/`127.0.0.1`), so run `jev-gateway` on the service host or point `JEV_GATEWAY_URL` at an address reachable from it.
+
+---
+
+### Step 2: Verify Backend Wiring
+
+Before starting a session, run the read-only preflight check:
 
 ```bash
 late -check-compaction
+# or with late-podman:
+late-podman -- -check-compaction
 ```
 
-It runs four stages without starting the TUI and exits `0` on pass or `1` on failure:
-1. `backend` — resolves endpoint, model, and key provenance.
+This runs four stages without starting the TUI or writing any files to disk, exiting `0` on pass or `1` on failure:
+
+1. `backend` — resolves the endpoint, model, and API key provenance.
 2. `questions` — sends a 3-item `ScoreBatch` probe and verifies every item returns a numeric score.
-3. `gate` — compacts a synthetic ~2 KB output with `KeepThreshold` pinned to `1.0` and verifies `[[elided id=r:...]]` pointers and store records are produced.
+3. `gate` — compacts a synthetic ~2 KB output with `KeepThreshold` pinned to `1.0` and verifies `[[elided id=r:...]]` pointers and in-memory store records are produced.
 4. `expand` — runs `Reconstruct` and verifies byte-for-byte equality with the original text.
 
-### 4. Configure `config.json`
+A passing run looks like:
 
-Recommended initial configuration (observe scores and collect profiles without mutating outputs):
+```text
+late compaction preflight
+  [ok  ] backend        0.00ms  backend "openrouter" url https://openrouter.ai/api/alpha/decisions model "~typesafe/jev-latest" (api key: file)
+  [ok  ] questions       412ms  3/3 questions answered with numeric scores (noul protocol)
+  [ok  ] gate            389ms  gate relocated 1 run(s) — 4 of 4 segments, 492 tokens — into 1 store record(s)
+  [ok  ] expand         0.01ms  1 pointer(s) expanded back byte for byte (2048 bytes)
+result: PASS (4/4 stages ok)
+cost: n/a (the decisions client does not track token usage)
+```
+
+*(When the backend reports input token counts, a `usage` summary line is printed beneath `cost:`.)*
+
+If a stage fails:
+- **`[FAIL] backend`**: No key or `JEV_GATEWAY_URL` resolved. Check Step 1 (`~/.config/late/compaction-*.key`, `JEV_API`, `JEV_GATEWAY_URL`, `JEV_GATEWAY_API_KEY`, or remove a stale `"compaction-backend"` typo).
+- **`[FAIL] questions`**: `401` means an invalid API key (or mismatch with `jev-gateway --api-key`); unreachable/timeout means the endpoint or local chat server is not running.
+- **`[FAIL] gate`**: All probe items returned `1.0` (for example, `jev-gateway` failed to parse responses from a reasoning model that did not disable thinking—check `--log-prompts` on the shim and switch to a non-thinking instruct model).
+
+Do not proceed until `late -check-compaction` reports `result: PASS (4/4 stages ok)`.
+
+---
+
+### Step 3: Collect Shadow Traffic and Pick an Initial Threshold
+
+Start in `shadow` mode so `late` scores oversized tool outputs without hiding anything from the model.
+
+#### 3.1 Set `shadow` + profiling in `~/.config/late/config.json`
+
+Create or update `~/.config/late/config.json` (preserving your existing model/provider settings) with:
 
 ```json
 {
@@ -115,7 +225,188 @@ Recommended initial configuration (observe scores and collect profiles without m
 }
 ```
 
-Full production configuration once calibrated:
+> **Why turn `"compaction-profile": true` on now?**
+> Decisions endpoints charge/compute primarily over `state` (`task` + segments). With `"compaction-profile": true`, four extra profile dimensions (`injection`, `type`, `role`, `lifetime`) ride along with `keep` on the same prefill and are saved into `compaction-shadow.jsonl` for later inspection.
+
+#### 3.2 Run normal sessions to populate the shadow log
+
+Use `late` normally across a few real tasks (building, running tests, searching, reading files). Keep these rules in mind so you know when entries appear in `~/.local/share/late/compaction-shadow.jsonl`:
+
+- **Admission trigger:** Only tool results strictly larger than `4000` bytes (`MinCompactToolResultChars`) **and** at least `400` estimated tokens (`MinGateTokens`) are scored. Small tool calls bypass compaction intentionally.
+- **Manual history check:** You can also run `/jev-compact-context` inside the TUI; in `shadow` mode it scores eligible history turns and prints a dry-run savings report without mutating history.
+
+#### 3.3 Sanity-check the shadow log's score spread
+
+Verify that `~/.local/share/late/compaction-shadow.jsonl` exists and has non-trivial score spread (if you run via `late-podman`, inspect `/root/.local/share/late/compaction-shadow.jsonl` inside the `late-podman-sessions` volume via `late-podman --exec ... -- -version`):
+
+```bash
+wc -l ~/.local/share/late/compaction-shadow.jsonl
+tail -n 5 ~/.local/share/late/compaction-shadow.jsonl
+```
+
+Look at the `"score"` values on `"kind":"admit"` lines:
+- **Healthy:** Scores vary across `[0, 1]`—for example, `0.02–0.20` on repetitive progress/noise logs and `0.65–0.99` on key file contents, errors, or diffs.
+- **Strictly `0.05` and `0.95`:** Your local `jev-gateway` fell back to its no-logprobs clamp. Enable `logprobs` on your chat server or restart `jev-gateway` with `--mode json`.
+- **Flat `0.5`:** `jev-gateway` is running `--mode static` instead of a real model.
+- **Missing or empty file:** Either no tool output exceeded `4000` bytes and `400` tokens yet, or a startup/auth warning disabled scoring (check stderr or TUI toasts).
+
+#### 3.4 Replay candidate thresholds offline (`-replay-shadow`)
+
+Once you have a representative set of scored segments (at least a few dozen `"admit"` lines, ideally across multiple tools), run `-replay-shadow` with a sweep of candidate thresholds in `(0, 1]`:
+
+```bash
+late -replay-shadow=0.10,0.20,0.35,0.50,0.65
+# or with late-podman:
+late-podman -- -replay-shadow=0.10,0.20,0.35,0.50,0.65
+```
+
+This is strictly read-only and makes zero network calls. Example output:
+
+```text
+Shadow log: /home/you/.local/share/late/compaction-shadow.jsonl
+
+threshold  kept  relocated  tokens saved  still missed
+0.10       380   32         4920          0
+0.20       315   97         16400         0
+0.35       240   172        29850         0
+0.50       175   237        41200         0
+0.65       110   302        52100         0
+
+false-negative rate: 0.0%
+```
+
+> **Important:** While you are still in `shadow` mode, `still missed` will always be `0` and `false-negative rate` will always be `0.0%`, because nothing was actually relocated and the agent never called `expand`. Do **not** read `0.0%` during `shadow` mode as proof that a high threshold like `0.65` is lossless.
+
+Use the `kept`, `relocated`, and `tokens saved` columns to pick a conservative **initial** `compaction-threshold` for Step 4:
+- **Hosted System One (`openrouter` / `typesafe`):** `0.35` is the default reference threshold (typically relocating ~25–45% of segments); choose a lower row like `0.20` if you prefer extra caution initially.
+- **Local `jev-gateway` (`logprob` or `json`):** Chat model scores—especially `--mode json` self-reports—often cluster higher or lower than System One's scale. Pick the threshold row that relocates roughly **20–35%** of segments (`relocated / (kept + relocated)`). Step 5 will calibrate the exact per-tool cutoffs afterwards.
+
+---
+
+### Step 4: Switch to Enabled Mode and Accumulate Outcomes
+
+Right after picking a starting threshold from `-replay-shadow`, enable compaction so the agent actively relocates low-value segments, uses retrieval/auto-compaction, and records real `expand`/`recall` outcomes.
+
+#### 4.1 Enable compaction in your config file
+
+Edit your active config file—`~/.config/late/config.json` (Windows: `%APPDATA%\late\config.json`), or whichever file `late-podman` resolves (`--config` > `LATE_PODMAN_CONFIG` > `.late/podman-config.json` > `~/.config/late/podman-config.json` > `~/.config/late/config.json`)—and merge in these keys while keeping your existing model, provider, and permission settings:
+
+```json
+{
+  "compaction-mode": "enabled",
+  "compaction-profile": true,
+  "compaction-threshold": 0.35,
+  "compaction-max-elide-percent": 70,
+  "compaction-protected-floor": 5,
+  "compaction-injection-threshold-percent": 80,
+  "compaction-quarantine-rejected": true,
+  "compaction-gate-on": "keep",
+  "compaction-protected-roles": ["change_site", "evidence"],
+  "compaction-retrieval": true,
+  "jev-autocompact": true,
+  "jev-autocompact-percent": 99
+}
+```
+
+Replace `0.35` with the conservative starting threshold you chose in Step 3.4. What each setting does:
+- `compaction-max-elide-percent` (`70`): Default safety tripwire. If score-based elisions would drop more than 70% of a single tool output's tokens, score-based elision is vetoed for that output (quarantine still applies).
+- `compaction-protected-floor` (`5` → `0.05`): Default floor protecting `stacktrace` and `diff` segments unless their score falls below `0.05`.
+- `compaction-injection-threshold-percent` (`80` → `0.80`) & `compaction-quarantine-rejected` (`true`): Safety quarantine defaults for prompt-injection payloads and scorer-firewall (`403`) refusals.
+- `compaction-gate-on` (`"keep"`): Compares the threshold against the `keep` score. (Once profiling is active, you can optionally set `"role:<name>"` such as `"role:change_site"`—valid roles are `change_site`, `evidence`, `reference`, `verification`, `navigation`, `background`, `noise`.)
+- `compaction-protected-roles` (`["change_site", "evidence"]`): Pins segments classified as code change sites or failure evidence to floor `0` so they are never score-elided.
+- `compaction-retrieval` (`true`): Enables proactive pre-turn digest scoring of `compaction-store.jsonl`, injecting up to 5 relevant records into an ephemeral trailing `"Retrieved context"` block without breaking your frozen prompt-cache prefix.
+- `jev-autocompact` (`true`) & `jev-autocompact-percent` (`99`): Automatically runs full-history compaction when context usage crosses `jev-autocompact-percent` (range `1–100`, default `99`; also overridable per entry in `models[]`).
+- **Context-window prerequisite for `jev-autocompact`:** `llama.cpp` servers advertise their context window automatically, but generic OpenAI-compatible providers often do not. If your provider does not advertise it, also set `"context-size-tokens": <your-model-window>` (top-level for single-model setups, or inside your `models[]` entry) so `jev-autocompact` knows when to fire; otherwise auto-compaction stays dark.
+
+#### 4.2 Verify wiring and config before launching (`-check-compaction`)
+
+```bash
+late -check-compaction
+# or with late-podman:
+late-podman -- -check-compaction
+```
+
+Confirm it exits `0` with `result: PASS (4/4 stages ok)` and prints **no** `Warning:` lines on stderr.
+
+#### 4.3 Launch and verify live compaction
+
+1. Launch `late` (or `late-podman`) and confirm there are **no** startup `Warning:` lines on stderr—especially no `falling back to "shadow"`, and no warnings for `compaction-threshold`, `compaction-max-elide-percent`, or `compaction-protected-floor` (which are validated after `-check-compaction` exits).
+2. As you work, verify live compaction is active:
+   - Oversized tool outputs (`> 4000` bytes and `>= 400` tokens) produce `[[elided id=r:<8hex> lines=... tokens=... "..."]]` pointers followed by the trailer: `<N> segments elided — use the expand tool with the elided ids to retrieve originals (...)`.
+   - The record store grows (`~/.local/share/late/compaction-store.jsonl` on host, or `/root/.local/share/late/compaction-store.jsonl` inside the `late-podman-sessions` volume).
+   - `/jev-compact-context` and `jev-autocompact` actively shrink post-prefix history rather than running report-only.
+
+#### 4.4 Accumulate usage outcomes (`expand` and `recall`)
+
+Work normally in `enabled` mode across several sessions. Every time the agent calls `expand` on a pointer or receives a `recall` hit, `late` appends `type: "expand"` or `type: "hit"` lines to `compaction-shadow.jsonl` attributing usage back to the original segment IDs.
+
+You can monitor two things as outcomes build up:
+
+1. **Re-run `-replay-shadow`** to see real miss counts appear in `still missed` and `false-negative rate`:
+   ```bash
+   late -replay-shadow=0.10,0.20,0.35,0.50,0.65
+   # or with late-podman:
+   late-podman -- -replay-shadow=0.10,0.20,0.35,0.50,0.65
+   ```
+2. **Check accumulated sample counts** with `-calibrate-compaction`:
+   ```bash
+   late -calibrate-compaction
+   # or with late-podman:
+   late-podman -- -calibrate-compaction
+   ```
+   Look at the first line printed:
+   ```text
+   Usage samples: 412 segments, 34 used (max loss 10%, min used 10)
+   ```
+   By default, `-calibrate-compaction` requires at least `10` used segments overall (`-calibrate-min-used`, default `10`) before fitting a global threshold, and at least `10` used segments inside a tool or `tool/kind` subgroup before granting it its own override. Wait until you have `>= 10` used segments overall (and ideally `>= 10` per major tool like `tool:bash` or `tool:read_file`) before trusting the fitted config. *(If you want an early fit while testing, pass `-calibrate-min-used=5`, understanding thinner groups are noisier.)*
+
+---
+
+### Step 5: Calibrate Empirical Thresholds
+
+Once enough `expand`/`hit` outcomes have accumulated, run the offline calibrator:
+
+```bash
+late -calibrate-compaction -calibrate-curve
+# or with late-podman:
+late-podman -- -calibrate-compaction -calibrate-curve
+```
+
+`-calibrate-compaction` is read-only—it reads `compaction-shadow.jsonl` (or `-calibrate-samples=<file.jsonl>`) and evaluates `DefaultGrid` (`0.0, 0.01, 0.02, 0.03, 0.05, 0.075, 0.10, ..., 0.80`). For the global group (`*`) and each `tool:<name>` / `tool:<name>/<kind>` subgroup with at least `-calibrate-min-used` (default `10`) used samples, it chooses the **highest** threshold whose observed loss (`used_elided / used_total`) stays at or below `-calibrate-max-loss` (default `0.1`, i.e. `10%`), printing only overrides that differ from their parent.
+
+Example output:
+
+```text
+Usage samples: 412 segments, 34 used (max loss 10%, min used 10)
+
+*: 412 segments, 34 used
+  threshold  elided tokens  used segments lost
+       0.00             0%                  0%
+       ...
+       0.35            42%                  9%
+       0.50            58%                 18%
+
+{
+  "keep_threshold": 0.35,
+  "thresholds": {
+    "tool:bash": 0.5,
+    "tool:read_file/code": 0.2
+  }
+}
+
+Paste as config.json "compaction-threshold" and "compaction-thresholds".
+```
+
+**Three rules when applying the fitted JSON to your config file:**
+
+1. **Rename the two JSON keys:**
+   The calibrator prints `"keep_threshold"` and `"thresholds"`. In `config.json`, you **must** rename them to `"compaction-threshold"` and `"compaction-thresholds"`. Do not paste `"keep_threshold"` or `"thresholds"` verbatim—`config.json` silently ignores unknown top-level keys.
+2. **Never paste `0` into `config.json`:**
+   If even the lowest positive grid threshold (`0.01`) caused more than `-calibrate-max-loss` loss, the fitter outputs `0` ("never elide"). In `config.json`, `"compaction-threshold": 0` is treated as *unset* (silently falling back to `0.35`!), and a `0` inside `"compaction-thresholds"` is rejected with a warning because valid thresholds are strictly `(0, 1]`. If you see `0`, inspect `-calibrate-curve`, check whether your scorer is uncalibrated/noisy, test a slightly higher `-calibrate-max-loss` (e.g., `0.15`), or substitute a tiny positive floor like `0.01` (or stay in `shadow` mode until your scorer separates signal from noise).
+3. **Know what `compaction-thresholds` covers:**
+   Per-source keys (`"tool:<name>"` or `"tool:<name>/<kind>"`, where `<kind>` is one of `text`, `json`, `log`, `stacktrace`, `table`, `code`, `diff`) apply to **tool-result admission** only. Full-history compaction (`/jev-compact-context` and `jev-autocompact`) uses the global `"compaction-threshold"` and `"compaction-protected-floor"`.
+
+Complete calibrated `config.json` example (substituting your own fitted `"compaction-threshold"` and `"compaction-thresholds"`):
 
 ```json
 {
@@ -137,6 +428,26 @@ Full production configuration once calibrated:
   "jev-autocompact-percent": 99
 }
 ```
+
+---
+
+### Step 6: Re-Verify Final Calibrated Config
+
+1. **Re-run the preflight with your calibrated config:**
+   ```bash
+   late -check-compaction
+   # or with late-podman:
+   late-podman -- -check-compaction
+   ```
+   Confirm it prints `result: PASS (4/4 stages ok)`, exits `0`, and prints **no** `Warning:` lines on stderr for `compaction-mode`, `compaction-profile`, `compaction-thresholds`, `compaction-protected-roles`, `compaction-gate-on`, `compaction-retrieval`, `compaction-injection-threshold-percent`, or `jev-autocompact-percent`.
+2. **Launch `late` (or `late-podman`) once to confirm clean startup:**
+   Check stderr when starting—`compaction-threshold`, `compaction-max-elide-percent`, and `compaction-protected-floor` are validated after the `-check-compaction` early exit, so confirm no `Warning:` lines appear and no `falling back to "shadow"` message is printed.
+3. **Maintain over time:**
+   Periodically re-run `late -replay-shadow=0.10,0.20,0.35,0.50,0.65` (or `late-podman -- -replay-shadow=...`) to monitor `false-negative rate`, and re-run `-calibrate-compaction` if you change scoring models, `jev-gateway` modes, or workload mix.
+
+---
+
+### Reference: Threshold Knobs, Config Keys, and CLI Flags
 
 #### Do Not Confuse the Three Threshold Knobs
 
@@ -166,20 +477,66 @@ Full production configuration once calibrated:
 | `jev-autocompact` | boolean | `false` | — | Automatically runs `/jev-compact-context` when context usage crosses `jev-autocompact-percent`. |
 | `jev-autocompact-percent` | number | `99` | — | Context-usage % (`1–100`) that triggers auto-compaction (also settable inside `models[]` entries). |
 
-### 5. Shadow → Enabled → Calibrate Workflow
+#### Compaction Diagnostic & Calibration CLI Flags
 
-1. **Collect shadow traffic:** Run normal sessions in `shadow` mode (ideally with `"compaction-profile": true`). Only tool results `> 4000` chars and `>= 400` estimated tokens trigger scoring.
-2. **Replay thresholds offline:**
-   ```bash
-   late -replay-shadow=0.2,0.35,0.5,0.65
-   ```
-   Prints `threshold`, `kept`, `relocated`, `tokens saved`, and `still missed` without making network calls.
-3. **Enable relocation:** Set `"compaction-mode": "enabled"` and your chosen `"compaction-threshold"` in `config.json`.
-4. **Calibrate to actual usage:** After `expand` and `recall` outcomes accumulate in `compaction-shadow.jsonl`, fit empirical per-tool/per-kind thresholds:
-   ```bash
-   late -calibrate-compaction                   # outputs paste-ready JSON
-   late -calibrate-compaction -calibrate-curve  # also prints per-group loss/elision curves
-   ```
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--compaction-mode` | `""` (uses config / `"shadow"`) | Overrides `compaction-mode` (`off`, `shadow`, or `enabled`). |
+| `--compaction-threshold` | `0.35` | Overrides `compaction-threshold` `(0, 1]` when explicitly passed. |
+| `-check-compaction` | `false` | Runs the 4-stage preflight (`backend`, `questions`, `gate`, `expand`) and exits `0`/`1` without starting the TUI. |
+| `-replay-shadow=<list>` | `""` | Replays `compaction-shadow.jsonl` at comma-separated thresholds in `(0, 1]` (e.g., `0.10,0.35,0.50`) and prints the replay table + false-negative rate, then exits. |
+| `-calibrate-compaction` | `false` | Fits global and per-tool/per-kind thresholds from `compaction-shadow.jsonl` (or `-calibrate-samples`) and prints paste-ready JSON, then exits. |
+| `-calibrate-curve` | `false` | With `-calibrate-compaction`: prints per-group elided-token % vs. used-segments-lost % across the threshold grid. |
+| `-calibrate-max-loss` | `0.1` | With `-calibrate-compaction`: maximum fraction `(0–1]` of used segments the fitted thresholds may elide (`0.1` = 10%). |
+| `-calibrate-min-used` | `10` | With `-calibrate-compaction`: minimum used samples required before a group gets its own threshold instead of inheriting. |
+| `-calibrate-samples=<path>` | `""` | With `-calibrate-compaction`: reads usage samples (`{"source","kind","score","tokens","used"}` JSONL) instead of `compaction-shadow.jsonl`. |
+
+#### Compaction Status in the Footer
+
+While `compaction-mode` is `shadow` or `enabled`, the footer reports compaction state persistently. Without it, mode and backend health appear only as transient centre status text and toasts — and the worst state, a poisoned `401`, announces itself once and then runs the rest of the session silently fail-open.
+
+Two surfaces, both rendered from one pushed snapshot (see the maintainers note at the end):
+
+- **A chip** in the status bar's right cluster, inserted as its first item so it sits left of the perf chip and immediately left of the context bar (`jev ▸99%` therefore reads as the usage that bar shows).
+- **A detail segment** on the info bar — the second row under the status bar, toggled by `/infobar` — which has room for the failure reason and the calibration numbers.
+
+Chip vocabulary — one state at a time, **first match wins**, in exactly this order (the order is the semantics: an in-flight run outranks everything, the three `⚠` rows come next because each means compaction is *not* protecting the session, and only then does the chip report what compaction has done or would do):
+
+| Chip | Meaning | What to do |
+| --- | --- | --- |
+| `compacting…` | A full-history run is in flight — `/jev-compact-context`, the `jev-autocompact` trigger, or the one-shot `413` recovery: all three set the same TUI in-flight guard. | Wait. `/new` is refused while a run is in flight (`cannot start a new conversation while a context compaction is running`), because the finished run's report would otherwise land on the fresh conversation. |
+| `jev ⚠ no backend` | The mode says compaction is live but no scorer resolved (no `JEV_API`, no `~/.config/late/compaction-*.key`, nothing auto-detected), so no pipeline was wired at all. Nothing is scored, nothing is relocated. | Fix the Step 1 wiring. Until this row existed, the only way to discover this state was to run `/jev-compact-context` and read the refusal. |
+| `jev ⚠ fail-open` | Auth-poison (`401`) or the backend is down: scoring is **off for the rest of the session** and every segment is kept verbatim (the fail-open `keep = 1.0` path). The one-shot warning toast expired; this row did not. | Re-key (or restart `jev-gateway`) and restart `late` — `401` poisoning cannot heal mid-session. |
+| `jev ⚠ disarmed` | The `jev-autocompact` trigger already fired for this conversation and has not re-armed, so `jev-autocompact-percent` is no longer protecting it. Read off the **root** agent's state, never the focused one — the trigger only ever rewrites the root session. | Usually nothing: it re-arms once root usage falls below `jev-autocompact-percent` − 9, or on `/new`. Until then the context can grow past the configured percent with no compaction. |
+| `shadow·N` (and `shadow·1k↩3` once items come back) | Shadow mode saves nothing, so the honest number is how much it has looked at: `N` = decisions **scored since launch**, refreshed on a 2 s tick. `↩M` = distinct items expanded back — the false-positive signal for a threshold. | Watch `↩M` together with the `scored <pct>%` detail below before flipping `shadow` → `enabled`. |
+| `jev −Nk·M` | Applied savings since launch: `N`k tokens freed (`−` is U+2212 MINUS SIGN, the width-1 glyph the other markers are sized against) · `M` retrievable originals in `compaction-store.jsonl`. | Nothing. `expand` still returns every elided original byte for byte, so "saved" never means "lost". |
+| `jev ▸P%` | Armed and idle: `P` is the context-usage percent (`jev-autocompact-percent`) the auto-trigger waits for. | Nothing — the context bar right next to it is the usage it fires on. |
+| `jev on` | Compaction is enabled but runs only when asked (`jev-autocompact: false`). | Run `/jev-compact-context` when the context bar gets tall. |
+
+**When it is not shown.** `compaction-mode: "off"` — and compaction that was never wired at all — renders no chip and no info-bar segment: an indicator for a feature the user turned off is noise, and its absence is the answer. Below `compactionChipMinWidth` = 96 columns the chip is dropped outright, mirroring the perf chip's `perfMinWidth` = 90 rule so the two never clutter a small terminal together. Above it the chip is inserted only when it genuinely fits the row, because `statusBarView` has no final truncation of its own and an over-long right section would wrap the footer onto a second screen line. **When space is tight the chip is the segment that yields — never the context bar, the attachment count, or the centre status** (the workers chip still yields first). The chip is also capped at `compactionChipMaxCols` = 16 columns and clipped with an ellipsis, so the tallies can gain digits without the footer reflowing.
+
+**Info-bar detail segment.** Assembled as `jev <mode> · ⚠ <reason> · <backend> · −<saved> <runs>runs · <n> stored · <n> frozen · <decisions> scored <pct>%`, dropping zero and empty parts, sub-capping the reason to `compactionReasonMaxCols` = 22 columns and clipping the whole segment to `compactionInfoMaxCols` = 40. Real renders:
+
+```text
+jev enabled                                      # nothing to report (no backend name set)
+jev enabled · −4k 3runs · 12 stored              # savings · run count · retrievable originals
+jev shadow · 1234 scored 32%                     # 400 would-elide of 1234 scored
+jev enabled · ⚠ auth rejected · openrou…         # fully populated, clipped at 40 columns
+```
+
+The `⚠` part is emitted **immediately after the mode**, not last: clipping must never be able to hide the state that means "compaction is silently off" — in the last line above it is the backend name and the numbers behind it that get eaten. `<n> frozen` is the frozen-prefix high-water mark, which is what explains a run that saved nothing.
+
+Drop tier: the segment shares `keep = 3` with `subagents`, so narrowing the window drops the endpoint host, then the turn time, then `todos`, then **compaction**, then `subagents` — and `model` (never dropped) and `approval` always outlive it. Within that shared tier compaction yields first: a running or approval-waiting subagent is operational state you may have to act on, while the detail row only explains the session's history.
+
+**Reading the numbers honestly:**
+
+- The counters are **since launch**, not since `/new`, and are deliberately **not reset by `/new`**: `/new` resets the history, but the elide store and the content it holds live on disk across the reset — as do the tokens those runs relocated and the frozen prefix that keeps the next walk from re-scoring them. Zeroing the totals at `/new` would report a session that had compacted nothing while its context still carries everything those runs moved.
+- `shadow·N` counts decisions scored **through this process**, *not* the on-disk lifetime ledger. Use `late -replay-shadow` (Step 3.4) for the log-wide view.
+- Token counts use the same integer `k`/`m` formatting as the context bar (`formatTokenCount`, which divides without rounding), so `4200` tokens render as `−4k`, never `−4.2k`.
+- A `shadow` run counts as a run but adds no savings — the tokens a shadow walk reports are a would-save number.
+- The executor's context-exhaustion safeguard compacts on its own goroutine: that run **is** in the counters (every trigger accumulates at the one shared site), but it never sets the TUI's in-flight flag, so `compacting…` does not appear for it.
+
+*Maintainers:* the render path is pure formatting. `View()` never calls into `internal/compaction` and never reads disk, because the cheap-looking accessors there are not cheap — `ShadowLog.Stats()` / `Replay()` re-read and JSON-decode the **whole** log while holding the log mutex (and `Store.Records()` does the same for the record store), so neither may run on a render path at the frame clock's 60 fps. `cmd/late/main.go` owns the numbers, accumulating them at one site (the wrapper around the single shared history runner every trigger goes through), and pushes immutable `tui.CompactionFacts` snapshots into the Update loop as `tui.CompactionStatusMsg` — after every run, on each pipeline auth/backend transition, and on the shadow-tally tick, which runs only in `shadow` mode.
 
 ---
 
