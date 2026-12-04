@@ -4,7 +4,7 @@
 
 This guide walks you end-to-end through setting up, calibrating, and enabling JEV compaction in the Quick Start, then explains the theory behind the design, and finishes with a complete walk-through of the Go implementation and local scoring gateway.
 
-> **Companion references:** [config-reference.md](config-reference.md) (exhaustive `config.json` schema), [architecture.md](architecture.md) (broader agent/runtime architecture), [quickstart.md](quickstart.md) (general setup and container usage), [../tools/jev-gateway/README.md](../tools/jev-gateway/README.md) (gateway CLI flags and golden tests), and [plans/jev-gateway-local-scorer.md](plans/jev-gateway-local-scorer.md) (independent local scorer design notes).
+> **Companion references:** [config-reference.md](config-reference.md) (exhaustive `config.json` schema), [config-management.md](config-management.md) (which config file is in force, whether a write persists, and where to edit it), [architecture.md](architecture.md) (broader agent/runtime architecture), [quickstart.md](quickstart.md) (general setup and container usage), [../tools/jev-gateway/README.md](../tools/jev-gateway/README.md) (gateway CLI flags and golden tests), and [plans/jev-gateway-local-scorer.md](plans/jev-gateway-local-scorer.md) (independent local scorer design notes).
 
 ## Contents
 
@@ -360,6 +360,95 @@ You can monitor two things as outcomes build up:
    ```
    By default, `-calibrate-compaction` requires at least `10` used segments overall (`-calibrate-min-used`, default `10`) before fitting a global threshold, and at least `10` used segments inside a tool or `tool/kind` subgroup before granting it its own override. Wait until you have `>= 10` used segments overall (and ideally `>= 10` per major tool like `tool:bash` or `tool:read_file`) before trusting the fitted config. *(If you want an early fit while testing, pass `-calibrate-min-used=5`, understanding thinner groups are noisier.)*
 
+#### 4.5 The automated route (`-compaction-assess` → `-compaction-setup-apply`)
+
+Steps 3.3, 3.4, and 4.1 are a human reading a replay table, then hand-copying twelve keys into a config file. `late` can drive the same decisions from the same evidence: one read-only command that judges the shadow log and prints the plan, one non-interactive command that writes it, and one interactive menu in between. They run **before** the pipeline is wired and **outside** the `compaction-mode != off` check, because a fresh install with `"compaction-mode": "off"` — the run that has scored nothing and needs to be told what to set — is precisely the run asking.
+
+| Command | Writes? | What it is |
+| --- | --- | --- |
+| `-compaction-assess` | **no** | Judges the default `compaction-shadow.jsonl` and prints the verdict (population, scorer health, candidate sweep, sufficiency/calibratability, the recommended threshold and where it came from, the next mode, warnings), then the `WOULD CHANGE` plan. Exits `0` even when there is no shadow log yet. |
+| `-compaction-assess-json` | **no** | With `-compaction-assess`: the same report as one machine-readable `schema_version: 1` document. A **format**, not a mode. |
+| `-compaction-setup-apply` | **yes** | Builds the plan from that same assessment, prints it, then writes it — no prompt. Exits `0` when it wrote (or had nothing to write), `1` when it refused. |
+| `-compaction-setup-project-config` | (with the two above) | Selects the **project** layer (`<workspace>/.late/podman-config.json`) as the write destination instead of the user layer. It selects a file; it never changes the plan. |
+| `-compaction-setup` | only after you press `y` | The interactive config menu, opened at the Compaction step: assess, confirm, write. Needs a terminal on stdin *and* stdout; without one it prints the read-only assessment and writes nothing. |
+
+```bash
+late -compaction-assess                 # the verdict and the plan; nothing written
+late -compaction-setup-apply            # write it, from the host
+# or with late-podman:
+late-podman -- -compaction-assess
+late-podman -- -compaction-setup-apply -compaction-setup-project-config
+```
+
+**What it writes, and what it never writes.** `-compaction-setup-apply` changes `compaction-mode` and `compaction-threshold` only when they differ from what this command line resolved — those two values come from the **assessment**, not from the docs — plus **exactly the Step 4.1 starter set above**, and only for keys the file is silent about. A key you already set is left alone and reported as `advisory: kept <key> = <value> (already set)`, so the tool cannot overwrite a tuned value while claiming to "just enable compaction". The starter set is written whenever the **resulting** mode is `enabled`; a run that stays in `shadow` gets a mode/threshold plan and nothing else. It never picks a `compaction-backend` for you, and it never invents `context-size-tokens` (that is a fact about your provider, not something a shadow log can argue for) — instead it tells you auto-compaction stays dark without it.
+
+```text
+changes: resolved -> user (/home/you/.config/late/config.json)
+  compaction-mode                         shadow  ->  enabled                     # change — sufficiency is ready and the score spread carries no scorer signature, so relocation can start (Step 3.3/3.4)
+  compaction-threshold                    0.35    ->  0.2                         # change — replay: 0.20 relocates 32.5% of segments (kept 27, relocated 13) — inside the 20-35% local jev-gateway band (Step 3.4)
+  compaction-profile                      -       ->  true                        # set — profile-at-admission scores keep/injection/type/role/lifetime, which is what quarantine and the role gate act on (Step 4.1)
+  compaction-max-elide-percent            -       ->  70                          # set — safety tripwire … (Step 4.1)
+  …
+  jev-autocompact-percent                 -       ->  99                          # set — the context-usage percentage (1-100) that fires auto-compaction (Step 4.1)
+12 change(s)
+advisory: jev-autocompact would be on while no context window is declared: auto-compaction stays DARK until context-size-tokens is declared (top level, or per models[] entry), because llama.cpp advertises its window but generic OpenAI-compatible providers often do not
+wrote 12 change(s) to /home/you/.config/late/config.json
+backup: /home/you/.config/late/config.json.bak
+applied the compaction setup plan to /home/you/.config/late/config.json (user layer)
+what did NOT change: /home/you/repos/app/.late/podman-config.json (if any) still shadows this file inside late-podman runs
+```
+
+Afterwards the file holds what Step 4.1 tells a human to write, and Step 6's `-check-compaction` re-verifies it like any other edit. `-compaction-assess` on the same config answers `no changes — config already matches the recommendation`.
+
+**Refusals: refusing *before* touching disk is the feature.** Every refusal below is decided with zero filesystem access, so the answer to "did it half-apply?" is always *no*: no file created, no directory made, no `.bak` written, no partial edit.
+
+| Refusal | Why it refuses |
+| --- | --- |
+| destination is a **read-only mount** | The write would fail mid-flight, possibly after a backup was taken and a temp file staged. |
+| destination is a **container-copy** | The write would *succeed* and be discarded when the container exits — the one failure a green run cannot warn you about later. Fix: run it on the host, or write the project layer with `-compaction-setup-project-config`, which is durable from in here. |
+| **unloadable** destination config | Writing back bytes this run never parsed would replace a file it does not understand. Fix or remove the offending file first. |
+| **degraded** config in hand | `late` could not use the file on disk and is holding its own defaults; saving that would clobber a hand-edited `config.json` with defaults. |
+| the planner refused part of the recommendation | E.g. a fitted threshold of `0`, which `config.json` reads as *unset* (Step 5 rule 2). Applying the surviving rows would be an edit you never saw proposed. |
+| nothing to do | Not a failure: `-compaction-setup-apply` prints `no changes — config already matches the recommendation: nothing to write to <file>, so no file, directory or backup was created` and exits `0`. |
+
+```text
+refused: refusing to write the compaction setup plan to the user layer: /root/.config/late/config.json is not writable here (container-copy). Nothing was written.
+  nothing ever copies a project file back to the user config (/root/.config/late/config.json): late-podman syncs the workspace out and never the config directory.
+  fix: run the same command ON THE HOST, where every layer is a plain file:
+    late -compaction-setup-apply
+  or, from in here, write the workspace layer instead — re-run with -compaction-setup-project-config (/workspace/repos/app/.late/podman-config.json), which late-podman stages into every run of this workspace.
+```
+
+**Exit codes** are the part a script branches on: `0` wrote the plan, or there was nothing to write · `1` refused a write (or the destination could not be read) · `2` the command line has no single meaning — `-compaction-setup` together with `-compaction-setup-apply` ("ask me" vs. "do not ask me"), `-compaction-assess` together with `-compaction-setup-apply` (assess never writes, and apply already prints the plan), `-compaction-assess-json` without `-compaction-assess`, or `-compaction-setup-project-config` with no write in the run. A usage error is answered **without reading the shadow log at all**; a valid command reads it at most once.
+
+**The JSON report is CI-safe.** `-compaction-assess -compaction-assess-json` prints exactly one document and nothing else — no banner, no trailing note, because it is meant to be piped into `jq`. It has **five top-level keys**: `schema_version` (always `1`, and always the first line), `assessment` (the measurement), `plan` (the changes it justifies), `target` (the file a write would touch, with its layer and durability), and `apply` (`requested` / `would_write` / `refused`):
+
+```json
+{
+  "schema_version": 1,
+  "assessment": {
+    "shadow_path": "/home/you/.local/share/late/compaction-shadow.jsonl",
+    "log_present": true,
+    "decisions": 40,
+    "sufficiency": "ready",
+    "calibratability": "thin",
+    "recommendation": { "threshold": 0.2, "source": "relocated-share", "rationale": "replay: 0.20 relocates 32.5% of segments …" },
+    "warnings": [ "…" ]
+  },
+  "plan": { "changes": [], "summary": "no changes — config already matches the recommendation" },
+  "target": { "path": "/home/you/.config/late/config.json", "layer": "user", "durability": "durable", "writable": true },
+  "apply": { "requested": false, "would_write": false, "refused": false }
+}
+```
+
+- `assessment` is the engine's own struct, reused rather than re-declared — so the text report and the JSON cannot disagree about a number.
+- `plan.changes` is **always an array, never `null`**; `plan.summary` is the same string the terminal prints. `would_write` and `refused` are never both `true`.
+- Same input, byte-identical output: no clock, no map ordering, no per-run state enters the document, so two runs against the same log diff clean.
+
+> **Why the false-negative rate is not in the assess report:** a rate needs the segments this session actually *relocated at their own recorded threshold* that an `expand` later asked back, and a shadow log relocates nothing — the numerator and denominator of `-replay-shadow`'s rate are not the numbers a replay row carries, so the report prints the miss **counts** the assessment really has and points at `late -replay-shadow` (Step 3.4, Step 4.4) for the rate.
+
+For layers, durability, and where a write actually lands, see [config-management.md](config-management.md).
+
 ---
 
 ### Step 5: Calibrate Empirical Thresholds
@@ -490,6 +579,11 @@ Complete calibrated `config.json` example (substituting your own fitted `"compac
 | `-calibrate-max-loss` | `0.1` | With `-calibrate-compaction`: maximum fraction `(0–1]` of used segments the fitted thresholds may elide (`0.1` = 10%). |
 | `-calibrate-min-used` | `10` | With `-calibrate-compaction`: minimum used samples required before a group gets its own threshold instead of inheriting. |
 | `-calibrate-samples=<path>` | `""` | With `-calibrate-compaction`: reads usage samples (`{"source","kind","score","tokens","used"}` JSONL) instead of `compaction-shadow.jsonl`. |
+| `-compaction-setup` | `false` | Opens the interactive config/compaction menu at the Compaction step (assess the shadow log → confirm with `y` → write). Needs a terminal on stdin *and* stdout; without one it prints the read-only assessment and writes nothing. The TUI does not start. |
+| `-compaction-assess` | `false` | Judges the default `compaction-shadow.jsonl` and prints the recommendation — population, scorer health, the candidate sweep, the suggested threshold and its source, the next mode, warnings — plus the plan it *would* write, then exits. Read-only; honours `-calibrate-max-loss` / `-calibrate-min-used` when passed explicitly. |
+| `-compaction-assess-json` | `false` | With `-compaction-assess`: prints the same report as a machine-readable `schema_version: 1` document instead of the text table. A format, not a mode — alone it is a usage error (exit `2`). |
+| `-compaction-setup-apply` | `false` | Non-interactive: build the plan from the same evidence, print it, write it to `config.json`, then exit. **Refused — nothing written, no directory, no backup — when the destination cannot persist it** (read-only mount, container copy, degraded or unloadable config). Exit `1` on refusal, `2` on an ambiguous command line. |
+| `-compaction-setup-project-config` | `false` | With `-compaction-setup-apply` or `-compaction-setup`: write to the **project** layer (`<workspace>/.late/podman-config.json`) instead of the user layer. Selects the destination only; it never changes the plan. |
 
 #### Compaction Status in the Footer
 
@@ -863,3 +957,8 @@ Inside `Pipeline.CompactToolOutput(ctx, toolName, output)`:
 - **Driving the TUI in headless scripts/CI:** Bubble Tea requires a PTY and open stdin (e.g., `sleep 300 | timeout 60 script -qec 'late -prompt "…"' /dev/null`).
 - **Approval indicator wording:** the TUI's "approval off" means tool commands are **auto-approved** — nothing is watching them, not that watching is disabled. On this box both `~/.config/late/config.json` (host) and `~/.config/late/podman-config.json` (containers, see the resolver chain under the late-podman note in Part 1) set `permission-mode: "i-promise-i-have-backups-and-will-not-file-issues"` — unattended execution everywhere, by choice, on backups. Historically `late-podman` hard-coded the bypass flag on late's command line (upstream's "yolo" default), which beat any config; the flag is gone, so the mounted config decides, `podman-config.json` states the bypass explicitly, and with no config at all late defaults to `ask-for-user-approval`.
 - **First capture on this fork (2026-11-29, `openrouter` backend):** deliberately useless `yes … | head -120` padding (~13.8k chars, bash) produced 12 segments, every one scored `0.02` with `role: noise` at p ≈ 0.98–1.0, `type: log`, injection 0.01–0.02 — exactly what a calibrated scorer should say about filler. `-replay-shadow=0.2,0.35,0.65`: 12/12 relocated, 2880 tokens saved, false-negative rate 0.0% at every candidate floor. Uniform scores here are discrimination working (the content is uniformly worthless), not a stuck scorer — contrast the clamp signatures above.
+- **`-compaction-assess` creates a default `config.json` — as does every other ordinary `late` invocation.** `late` loads its config early in startup, and loading creates `~/.config/late/config.json` when the file is missing; a "read-only" diagnostic that goes through normal startup therefore leaves that file (and the data directory) behind on a fresh install. The setup path *itself* never saves — it reads its destination by hand, and a refusing run provably created nothing. When you want the facts with no side effect whatsoever, use the `late config` verbs, which never load the config: [config-management.md](config-management.md#late-config-never-creates-a-config-file).
+- **In `late-podman`, the shadow log you are assessing is not project-local.** The `late-podman-sessions` volume is mounted at `/root/.local/share/late` for **every** workspace, so `-compaction-assess` judges one ledger that mixes every project you have ever run in a container (`late config where --json` reports it as `"data_shared": true`). Use it for a global view; do not read a per-project verdict out of it.
+- **`-compaction-setup-apply` refuses inside a throwaway container, and "write the project file instead" is only half an answer.** The refusal is the point: a successful write to the container's own `config.json` is discarded by `run --rm`, so the command stops instead of lying to you. Fix, in order of preference: run `late -compaction-setup-apply` **on the host**, where every layer is a plain file; or from in here, `late -compaction-setup-apply -compaction-setup-project-config`, which writes `<workspace>/.late/podman-config.json` — durable, re-staged into every later run of that workspace, and *that workspace only*. Nothing ever copies a project file back to `~/.config/late/config.json`, so promote it deliberately with `late config sync --from project --to user --apply` on the host.
+- **`-compaction-setup-project-config` targets the workspace you are standing in.** Outside a `late-podman` run the workspace is the process CWD, so a host run from the wrong directory writes a project file into a different repository. `late config where` prints the `project config:` path it would use — read that line before a write, not after.
+- **A refusal means nothing happened.** No `config.json`, no `.late` directory, no `.bak`, no partially applied plan: every refusal (read-only mount, container copy, degraded config, unloadable config, planner refusal) is decided before the first byte of filesystem access, and an empty plan stops even earlier with `no changes — config already matches the recommendation`.
