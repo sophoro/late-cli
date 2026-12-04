@@ -367,7 +367,7 @@ Steps 3.3, 3.4, and 4.1 are a human reading a replay table, then hand-copying tw
 | Command | Writes? | What it is |
 | --- | --- | --- |
 | `-compaction-assess` | **no** | Judges the default `compaction-shadow.jsonl` and prints the verdict (population, scorer health, candidate sweep, sufficiency/calibratability, the recommended threshold and where it came from, the next mode, warnings), then the `WOULD CHANGE` plan. Exits `0` even when there is no shadow log yet. |
-| `-compaction-assess-json` | **no** | With `-compaction-assess`: the same report as one machine-readable `schema_version: 1` document. A **format**, not a mode. |
+| `-compaction-assess-json` | (with the two above) | The **format**, not a mode: the same `schema_version: 1` document instead of prose. With `-compaction-assess` it is the report; with `-compaction-setup-apply` it is the record of the write — and then stdout is **exactly one JSON document and nothing else** (no plan table, no success sentence), because it is meant to be piped into `jq`. Never alone, and never with `-compaction-setup`. |
 | `-compaction-setup-apply` | **yes** | Builds the plan from that same assessment, prints it, then writes it — no prompt. Exits `0` when it wrote (or had nothing to write), `1` when it refused. |
 | `-compaction-setup-project-config` | (with the two above) | Selects the **project** layer (`<workspace>/.late/podman-config.json`) as the write destination instead of the user layer. It selects a file; it never changes the plan. |
 | `-compaction-setup` | only after you press `y` | The interactive config menu, opened at the Compaction step: assess, confirm, write. Needs a terminal on stdin *and* stdout; without one it prints the read-only assessment and writes nothing. |
@@ -375,6 +375,8 @@ Steps 3.3, 3.4, and 4.1 are a human reading a replay table, then hand-copying tw
 ```bash
 late -compaction-assess                 # the verdict and the plan; nothing written
 late -compaction-setup-apply            # write it, from the host
+# the same write, answered for a pipeline: one document on stdout, refusal (if any) on stderr
+late -compaction-setup-apply -compaction-assess-json | jq '.apply | select(.applied)'
 # or with late-podman:
 late-podman -- -compaction-assess
 late-podman -- -compaction-setup-apply -compaction-setup-project-config
@@ -419,9 +421,9 @@ refused: refusing to write the compaction setup plan to the user layer: /root/.c
   or, from in here, write the workspace layer instead — re-run with -compaction-setup-project-config (/workspace/repos/app/.late/podman-config.json), which late-podman stages into every run of this workspace.
 ```
 
-**Exit codes** are the part a script branches on: `0` wrote the plan, or there was nothing to write · `1` refused a write (or the destination could not be read) · `2` the command line has no single meaning — `-compaction-setup` together with `-compaction-setup-apply` ("ask me" vs. "do not ask me"), `-compaction-assess` together with `-compaction-setup-apply` (assess never writes, and apply already prints the plan), `-compaction-assess-json` without `-compaction-assess`, or `-compaction-setup-project-config` with no write in the run. A usage error is answered **without reading the shadow log at all**; a valid command reads it at most once.
+**Exit codes** are the part a script branches on: `0` wrote the plan, or there was nothing to write · `1` refused a write (or the destination could not be read) · `2` the command line has no single meaning — `-compaction-setup` together with `-compaction-setup-apply` ("ask me" vs. "do not ask me"), `-compaction-assess` together with `-compaction-setup-apply` (assess never writes, and apply already prints the plan), `-compaction-assess-json` without `-compaction-assess` **or** `-compaction-setup-apply` (a format with no command to format), `-compaction-setup` together with `-compaction-assess-json` (an interactive question and a machine document are not one command), or `-compaction-setup-project-config` with no write in the run. A usage error is answered **without reading the shadow log at all**; a valid command reads it at most once. The exit code does **not** change with the format: with `-compaction-assess-json` an apply still exits `0` when it wrote (or had nothing to write) and `1` when it refused — and on that `1` it still prints the document, so `jq` can read *why* the run stopped while the human refusal sentence goes to stderr.
 
-**The JSON report is CI-safe.** `-compaction-assess -compaction-assess-json` prints exactly one document and nothing else — no banner, no trailing note, because it is meant to be piped into `jq`. It has **five top-level keys**: `schema_version` (always `1`, and always the first line), `assessment` (the measurement), `plan` (the changes it justifies), `target` (the file a write would touch, with its layer and durability), and `apply` (`requested` / `would_write` / `refused`):
+**The JSON report is CI-safe.** `-compaction-assess -compaction-assess-json` prints exactly one document and nothing else — no banner, no trailing note, because it is meant to be piped into `jq`. So does `-compaction-setup-apply -compaction-assess-json`, which prints that one document **instead of** the plan table, the `wrote N change(s)` line and the scope footer. It is the same document for both commands, and it has **five top-level keys**: `schema_version` (always `1`, and always the first line), `assessment` (the measurement), `plan` (the changes it justifies), `target` (the file a write would touch, with its layer and durability), and `apply` (what this run did — `requested` / `applied` / `would_write` / `refused` / `path` / `scope` / `backup`):
 
 ```json
 {
@@ -437,12 +439,39 @@ refused: refusing to write the compaction setup plan to the user layer: /root/.c
   },
   "plan": { "changes": [], "summary": "no changes — config already matches the recommendation" },
   "target": { "path": "/home/you/.config/late/config.json", "layer": "user", "durability": "durable", "writable": true },
-  "apply": { "requested": false, "would_write": false, "refused": false }
+  "apply": {
+    "requested": false,
+    "applied": false,
+    "would_write": false,
+    "refused": false,
+    "path": "/home/you/.config/late/config.json",
+    "scope": "user — every project on this machine",
+    "backup": ""
+  }
+}
+```
+
+This one is an **assess** run, so nothing was requested and nothing was applied. The same document from `-compaction-setup-apply -compaction-assess-json` after a successful write to the user layer differs only inside `apply`:
+
+```json
+{
+  "requested": true,
+  "applied": true,
+  "would_write": true,
+  "refused": false,
+  "path": "/home/you/.config/late/config.json",
+  "scope": "user — every project on this machine",
+  "backup": "/home/you/.config/late/config.json.bak"
 }
 ```
 
 - `assessment` is the engine's own struct, reused rather than re-declared — so the text report and the JSON cannot disagree about a number.
-- `plan.changes` is **always an array, never `null`**; `plan.summary` is the same string the terminal prints. `would_write` and `refused` are never both `true`.
+- **There is no separate `shadow` block, deliberately:** `assessment` is `compaction.Assessment` verbatim and already carries `shadow_path`, `log_present`, `decisions`, `distinct_segments`, `expands`, `hits`, `used_outcomes` and `malformed`. Emitting those again beside `assessment` would create two numbers for one ledger — the drift this document exists not to have, so five top-level keys is the contract, not six.
+- `apply.path` is the destination this run touched or meant to (the same string `target.path` carries, because both read the one destination the run resolved) and `apply.scope` is how far a write there reaches — `user — every project on this machine` or `project — this workspace only`. Durability says whether the bytes survive; scope says whose settings they change next.
+- `apply.backup` is the `.bak` the apply took. It is `""` when it took none, which happens twice for different reasons: a **refusal** (every refusal decides before any backup is taken) and a **fresh install** (there was no file to copy).
+- `plan.changes` is **always an array, never `null`**; `plan.summary` is the same string the terminal prints.
+- The invariants a script may branch on: `applied` implies `requested`; `applied` and `refused` are never both `true`; `would_write` and `refused` are never both `true`; on a refused apply `applied` is `false` and `backup` is `""`.
+- `schema_version` **stays `1`** for all of the above. The apply facts are new keys inside an existing block — no key was renamed and none changed meaning — so a consumer pinned to `jq -e '.schema_version == 1'` keeps working unchanged.
 - Same input, byte-identical output: no clock, no map ordering, no per-run state enters the document, so two runs against the same log diff clean.
 
 > **Why the false-negative rate is not in the assess report:** a rate needs the segments this session actually *relocated at their own recorded threshold* that an `expand` later asked back, and a shadow log relocates nothing — the numerator and denominator of `-replay-shadow`'s rate are not the numbers a replay row carries, so the report prints the miss **counts** the assessment really has and points at `late -replay-shadow` (Step 3.4, Step 4.4) for the rate.
@@ -581,7 +610,7 @@ Complete calibrated `config.json` example (substituting your own fitted `"compac
 | `-calibrate-samples=<path>` | `""` | With `-calibrate-compaction`: reads usage samples (`{"source","kind","score","tokens","used"}` JSONL) instead of `compaction-shadow.jsonl`. |
 | `-compaction-setup` | `false` | Opens the interactive config/compaction menu at the Compaction step (assess the shadow log → confirm with `y` → write). Needs a terminal on stdin *and* stdout; without one it prints the read-only assessment and writes nothing. The TUI does not start. |
 | `-compaction-assess` | `false` | Judges the default `compaction-shadow.jsonl` and prints the recommendation — population, scorer health, the candidate sweep, the suggested threshold and its source, the next mode, warnings — plus the plan it *would* write, then exits. Read-only; honours `-calibrate-max-loss` / `-calibrate-min-used` when passed explicitly. |
-| `-compaction-assess-json` | `false` | With `-compaction-assess`: prints the same report as a machine-readable `schema_version: 1` document instead of the text table. A format, not a mode — alone it is a usage error (exit `2`). |
+| `-compaction-assess-json` | `false` | The machine-readable `schema_version: 1` document instead of prose. A format, not a mode — it accompanies `-compaction-assess` (the report) **or** `-compaction-setup-apply` (the record of the write: stdout is then exactly one JSON document, with the refusal sentence on stderr). Alone, or with `-compaction-setup`, it is a usage error (exit `2`). |
 | `-compaction-setup-apply` | `false` | Non-interactive: build the plan from the same evidence, print it, write it to `config.json`, then exit. **Refused — nothing written, no directory, no backup — when the destination cannot persist it** (read-only mount, container copy, degraded or unloadable config). Exit `1` on refusal, `2` on an ambiguous command line. |
 | `-compaction-setup-project-config` | `false` | With `-compaction-setup-apply` or `-compaction-setup`: write to the **project** layer (`<workspace>/.late/podman-config.json`) instead of the user layer. Selects the destination only; it never changes the plan. |
 

@@ -89,7 +89,7 @@ func setupFlagsDesc(f compactionSetupFlags) string {
 	return strings.Join(on, " ")
 }
 
-// compactionSetupRules restates the four exclusions independently of
+// compactionSetupRules restates the five exclusions independently of
 // validateCompactionSetupFlags: the combination each one fires on, and the
 // flag names its message must call out. The test asserts the function and this
 // table agree on all 32 combinations — including that exactly the combinations
@@ -99,9 +99,15 @@ var compactionSetupRules = []struct {
 	fires    func(compactionSetupFlags) bool
 	mustName []string
 }{
-	{"assess-json-needs-assess",
-		func(f compactionSetupFlags) bool { return f.assessJSON && !f.assess },
-		[]string{"-compaction-assess-json", "-compaction-assess"}},
+	{"assess-json-needs-a-command",
+		// The format rides on EITHER command that produces output: the
+		// read-only report or the write's record. It is the bare format,
+		// with neither of them, that has nothing to format.
+		func(f compactionSetupFlags) bool { return f.assessJSON && !f.assess && !f.apply },
+		[]string{"-compaction-assess-json", "-compaction-assess", "-compaction-setup-apply"}},
+	{"menu-and-machine-output",
+		func(f compactionSetupFlags) bool { return f.setup && f.assessJSON },
+		[]string{"-compaction-setup", "-compaction-assess-json"}},
 	{"setup-and-apply-are-one-write",
 		func(f compactionSetupFlags) bool { return f.setup && f.apply },
 		[]string{"-compaction-setup", "-compaction-setup-apply"}},
@@ -115,21 +121,26 @@ var compactionSetupRules = []struct {
 
 // wantValidCompactionSetupCombos enumerates the accepted combinations by hand
 // rather than deriving them, so the test would notice a rule silently
-// loosened: JSON rides on assess, the destination selector rides on a write,
-// and the menu and the unattended apply never appear together with each other
-// or with the read-only assess.
+// loosened: JSON rides on assess OR on the write, the destination selector rides
+// on a write, and the menu never appears together with the unattended apply,
+// with the read-only assess, or with a format it cannot honour.
+//
+// The two `apply+assess-json` rows are the point of this list for CI: "apply,
+// and tell me what happened in JSON" is one command, and before it was a usage
+// error the only machine-readable answer came from the command that writes
+// nothing.
 var wantValidCompactionSetupCombos = map[string]bool{
-	"empty":                       true,
-	"assess":                      true,
-	"assess+assess-json":          true,
-	"setup":                       true,
-	"setup+project-config":        true,
-	"setup+assess":                true,
-	"setup+assess+project-config": true,
-	"setup+assess+assess-json":    true,
-	"setup+assess+assess-json+project-config": true,
-	"apply":                true,
-	"apply+project-config": true,
+	"empty":                            true,
+	"assess":                           true,
+	"assess+assess-json":               true,
+	"setup":                            true,
+	"setup+project-config":             true,
+	"setup+assess":                     true,
+	"setup+assess+project-config":      true,
+	"apply":                            true,
+	"assess-json+apply":                true,
+	"apply+project-config":             true,
+	"assess-json+apply+project-config": true,
 }
 
 func TestValidateCompactionSetupFlags(t *testing.T) {
@@ -258,6 +269,96 @@ func namesAnySetFlag(msg string, f compactionSetupFlags) bool {
 		}
 	}
 	return false
+}
+
+// --- the JSON format × each command -----------------------------------------
+//
+// TestValidateCompactionSetupFlags already walks all 32 combinations against
+// compactionSetupRules, so this table is not new coverage of the bits — it is
+// the readable statement of the ones a CI author actually types, and the reason
+// each answer is what it is. It is written by hand for the same reason the rule
+// table is: a test derived from the production rules could not notice a rule
+// quietly dropped, and `-compaction-assess-json` is the one flag whose meaning
+// changed here (it used to ride on assess alone).
+func TestValidateCompactionSetupFlagsJSONMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		flags   compactionSetupFlags
+		wantOK  bool
+		mustSay string // a fragment of the advice, when the pair is refused
+	}{
+		{"apply+json is the automated run CI wants",
+			compactionSetupFlags{apply: true, assessJSON: true}, true, ""},
+		{"apply+json+project-config selects the layer it writes",
+			compactionSetupFlags{apply: true, assessJSON: true, projectConfig: true}, true, ""},
+		{"assess+json is the read-only report",
+			compactionSetupFlags{assess: true, assessJSON: true}, true, ""},
+		{"json alone has no output to format",
+			compactionSetupFlags{assessJSON: true}, false, "-compaction-setup-apply -compaction-assess-json"},
+		{"setup+json is a question and a pipe at once",
+			compactionSetupFlags{setup: true, assessJSON: true}, false, "-compaction-setup-apply -compaction-assess-json"},
+		{"assess+apply is check-and-commit in one run",
+			compactionSetupFlags{assess: true, apply: true}, false, "pass one of them"},
+		{"assess+apply+json is refused for the same reason, once per rule",
+			compactionSetupFlags{assess: true, apply: true, assessJSON: true}, false, "pass one of them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := validateCompactionSetupFlags(tc.flags)
+			if tc.wantOK {
+				if len(problems) != 0 {
+					t.Fatalf("%s must be accepted, got %q", setupFlagsDesc(tc.flags), problems)
+				}
+				return
+			}
+			if len(problems) == 0 {
+				t.Fatalf("%s must be refused, got no problem at all", setupFlagsDesc(tc.flags))
+			}
+			if !strings.Contains(strings.Join(problems, "\n"), tc.mustSay) {
+				t.Errorf("%s: the advice must name %q, got:\n%q", tc.name, tc.mustSay, problems)
+			}
+			// Every refusal is a usage error, so it is the dispatch's exit 2 —
+			// and it stays one line per problem, printed before anything is
+			// measured (the 32-way walk in
+			// TestRunCompactionSetupCLIUsageErrorsIsExit2 pins the "before").
+			var out, errOut bytes.Buffer
+			if code := runCompactionSetupCLI(&out, &errOut, configenv.Environment{}, tc.flags, shadowResolved(), math.NaN(), 0); code != 2 {
+				t.Errorf("%s: exit code = %d, want 2 (usage); stdout:\n%s\nstderr:\n%s", tc.name, code, out.String(), errOut.String())
+			}
+		})
+	}
+
+	// The diagnostics axis, restated for the pairing that changed: a diagnostic
+	// still conflicts with an apply exactly as it always did, and it now
+	// conflicts with the JSON format riding on that apply too — ONE PROBLEM PER
+	// PAIR, which is the rule this file has always had ("a user who passed three
+	// flags deserves to learn which of them cost which"). The full 5 × 3 table
+	// lives in TestValidateCompactionSetupFlagsConflictsWithDiagnostics; this is
+	// the regression guard for the new combination specifically, and it is what
+	// says the previous step's exclusivity rules did not regress when apply
+	// became a command the format may accompany.
+	for _, d := range compactionDiagnosticSelections {
+		t.Run("apply+json+"+d.name, func(t *testing.T) {
+			var f compactionSetupFlags
+			f.apply = true
+			f.assessJSON = true
+			d.set(&f)
+			problems := validateCompactionSetupFlags(f)
+			if len(problems) != 2 {
+				t.Fatalf("apply+json %s must produce one problem per conflicting pair (2), got %q", d.flag, problems)
+			}
+			for _, setupFlag := range []string{"-compaction-setup-apply", "-compaction-assess-json"} {
+				pair := 0
+				for _, p := range problems {
+					if strings.Contains(p, setupFlag) && strings.Contains(p, d.flag) {
+						pair++
+					}
+				}
+				if pair != 1 {
+					t.Errorf("exactly one problem must name %s together with %s, got %d of %q", setupFlag, d.flag, pair, problems)
+				}
+			}
+		})
+	}
 }
 
 // --- setup flag × diagnostic -------------------------------------------------
@@ -1611,9 +1712,314 @@ func TestRenderAssessJSONEncoding(t *testing.T) {
 	})
 }
 
+// assessJSONApplyKeys is the `apply` block's contract, in declaration order:
+// the four answers the plan and the flags give, plus the three facts about the
+// write itself. `refusals` is the one key that may be ABSENT (omitempty), which
+// is why it is not in this list — every other key is always rendered, because a
+// consumer that has to distinguish "false" from "not reported" is a consumer
+// with a nil check in every script.
+var assessJSONApplyKeys = []string{"requested", "applied", "would_write", "refused", "path", "scope", "backup"}
+
+// assessJSONApplyFacts is the `apply` block as a CI script reads it. `refusals`
+// is deliberately NOT a field: it is the planner's list rather than a flag, it
+// is omitempty so it cannot be compared, and the tests that care about it look
+// at the raw key.
+type assessJSONApplyFacts struct {
+	Requested  bool   `json:"requested"`
+	Applied    bool   `json:"applied"`
+	WouldWrite bool   `json:"would_write"`
+	Refused    bool   `json:"refused"`
+	Path       string `json:"path"`
+	Scope      string `json:"scope"`
+	Backup     string `json:"backup"`
+}
+
+// assessJSONSoleDocument asserts that `out` is EXACTLY ONE JSON document with
+// nothing around it, the way `jq` asserts it: decode a value, then require the
+// stream to be finished. A banner or a trailing sentence fails the first decode;
+// a second document — the failure a "print the document and nothing else" path
+// can produce by forgetting one Fprintln — fails the second.
+func assessJSONSoleDocument(t *testing.T, out string) map[string]json.RawMessage {
+	t.Helper()
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("stdout is not valid JSON:\n%s", out)
+	}
+	dec := json.NewDecoder(strings.NewReader(out))
+	if err := dec.Decode(new(json.RawMessage)); err != nil {
+		t.Fatalf("stdout does not decode as one JSON document: %v\n%s", err, out)
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		t.Errorf("stdout carries more than one JSON value (the second decode got %v, want EOF):\n%s", err, out)
+	}
+	top := assessJSONTop(t, out)
+	if len(top) != len(assessJSONTopLevelKeys) {
+		t.Errorf("the envelope has %d top-level keys, want exactly the %d documented ones (%v):\n%s",
+			len(top), len(assessJSONTopLevelKeys), assessJSONTopLevelKeys, out)
+	}
+	for _, want := range assessJSONTopLevelKeys {
+		if _, ok := top[want]; !ok {
+			t.Errorf("missing top-level key %q", want)
+		}
+	}
+	return top
+}
+
+// assessJSONReadApply decodes the `apply` block from a rendered document and
+// checks the four invariants the type promises, so every test that looks at a
+// run's answer checks them once here rather than re-listing them at each call.
+func assessJSONReadApply(t *testing.T, top map[string]json.RawMessage) assessJSONApplyFacts {
+	t.Helper()
+	obj := assessJSONObj(t, top["apply"], "apply")
+	for _, want := range assessJSONApplyKeys {
+		if _, ok := obj[want]; !ok {
+			t.Errorf("apply.%s is missing; the key is always rendered: %s", want, top["apply"])
+		}
+	}
+	var facts assessJSONApplyFacts
+	if err := json.Unmarshal(top["apply"], &facts); err != nil {
+		t.Fatalf("the apply block is not what the schema says: %v\n%s", err, top["apply"])
+	}
+	// THE INVARIANTS. Each is a state of the world that cannot happen, and each
+	// is a different lie to a CI job: a write nobody asked for, a write that
+	// both landed and did not, and a run that both reached the disk and stopped.
+	if facts.Applied && !facts.Requested {
+		t.Errorf("applied=true with requested=false: the document reports a write nobody asked for")
+	}
+	if facts.Applied && facts.Refused {
+		t.Errorf("applied=true and refused=true: one run cannot both write and refuse (%s)", top["apply"])
+	}
+	if facts.WouldWrite && facts.Refused {
+		t.Errorf("would_write=true and refused=true: the run cannot both reach the disk and stop (%s)", top["apply"])
+	}
+	if facts.Refused && facts.Applied {
+		t.Errorf("a refused apply must report applied=false (%s)", top["apply"])
+	}
+	return facts
+}
+
+// TestAssessJSONApplyBlock pins the write-shaped half of the document: the key
+// set and order, the three outcomes an apply can end in, what withApplyResult
+// does to each flag, the scope wording for both layers, and the two things this
+// document must NOT grow — a second copy of the shadow-log numbers, and a schema
+// version that moved.
+func TestAssessJSONApplyBlock(t *testing.T) {
+	a := assessFullReportFixture()
+	env := assessJSONEnvFixture()
+	const dest = "/home/u/.config/late/config.json"
+	plan := assessJSONPlanFixture()
+
+	// The three outcomes, in the order a run can reach them. `refused` here is
+	// the destination refusing a plan that had rows — the case that makes
+	// would_write have to be cleared, and the one a read-only container hits.
+	outcomes := []struct {
+		name string
+		// run completes the envelope the way runCompactionSetupApply does.
+		run       func(assessJSONEnvelope) assessJSONEnvelope
+		wantFacts assessJSONApplyFacts
+	}{
+		{
+			name: "wrote the plan (a file existed, so it was backed up)",
+			run: func(e assessJSONEnvelope) assessJSONEnvelope {
+				return e.withApplyResult(dest, dest+".bak", nil)
+			},
+			wantFacts: assessJSONApplyFacts{
+				Requested: true, Applied: true, WouldWrite: true, Refused: false,
+				Path: dest, Scope: assessJSONScope("user"), Backup: dest + ".bak",
+			},
+		},
+		{
+			name: "wrote a fresh install (nothing to back up)",
+			run: func(e assessJSONEnvelope) assessJSONEnvelope {
+				return e.withApplyResult(dest, "", nil)
+			},
+			wantFacts: assessJSONApplyFacts{
+				Requested: true, Applied: true, WouldWrite: true, Refused: false,
+				Path: dest, Scope: assessJSONScope("user"), Backup: "",
+			},
+		},
+		{
+			name: "refused by the destination",
+			run: func(e assessJSONEnvelope) assessJSONEnvelope {
+				return e.withApplyResult("", "", errors.New("refusing to write the compaction setup plan to the user layer: it is not writable here (read-only)"))
+			},
+			wantFacts: assessJSONApplyFacts{
+				Requested: true, Applied: false, WouldWrite: false, Refused: true,
+				Path: dest, Scope: assessJSONScope("user"), Backup: "",
+			},
+		},
+	}
+
+	for _, oc := range outcomes {
+		t.Run(oc.name, func(t *testing.T) {
+			out := assessJSONRender(t, oc.run(buildAssessJSON(a, plan, env, "user", dest, true)))
+			top := assessJSONSoleDocument(t, out)
+			facts := assessJSONReadApply(t, top)
+
+			if facts != oc.wantFacts {
+				t.Errorf("the apply block says %+v, want %+v:\n%s", facts, oc.wantFacts, out)
+			}
+			// The refusal sentence stays on stderr: `refusals` is the PLANNER's
+			// list, and a write-boundary refusal is not a planner row — so for
+			// this fixture (a plan with rows and no planner refusals) the key is
+			// absent in every outcome, including the refused one.
+			if raw := assessJSONObj(t, top["apply"], "apply"); raw["refusals"] != nil {
+				t.Errorf("refusals must carry only the planner's own rows, got %s", raw["refusals"])
+			}
+			// apply.path is target.path: both come off the one destination the
+			// run resolved, so the block can name its file without a second
+			// answer for one fact.
+			target := assessJSONObj(t, top["target"], "target")
+			var targetPath string
+			if err := json.Unmarshal(target["path"], &targetPath); err != nil {
+				t.Fatalf("target.path is not a string: %v", err)
+			}
+			if facts.Path != targetPath {
+				t.Errorf("apply.path %q disagrees with target.path %q", facts.Path, targetPath)
+			}
+		})
+	}
+
+	t.Run("the apply block is exactly the documented keys, in declaration order", func(t *testing.T) {
+		out := assessJSONRender(t, buildAssessJSON(a, plan, env, "user", dest, true).withApplyResult(dest, dest+".bak", nil))
+		obj := assessJSONObj(t, assessJSONTop(t, out)["apply"], "apply")
+		for _, want := range assessJSONApplyKeys {
+			if _, ok := obj[want]; !ok {
+				t.Errorf("missing apply key %q in:\n%s", want, out)
+			}
+		}
+		for got := range obj {
+			if got == "refusals" {
+				continue // omitempty: absent for a plan with nothing to report
+			}
+			known := false
+			for _, want := range assessJSONApplyKeys {
+				if got == want {
+					known = true
+					break
+				}
+			}
+			if !known {
+				t.Errorf("unexpected apply key %q: adding a field is fine, renaming one breaks every consumer pinned to it", got)
+			}
+		}
+		prev := -1
+		// Search inside the block's own bytes: `target` renders the same key
+		// names (`path`) a few lines earlier in the document, and a whole-
+		// document scan would find that one instead.
+		applyRaw := string(assessJSONTop(t, out)["apply"])
+		for _, want := range assessJSONApplyKeys {
+			idx := strings.Index(applyRaw, "\""+want+"\": ")
+			if idx < 0 {
+				t.Errorf("apply key %q is not rendered in:\n%s", want, applyRaw)
+				continue
+			}
+			if idx <= prev {
+				t.Errorf("apply key %q is out of declaration order (index %d, previous %d)", want, idx, prev)
+			}
+			prev = idx
+		}
+	})
+
+	t.Run("scope names the reach of the layer in the package's own words", func(t *testing.T) {
+		// The user layer is every project on this machine, and the phrase is
+		// `late config where`'s, reused rather than re-spelled — one scope
+		// sentence per layer, everywhere.
+		if got, want := assessJSONScope(string(configenv.LayerUser)), configScopeLine; got != want {
+			t.Errorf("user scope = %q, want the shared config scope line %q", got, want)
+		}
+		if !strings.Contains(assessJSONScope(string(configenv.LayerUser)), "every project on this machine") {
+			t.Errorf("the user scope must say the write reaches every project: %q", assessJSONScope(string(configenv.LayerUser)))
+		}
+		project := assessJSONScope(string(configenv.LayerProject))
+		if !strings.HasPrefix(project, string(configenv.LayerProject)+" — ") {
+			t.Errorf("the project scope must open with the layer word, like the user one: %q", project)
+		}
+		if !strings.Contains(project, "workspace") {
+			t.Errorf("the project scope must say the write reaches this workspace: %q", project)
+		}
+		if project == assessJSONScope(string(configenv.LayerUser)) {
+			t.Error("the two layers cannot have the same scope: a project write does not reach the host")
+		}
+		// A project-layer run carries it into the document too.
+		out := assessJSONRender(t, buildAssessJSON(a, plan, env, string(configenv.LayerProject), "/repo/.late/podman-config.json", true))
+		facts := assessJSONReadApply(t, assessJSONTop(t, out))
+		if facts.Scope != project {
+			t.Errorf("a project run's scope = %q, want %q", facts.Scope, project)
+		}
+	})
+
+	t.Run("there is no shadow block, and the assessment carries every number", func(t *testing.T) {
+		// THE ONE-LINE WHY, in code: `assessment` IS compaction.Assessment
+		// reused verbatim, so a top-level `shadow` block would restate numbers
+		// that already have one home in this document — two answers for one
+		// fact, and the drift this package keeps eliminating. docs/jev-compaction
+		// .md says the same next to the key list; if either changes, so does the
+		// other.
+		out := assessJSONRender(t, buildAssessJSON(a, plan, env, "user", dest, true))
+		top := assessJSONTop(t, out)
+		for _, forbidden := range []string{"shadow", "shadow_log", "log", "population"} {
+			if _, ok := top[forbidden]; ok {
+				t.Errorf("top-level key %q duplicates what `assessment` already carries (see the envelope's doc comment):\n%s", forbidden, out)
+			}
+		}
+		// And the numbers a `shadow` block would have carried are in
+		// `assessment`, so nothing was lost by not adding one.
+		measurement := assessJSONObj(t, top["assessment"], "assessment")
+		for _, want := range []string{
+			"shadow_path", "log_present", "decisions", "distinct_segments",
+			"expands", "hits", "used_outcomes", "malformed",
+		} {
+			if _, ok := measurement[want]; !ok {
+				t.Errorf("assessment.%s is missing — the reason there is no shadow block is that these are already here", want)
+			}
+		}
+	})
+
+	t.Run("schema_version stays 1 for an apply document", func(t *testing.T) {
+		// Additions only: no existing key changed meaning, so the number a CI
+		// job pins must not move.
+		out := assessJSONRender(t, buildAssessJSON(a, plan, env, "user", dest, true).withApplyResult(dest, "", nil))
+		var v int
+		if err := json.Unmarshal(assessJSONTop(t, out)["schema_version"], &v); err != nil {
+			t.Fatalf("schema_version is not a JSON number: %v", err)
+		}
+		if v != 1 {
+			t.Errorf("schema_version = %d, want 1: the apply facts are new keys, not a new schema", v)
+		}
+		if v != assessJSONSchemaVersion {
+			t.Errorf("schema_version %d disagrees with assessJSONSchemaVersion %d", v, assessJSONSchemaVersion)
+		}
+	})
+
+	t.Run("the same apply envelope encodes to the same bytes twice", func(t *testing.T) {
+		// The determinism promise now covers the write-shaped half too: an apply
+		// artefact diffed against last night's must differ only where the run
+		// differed, so nothing clock-shaped may enter withApplyResult.
+		build := func() string {
+			return assessJSONRender(t, buildAssessJSON(a, plan, assessJSONEnvFixture(), "user", dest, true).
+				withApplyResult(dest, dest+".bak", nil))
+		}
+		first := build()
+		for i := 0; i < 8; i++ {
+			if got := build(); got != first {
+				t.Fatalf("render %d differs from the first render:\n--- want ---\n%s\n--- got ---\n%s", i, first, got)
+			}
+		}
+		// A refusal renders identically twice as well — the other half of the
+		// artefact a CI job keeps.
+		refused := func() string {
+			return assessJSONRender(t, buildAssessJSON(a, plan, env, "user", dest, true).
+				withApplyResult("", "", errors.New("not writable here")))
+		}
+		if firstRefused, second := refused(), refused(); firstRefused != second {
+			t.Errorf("two renders of one refusal differ:\n--- want ---\n%s\n--- got ---\n%s", firstRefused, second)
+		}
+	})
+}
+
 // --- running the two modes ---------------------------------------------------
 //
-// Everything above pins pure functions against fixtures. The three tests here
+// Everything above pins pure functions against fixtures. The tests here
 // pin the runners, which are the only code in this file that touches a disk, so
 // they use the opposite apparatus: a REAL temp config home and workspace
 // (compaction_plan_test.go's planWriteFixture) plus an Environment VALUE built by
@@ -1697,7 +2103,7 @@ func TestRunCompactionSetupApplyWritesThePlan(t *testing.T) {
 	env := f.durableHost()
 	var out, errOut bytes.Buffer
 
-	code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+	code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false, false)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (a durable host and a writable plan have nothing to refuse)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 	}
@@ -1793,7 +2199,7 @@ func TestRunCompactionSetupApplyRefusesADestinationThatCannotPersist(t *testing.
 			env := f.environment(tc.durability, true)
 			var out, errOut bytes.Buffer
 
-			code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+			code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false, false)
 			if code != 1 {
 				t.Fatalf("exit code = %d, want 1 (the destination cannot keep the bytes)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 			}
@@ -1831,7 +2237,7 @@ func TestRunCompactionSetupApplyEmptyPlanIsSuccess(t *testing.T) {
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
-		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), noChangeAssessment(), false)
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), noChangeAssessment(), false, false)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0 (a config that already matches the recommendation is a success)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -1857,7 +2263,7 @@ func TestRunCompactionSetupApplyEmptyPlanIsSuccess(t *testing.T) {
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
-		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false, false)
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1 (a file this run could not parse must never be written over)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -1871,6 +2277,259 @@ func TestRunCompactionSetupApplyEmptyPlanIsSuccess(t *testing.T) {
 			t.Errorf("the plan must be printed even when the write is then refused, got:\n%s", out.String())
 		}
 		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestRunCompactionSetupApplyAsJSON is the CI half of the applying route:
+// `-compaction-setup-apply -compaction-assess-json` writes the plan and answers
+// about it in one machine-readable document. Every case asserts the same three
+// things together, because each is a different way the pairing could be broken
+// while still exiting correctly:
+//
+//   - stdout is EXACTLY ONE document (no plan table, no "wrote N change(s)", no
+//     scope footer, no trailing sentence) — asserted by decoding all of it and
+//     then requiring the stream to be finished, which is what `jq` does;
+//   - the `apply` block tells the truth about the write, including the
+//     destination and the layer's reach, so a script needs no second source;
+//   - the disk agrees: the happy path reloads to what the plan promised and the
+//     refusal leaves every path under the root exactly as it found it.
+//
+// The refusal case is the one that justifies the whole feature: exit 1 says
+// something went wrong and nothing else says what, and the run that stopped is
+// precisely the run a pipeline has to be able to read.
+func TestRunCompactionSetupApplyAsJSON(t *testing.T) {
+	t.Run("a write prints the document alone and nothing else", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false, true)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (a durable host and a writable plan have nothing to refuse)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("a successful apply wrote %q to stderr, want nothing", errOut.String())
+		}
+
+		// ONE document, from the first byte to the last.
+		top := assessJSONSoleDocument(t, out.String())
+		if !strings.HasPrefix(out.String(), "{\n") {
+			t.Errorf("stdout must open on the document itself, got:\n%s", out.String())
+		}
+
+		// No prose survived the format switch — the three lines the text route
+		// prints are the three that would break a pipe.
+		stdout := out.String()
+		for _, forbidden := range []string{
+			"wrote 13 change(s)", "backup: ", "applied the compaction setup plan",
+			"what did NOT change", "changes: " + compactionChangesFromLabel, "advisory: ",
+		} {
+			if strings.Contains(stdout, forbidden) {
+				t.Errorf("the JSON route must print no prose (%q found) — the document carries it:\n%s", forbidden, stdout)
+			}
+		}
+
+		facts := assessJSONReadApply(t, top)
+		if !facts.Requested {
+			t.Error("apply.requested = false; this run came through the applying path")
+		}
+		if !facts.Applied {
+			t.Error("apply.applied = false after a write that succeeded")
+		}
+		if facts.Refused {
+			t.Error("apply.refused = true after a write that succeeded")
+		}
+		if !facts.WouldWrite {
+			t.Error("apply.would_write = false for a plan with 13 rows and no planner refusal")
+		}
+		if facts.Path != f.configPath {
+			t.Errorf("apply.path = %q, want the destination that was written (%q)", facts.Path, f.configPath)
+		}
+		// The scope names the user layer in the package's own words: a write
+		// here is every project on this machine, and a CI job posting this
+		// artefact to a channel owes a reader which one it changed.
+		if facts.Scope != configScopeLine {
+			t.Errorf("apply.scope = %q, want the shared user-layer scope line %q", facts.Scope, configScopeLine)
+		}
+		if !strings.Contains(facts.Scope, string(configenv.LayerUser)) {
+			t.Errorf("apply.scope = %q, must name the user layer", facts.Scope)
+		}
+		if facts.Backup != f.configPath+".bak" {
+			t.Errorf("apply.backup = %q, want %q", facts.Backup, f.configPath+".bak")
+		}
+
+		// The document's claim about the backup is checked against the file
+		// system, not against itself: the .bak exists and holds the original
+		// bytes, which is what makes `backup` a fact a restore can use.
+		backed, err := os.ReadFile(facts.Backup)
+		if err != nil {
+			t.Fatalf("the backup the document names does not exist: %v", err)
+		}
+		if string(backed) != setupApplyOriginal {
+			t.Errorf("backup = %q, want the original bytes %q", backed, setupApplyOriginal)
+		}
+
+		// And the file really changed: 13 keys written are worth nothing if the
+		// next run cannot read them.
+		reloaded := readWrittenPlanConfig(t, f.configPath)
+		assertWrittenPlanConfigReadsBack(t, reloaded)
+		if reloaded.Theme != "gruvbox" {
+			t.Errorf("theme = %q, want gruvbox: the write goes onto the destination, not onto a blank config", reloaded.Theme)
+		}
+		current, err := os.ReadFile(f.configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", f.configPath, err)
+		}
+		if string(current) == setupApplyOriginal {
+			t.Error("config.json still holds its original bytes, so nothing was written")
+		}
+	})
+
+	t.Run("a refused write prints the document, exits 1, and touches nothing", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+
+		// Prove the disk would have taken it, so the refusal is the
+		// environment's answer and not a filesystem accident.
+		probe := filepath.Join(f.configDir, "probe-is-writable")
+		if err := os.WriteFile(probe, []byte("writable"), 0o600); err != nil {
+			t.Fatalf("the fixture's config dir is not writable, so this case cannot prove the refusal came from the environment: %v", err)
+		}
+		if err := os.Remove(probe); err != nil {
+			t.Fatalf("Remove(%s): %v", probe, err)
+		}
+
+		env := f.environment(configenv.ReadOnlyMount, true)
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false, true)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (the destination cannot keep the bytes)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+
+		// The artefact is still exactly one document: a refusal is the answer a
+		// CI job most needs to parse, so the format does not degrade into prose
+		// when the run stops.
+		top := assessJSONSoleDocument(t, out.String())
+		facts := assessJSONReadApply(t, top)
+		if facts.Applied {
+			t.Error("apply.applied = true on a run that refused")
+		}
+		if !facts.Refused {
+			t.Error("apply.refused = false on a run that refused; the document must say so")
+		}
+		if facts.Backup != "" {
+			t.Errorf("apply.backup = %q, want \"\": every refusal happens before a backup is taken", facts.Backup)
+		}
+		if facts.WouldWrite {
+			t.Error("apply.would_write = true alongside refused: the run reached no disk")
+		}
+		if !facts.Requested {
+			t.Error("apply.requested = false on the applying path")
+		}
+		// A refusal still names the file it refused and how far a write there
+		// would have reached — that is the pair that says "run this on the host".
+		if facts.Path != f.configPath {
+			t.Errorf("apply.path = %q, want the destination that was refused (%q)", facts.Path, f.configPath)
+		}
+		if facts.Scope != configScopeLine {
+			t.Errorf("apply.scope = %q, want %q", facts.Scope, configScopeLine)
+		}
+		// The plan the run refused is still inside the document, so the reader
+		// knows what was almost written.
+		planObj := assessJSONObj(t, top["plan"], "plan")
+		if !json.Valid(planObj["changes"]) {
+			t.Errorf("plan.changes must be an array even on a refusal, got %s", planObj["changes"])
+		}
+		if summary := string(planObj["summary"]); !strings.Contains(summary, "13 change(s)") {
+			t.Errorf("the document must carry the refused plan (summary %s)", summary)
+		}
+
+		// stderr keeps the human refusal, verbatim and unchanged by the format:
+		// the shared guidance the text route prints, host command included.
+		stderr := errOut.String()
+		for _, want := range []string{"refused:", "not writable here", planSetupApplyHostCommand, "ON THE HOST"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr must carry the shared refusal guidance (%q), got:\n%s", want, stderr)
+			}
+		}
+		if strings.Contains(stderr, "{") {
+			t.Errorf("stderr must stay prose, with no document fragment in it:\n%s", stderr)
+		}
+
+		// The file is untouched — no config.json rewrite, no .bak, no directory.
+		f.assertNothingTouchedDisk(t)
+		untouched, err := os.ReadFile(f.configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", f.configPath, err)
+		}
+		if string(untouched) != setupApplyOriginal {
+			t.Errorf("a refused apply changed config.json to %q, want the original %q", untouched, setupApplyOriginal)
+		}
+	})
+
+	t.Run("nothing to write is exit 0, one document, and no file", func(t *testing.T) {
+		// The fresh-install case: the plan has no rows, so the run must not
+		// create the file it was told to write — and must still answer in the
+		// same shape, with applied=false and refused=false telling the whole
+		// story ("nothing to do" is not "refused").
+		f := newPlanWriteFixture(t, "")
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), noChangeAssessment(), false, true)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (a config that already matches the recommendation is a success)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing: an empty plan is not a failure", errOut.String())
+		}
+		top := assessJSONSoleDocument(t, out.String())
+		facts := assessJSONReadApply(t, top)
+		if !facts.Requested {
+			t.Error("apply.requested = false on the applying path")
+		}
+		if facts.Applied || facts.Refused || facts.WouldWrite {
+			t.Errorf("a run with nothing to do must answer applied=false refused=false would_write=false, got %+v", facts)
+		}
+		if facts.Backup != "" {
+			t.Errorf("apply.backup = %q, want \"\" (no write, so no backup)", facts.Backup)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("the document is the same one assess prints, with the write filled in", func(t *testing.T) {
+		// One schema, two commands: a consumer pinned to the assess document must
+		// keep working when the job adds -compaction-setup-apply. Same fixture,
+		// same assessment, and the ONLY differences are inside `apply`.
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var assessed, applied, errOut bytes.Buffer
+
+		if code := runCompactionAssess(&assessed, &errOut, env, setupApplyAssessment(), shadowResolved(), true, false); code != 0 {
+			t.Fatalf("assess exit code = %d, stderr:\n%s", code, errOut.String())
+		}
+		if code := runCompactionSetupApply(&applied, &errOut, env, shadowResolved(), setupApplyAssessment(), false, true); code != 0 {
+			t.Fatalf("apply exit code = %d, stderr:\n%s", code, errOut.String())
+		}
+
+		assessTop := assessJSONSoleDocument(t, assessed.String())
+		applyTop := assessJSONSoleDocument(t, applied.String())
+		for _, key := range []string{"schema_version", "assessment", "plan", "target"} {
+			if string(assessTop[key]) != string(applyTop[key]) {
+				t.Errorf("the two commands disagree about %q:\nassess: %s\napply:  %s", key, assessTop[key], applyTop[key])
+			}
+		}
+		// `apply` is the half that differs, and it differs by exactly the facts
+		// the write supplies.
+		if string(assessTop["apply"]) == string(applyTop["apply"]) {
+			t.Error("an apply document identical to an assess document reports no write")
+		}
+		if assessJSONReadApply(t, assessTop).Applied {
+			t.Error("the assess document reports a write")
+		}
+		if !assessJSONReadApply(t, applyTop).Applied {
+			t.Error("the apply document does not report its write")
+		}
 	})
 }
 
@@ -2227,6 +2886,46 @@ func TestRunCompactionSetupCLIRoutesTheThreeModes(t *testing.T) {
 		// alone is the artefact, so a stray banner would make it unparseable.
 		if top := assessJSONTop(t, out.String()); top["schema_version"] == nil {
 			t.Errorf("no schema_version in:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("apply-json writes AND prints the document alone", func(t *testing.T) {
+		stub(t)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{apply: true, assessJSON: true}, shadowResolved(), math.NaN(), 0)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		// The validator let the pairing through AND the dispatch forwarded the
+		// format to the applying route: one document, and the write behind it.
+		top := assessJSONSoleDocument(t, out.String())
+		if facts := assessJSONReadApply(t, top); !facts.Applied || facts.Path != f.configPath {
+			t.Errorf("apply.report = %+v, want applied=true at %q", facts, f.configPath)
+		}
+		reloaded := readWrittenPlanConfig(t, f.configPath)
+		assertWrittenPlanConfigReadsBack(t, reloaded)
+	})
+
+	t.Run("apply-json against a destination that cannot persist exits 1 with the document", func(t *testing.T) {
+		stub(t)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.environment(configenv.ReadOnlyMount, true)
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{apply: true, assessJSON: true}, shadowResolved(), math.NaN(), 0)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (the destination cannot keep the bytes)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		top := assessJSONSoleDocument(t, out.String())
+		if facts := assessJSONReadApply(t, top); facts.Applied || !facts.Refused {
+			t.Errorf("apply.report = %+v, want applied=false refused=true", facts)
+		}
+		if !strings.Contains(errOut.String(), "refused:") {
+			t.Errorf("stderr must say the write was refused, got %q", errOut.String())
 		}
 		f.assertNothingTouchedDisk(t)
 	})

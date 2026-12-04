@@ -43,62 +43,88 @@ import (
 // came from a CLI flag rather than from config.json, which is why the flag
 // overrides are recorded alongside the resolved values.
 //
+// HOW TO CITE main.go FROM HERE: by NAME, never by line number. Each field
+// below names the resolver it mirrors, the main.go local variable that
+// resolver's answer is assigned to, and the main.go block it sits in. Line
+// numbers in these comments have already gone stale twice because of an
+// unrelated edit above them, and a citation that silently points at the wrong
+// line is worse than no citation at all — the reader trusts it and walks to the
+// wrong code. Names and block descriptions cannot drift that quietly, so please
+// keep them instead of re-adding numbers.
+//
 // Field types mirror the resolver signatures in internal/config/config.go
 // verbatim; none of the resolvers returns a named/derived type (they return
 // plain string, int, float64, bool, []string and map[string]float64), so no
 // conversion happens on the way in here.
 //
-// compactionProtectedRoles (main.go:762, appconfig.ResolveCompactionProtectedRoles,
-// []string) is deliberately NOT a field: the setup plan never writes the
-// protected-roles key, so carrying it would tempt the planner into proposing
-// edits for a key it has no business touching.
+// compactionProtectedRoles (appconfig.ResolveCompactionProtectedRoles, assigned
+// to compactionProtectedRoles in main.go's compaction knob block, []string) is
+// deliberately NOT a field: the setup plan never writes the protected-roles
+// key, so carrying it would tempt the planner into proposing edits for a key it
+// has no business touching.
 type resolvedCompactionKnobs struct {
-	// mode is appconfig.ResolveCompactionMode (main.go:720) after the
-	// -compaction-mode flag override at main.go:721-730 has been applied,
-	// i.e. the stage this run really operates at.
+	// mode is appconfig.ResolveCompactionMode, assigned to compactionMode in
+	// main.go's compaction knob block, AFTER the -compaction-mode override in
+	// main.go has been applied to it — i.e. the stage this run really
+	// operates at.
 	mode string
-	// backend is appconfig.ResolveCompactionBackend (main.go:779): the
-	// explicit scorer selection, or "" when config.json is silent and the
-	// env path decides.
+	// backend is appconfig.ResolveCompactionBackend, assigned to
+	// compactionBackendName in main.go's compaction knob block: the explicit
+	// scorer selection, or "" when config.json is silent and the env path
+	// decides.
 	backend string
-	// gateOn is appconfig.ResolveCompactionGateOn (main.go:758): the
-	// free-form gate switch value, validated by the resolver.
+	// gateOn is appconfig.ResolveCompactionGateOn, assigned to compactionGateOn
+	// in main.go's compaction knob block: the free-form gate switch value,
+	// validated by the resolver.
 	gateOn string
-	// threshold is appconfig.ResolveCompactionScoreThreshold (main.go:814),
-	// called with the explicitly-passed -compaction-threshold value
-	// (main.go:808-813) so flag precedence is already baked in.
+	// threshold is appconfig.ResolveCompactionScoreThreshold, assigned to
+	// compactionThreshold in main.go's compaction knob block, called with the
+	// explicitly-passed -compaction-threshold value (the flag.Visit over
+	// -compaction-threshold in that same block) so flag precedence is already
+	// baked in.
 	threshold float64
-	// thresholds is appconfig.ResolveCompactionThresholds (main.go:766): the
-	// per-group score overrides, keyed by "tool:<name>" or
+	// thresholds is appconfig.ResolveCompactionThresholds, assigned to
+	// compactionThresholds in main.go's compaction knob block: the per-group
+	// score overrides, keyed by "tool:<name>" or
 	// "tool:<name>/<kind>" (config.go:1016) — NOT by bare segment kind.
 	thresholds map[string]float64
-	// maxElide is appconfig.ResolveCompactionMaxElidePercent (main.go:823),
-	// in percent.
+	// maxElide is appconfig.ResolveCompactionMaxElidePercent, assigned to
+	// compactionMaxElidePercent in main.go's compaction knob block, in percent.
 	maxElide int
-	// protectedFloor is appconfig.ResolveCompactionProtectedFloor
-	// (main.go:827), in percent.
+	// protectedFloor is appconfig.ResolveCompactionProtectedFloor, assigned to
+	// compactionProtectedFloorPercent in main.go's compaction knob block, in
+	// percent.
 	protectedFloor int
 	// injectionPercent is
-	// appconfig.ResolveCompactionInjectionThresholdPercent (main.go:754),
-	// in percent.
+	// appconfig.ResolveCompactionInjectionThresholdPercent, assigned to
+	// compactionInjectionPercent in main.go's compaction knob block, in
+	// percent.
 	injectionPercent int
-	// retrieval is appconfig.ResolveCompactionRetrieval (main.go:742): the
-	// record-store read side.
+	// retrieval is appconfig.ResolveCompactionRetrieval, assigned to
+	// compactionRetrieval in main.go's compaction knob block: the record-store
+	// read side.
 	retrieval bool
-	// profile is appconfig.ResolveCompactionProfile (main.go:750):
+	// profile is appconfig.ResolveCompactionProfile, assigned to
+	// compactionProfile in main.go's compaction knob block:
 	// profile-at-admission.
 	profile bool
 	// flagOverrides names the compaction flags that were EXPLICITLY passed
-	// for this run — the signal main.go obtains from flag.Visit
-	// (main.go:809-813) plus the -compaction-mode branch (main.go:721-730).
-	// A knob that arrived from a flag must become an advisory, not a write:
-	// the plan would be overwritten on the next invocation anyway.
+	// for this run — main.go's flag.Visit signal, collected by its
+	// compactionFlagOverrides helper, which is the same mechanism as the
+	// flag.Visit over -compaction-threshold above plus the -compaction-mode
+	// override in main.go. A knob that arrived from a flag must become an
+	// advisory, not a write: the plan would be overwritten on the next
+	// invocation anyway.
 	flagOverrides []string
-	// backendErr is the error from compaction.ResolveBackendEnv
-	// (main.go:865) when the run did not select offline scoring, nil
-	// otherwise. It explains why mode was downgraded from "enabled" to
-	// "shadow" (main.go:866-877), and the plan must not propose persisting a
-	// mode the environment cannot support.
+	// backendErr is the error from compaction.ResolveBackendEnv when the run
+	// did not select offline scoring, nil otherwise. That call lives inside
+	// main.go's pipeline-build block, which the setup path never reaches — the
+	// setup flow exits before the pipeline is ever wired, so its snapshot asks
+	// the same question through main.go's compactionSetupBackendErr instead of
+	// borrowing a value that was never computed. The point of carrying it: it
+	// explains why the pipeline-build block drops mode from "enabled" to
+	// "shadow", and the plan must not propose persisting a mode the
+	// environment cannot support.
 	backendErr error
 }
 
@@ -516,9 +542,12 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 	// notes rule (e) emitted sit in front of them, which keeps each note adjacent
 	// to the table rows it is about.)
 
-	// (1) FLAG OVERRIDES. resolved.flagOverrides is main.go's flag.Visit answer
-	// (main.go:809-813 plus the -compaction-mode branch), so these are exactly the
-	// knobs this run took out of config.json's hands. Writing one is still allowed
+	// (1) FLAG OVERRIDES. resolved.flagOverrides is main.go's flag.Visit answer:
+	// its compactionFlagOverrides helper walks the explicitly-passed
+	// compaction-* flags — the same mechanism as the flag.Visit over
+	// -compaction-threshold that feeds the threshold resolver, together with
+	// the -compaction-mode override in main.go — so these are exactly the knobs
+	// this run took out of config.json's hands. Writing one is still allowed
 	// — the value stored is the value for the next run WITHOUT the flag — but a
 	// user who reads "compaction-threshold -> 0.42" and re-runs with
 	// -compaction-threshold still on the command line gets the flag's number, not
@@ -527,13 +556,14 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 		planAddAdvisory(&plan, "flag -%s was passed on the command line, so it overrides config.json for this run; the plan's written value only takes effect once that flag is dropped", name)
 	}
 
-	// (2) BACKEND ERROR. resolved.backendErr is what made main.go downgrade
-	// "enabled" to "shadow" (main.go:865-877). Its own text already names the env
-	// var and the absolute key-file path (internal/compaction/providers.go:141,
-	// :173), so the advisory quotes it rather than paraphrasing a fix that would
-	// then disagree with the resolver about where a key lives. The pointed-to
-	// remedy is the preflight that vets exactly this: -check-compaction
-	// (docs/jev-compaction.md:321).
+	// (2) BACKEND ERROR. resolved.backendErr is the compaction.ResolveBackendEnv
+	// error whose arrival is what makes main.go's pipeline-build block
+	// downgrade "enabled" to "shadow". Its own text already names the env var
+	// and the absolute key-file path (internal/compaction/providers.go:141,
+	// :173), so the advisory quotes it rather than paraphrasing a fix that
+	// would then disagree with the resolver about where a key lives. The
+	// pointed-to remedy is the preflight that vets exactly this:
+	// -check-compaction (docs/jev-compaction.md:321).
 	if resolved.backendErr != nil {
 		planAddAdvisory(&plan, "the compaction backend is unusable (%v); run -check-compaction to vet it, and a mode this environment cannot support is not persisted", resolved.backendErr)
 	}

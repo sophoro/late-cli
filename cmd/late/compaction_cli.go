@@ -89,8 +89,12 @@ type compactionSetupFlags struct {
 	setup bool
 	// assess: judge the shadow log and print the recommendation. Never writes.
 	assess bool
-	// assessJSON: the output FORMAT for assess. A format, never a mode: with
-	// no assess there is no report to format.
+	// assessJSON: the output FORMAT, and it belongs to whichever command
+	// produces the output — assess's read-only report, or apply's record of
+	// the write it just made. A format, never a mode: with neither of those on
+	// the command line there is nothing to format, and with the interactive
+	// menu there is no single document to print, because the menu asks
+	// questions and a jq pipe cannot answer them.
 	assessJSON bool
 	// apply: build the plan and write it with no prompt. Already prints the
 	// plan it applies, so it does not need assess alongside it.
@@ -197,12 +201,22 @@ var compactionEarlyDiagnostics = []struct {
 //
 // The rules, and the reason each exists:
 //
-//   - assessJSON without assess: JSON is how the report is printed, not a run
-//     that produces one. Silently treating it as assess would emit a JSON
-//     document nobody asked to read.
+//   - assessJSON with NEITHER assess NOR apply: JSON is how a report is
+//     printed, not a run that produces one. It now rides on either of the two
+//     commands that produce output — assess's read-only report, or apply's
+//     record of the write it just made — because the run a CI job actually
+//     wants is "apply, and tell me what happened", and refusing that pairing
+//     made the machine-readable answer unavailable from the one command that
+//     changes anything. Silently treating a bare -compaction-assess-json as
+//     assess would still emit a JSON document nobody asked to read.
 //   - setup with apply: one is "confirm before writing", the other is "write
 //     without confirming". Both at once has no answer to the only question
 //     that matters.
+//   - setup with assessJSON: the menu confirms before it writes and prints its
+//     own text, so there is no single document for the format to apply to —
+//     an interactive question and a jq pipe are not one command. The
+//     unattended apply carrying the same format is the answer, and the problem
+//     says so.
 //   - apply with assess: assess never writes and apply writes, and apply
 //     already prints the plan it applies — so the pair is either redundant or
 //     a request to both check and commit, which must be two runs.
@@ -211,7 +225,7 @@ var compactionEarlyDiagnostics = []struct {
 //     read-only run advertise that it targeted the project layer.
 //   - ANY of the five setup flags with ANY of the three diagnostics, ONE
 //     PROBLEM PER CONFLICTING PAIR: the diagnostic runs first and exits, so
-//     the setup half of the command line never happens. Unlike the four rules
+//     the setup half of the command line never happens. Unlike the five rules
 //     above this one is not about meaning two things — it is about doing one
 //     thing while reporting another. -compaction-setup-apply -check-compaction
 //     exits with the PREFLIGHT's status after writing nothing, and a script
@@ -228,8 +242,11 @@ var compactionEarlyDiagnostics = []struct {
 func validateCompactionSetupFlags(f compactionSetupFlags) []string {
 	var problems []string
 
-	if f.assessJSON && !f.assess {
-		problems = append(problems, "-compaction-assess-json is an output format, not a mode: run -compaction-assess -compaction-assess-json for the JSON report, or drop -compaction-assess-json.")
+	if f.assessJSON && !f.assess && !f.apply {
+		problems = append(problems, "-compaction-assess-json is an output format, not a mode: run -compaction-assess -compaction-assess-json for the JSON report, -compaction-setup-apply -compaction-assess-json for the JSON record of a write, or drop -compaction-assess-json.")
+	}
+	if f.setup && f.assessJSON {
+		problems = append(problems, "-compaction-setup asks you questions and prints its own text while -compaction-assess-json asks for one machine-readable document: pass one of them (-compaction-setup for the menu, -compaction-setup-apply -compaction-assess-json for the unattended run that prints only JSON).")
 	}
 	if f.setup && f.apply {
 		problems = append(problems, "-compaction-setup confirms before it writes and -compaction-setup-apply writes without confirming: pass one of them (-compaction-setup for the menu, -compaction-setup-apply for the unattended run).")
@@ -517,17 +534,26 @@ func assessDegenerate(degenerate bool) string {
 	return "clear: the scores span enough that a threshold can separate essential from noise"
 }
 
-// --- the machine-readable -compaction-assess report -------------------------
+// --- the machine-readable compaction report ---------------------------------
 //
-// The JSON half of -compaction-assess (`-compaction-assess -compaction-assess-
-// json`) is a different product from the text report above, and the difference
-// is WHO reads it: a CI job or a cron entry that runs the assessment nightly
-// and diffs the answer. So this document is a contract where the text report is
-// a layout — a numbered schema, a fixed set of top-level keys, a list that is
-// always a list. Re-wording a WARNINGS line is invisible to a consumer here;
-// renaming `plan.changes` breaks one. That is why no key name below is derived
-// from prose, why every name is asserted in compaction_cli_test.go, and why
-// adding a field is fine while removing or renaming one is a schema bump.
+// The JSON half of the flow (`-compaction-assess -compaction-assess-json` for
+// the read-only report, `-compaction-setup-apply -compaction-assess-json` for
+// the record of a write) is a different product from the text report above, and
+// the difference is WHO reads it: a CI job or a cron entry that runs the
+// assessment nightly — or the apply — and diffs the answer. So this document is
+// a contract where the text report is a layout — a numbered schema, a fixed set
+// of top-level keys, a list that is always a list. Re-wording a WARNINGS line is
+// invisible to a consumer here; renaming `plan.changes` breaks one. That is why
+// no key name below is derived from prose, why every name is asserted in
+// compaction_cli_test.go, and why adding a field is fine while removing or
+// renaming one is a schema bump.
+//
+// THE SAME DOCUMENT FOR BOTH COMMANDS is the other half of the contract: an
+// apply does not emit a second, write-shaped schema, it fills in the `apply`
+// block of this one. A consumer that pinned `-compaction-assess
+// -compaction-assess-json` therefore keeps working when the same job adds
+// `-compaction-setup-apply`, and one document describing both runs is one
+// document that cannot describe them differently.
 //
 // Determinism is the second promise, and it is the property a machine actually
 // tests: the same Assessment and plan must encode to the same bytes twice, or a
@@ -538,13 +564,22 @@ func assessDegenerate(degenerate bool) string {
 // compaction.Assessment.Recommendation.Overrides, whose keys encoding/json
 // sorts. buildAssessJSON inherits the plan's ordering guarantees for the same
 // reason: it never re-sorts, never re-words, and reads nothing but its
-// arguments.
+// arguments. The apply route adds nothing clock-shaped either: what it fills in
+// after the write is the destination's own path, whether the write succeeded,
+// and the backup path it was handed — all facts about the run, none of them a
+// timestamp.
 
 // assessJSONSchemaVersion is the schema this emitter writes, and the only one
 // it has ever written. It travels IN the document because a consumer pinned to
 // version 1 must be able to notice version 2 in the artefact it was handed
 // rather than by reading this file: `jq -e '.schema_version == 1'` is the check
 // a cron job can make, and it is the check this constant and a test agree on.
+//
+// It STAYS 1 for the apply facts (`applied`, `path`, `scope`, `backup`) added to
+// the `apply` block: every one is a new key, no existing key changed meaning or
+// type, and a consumer that ignores unknown keys reads the old document
+// correctly. That is what "additions only" buys — a version bump would make
+// every pinned job re-audit a report that got strictly more informative.
 const assessJSONSchemaVersion = 1
 
 // assessJSONTarget is the write destination this run would use — which file,
@@ -570,26 +605,78 @@ type assessJSONTarget struct {
 	Writable bool `json:"writable"`
 }
 
-// assessJSONApply states what this run would DO about the plan. An assess run
-// never writes, so `requested` is the flag's answer and `would_write` is the
-// plan's — the two are reported separately so a consumer can tell "no write was
-// asked for" from "a write was asked for and the plan has nothing to say".
+// assessJSONApply states what this run DID — or would have — about the plan. An
+// assess run never writes, so `requested` is the flag's answer and `would_write`
+// is the plan's; the two are reported separately so a consumer can tell "no
+// write was asked for" from "a write was asked for and the plan has nothing to
+// say". An apply run answers the same four questions plus three facts about the
+// write itself, which withApplyResult fills in once applySetupPlan has returned.
+//
+// THE FOUR INVARIANTS a consumer may rely on, each asserted in
+// compaction_cli_test.go:
+//
+//   - `applied` implies `requested`: only the applying route calls
+//     withApplyResult, and that route builds the envelope with `requested`
+//     true, so a document can never report a write nobody asked for;
+//   - `applied` and `refused` are never both true — one write either landed
+//     or was stopped, and a document claiming both would make a green CI run
+//     ambiguous;
+//   - `would_write` and `refused` are never both true: a plan the planner
+//     blocked is a plan an apply refuses outright (applySetupPlan rule 2), and
+//     a run stopped by its destination is reported as refusing, with
+//     `would_write` cleared rather than left asserting a disk hit that never
+//     happened;
+//   - on a refused apply `applied` is false AND `backup` is "", because every
+//     refusal in applySetupPlan happens before a backup is taken — an empty
+//     `backup` there is the artefact matching the claim.
+//
+// `backup` is "" in one more case, and it is not a refusal: a fresh install has
+// no file to copy, which backupConfigFile reports as "" rather than as a backup
+// of nothing. So `applied` true with `backup` "" means "wrote a file that did
+// not exist before", not "wrote it and lost the old bytes".
 type assessJSONApply struct {
 	// Requested is true only for a run that came through the applying path;
 	// -compaction-assess always says false.
 	Requested bool `json:"requested"`
+	// Applied is true when the write happened: the bytes are on disk and the
+	// plan is committed. False for an assess run, for an apply that had
+	// nothing to write, and for every refusal.
+	Applied bool `json:"applied"`
 	// WouldWrite is true when the plan has at least one change AND nothing
 	// refused — i.e. an apply would reach the disk (still subject to the
 	// write-boundary refusals applySetupPlan owns, which are about the
-	// destination and the config in hand, not about the plan).
+	// destination and the config in hand, not about the plan). On an apply
+	// that DID refuse, withApplyResult clears it: the run did not reach the
+	// disk, and a flag kept true would contradict `refused`.
 	WouldWrite bool `json:"would_write"`
-	// Refused is true when the planner blocked part of the recommendation,
-	// which stops an apply outright.
+	// Refused is true when this run stopped without writing: the planner
+	// blocked part of the recommendation, or (on an apply run, set by
+	// withApplyResult) the destination or the config in hand did.
 	Refused bool `json:"refused"`
-	// Refusals are the planner's own single-line reasons, verbatim: they name
+	// Refusals are the PLANNER's own single-line reasons, verbatim: they name
 	// the key and the rule, and a consumer alerting on `refused` needs to
-	// print the same sentence the terminal prints, not a paraphrase.
+	// print the same sentence the terminal prints, not a paraphrase. A
+	// write-boundary refusal is not in here — its multi-line guidance (which
+	// file, which durability, the host command to retype) is what stderr
+	// carries, and `refused` is the boolean a script branches on.
 	Refusals []string `json:"refusals,omitempty"`
+	// Path is the destination this run touched, or meant to: the same string
+	// `target.path` carries, because both are read off the one
+	// compactionDestination answer. It is duplicated deliberately so a script
+	// that only ever reads `.apply` can tell WHICH file it is talking about
+	// (the project layer and the user layer want different follow-ups) — and
+	// it can never disagree with `target`, because one assignment in
+	// buildAssessJSON feeds both.
+	Path string `json:"path"`
+	// Scope is how far a write to Path reaches, in the package's own scope
+	// wording: the user layer is every project on this machine, the project
+	// layer is this workspace. Durability says whether the bytes survive;
+	// scope says whose settings they change next.
+	Scope string `json:"scope"`
+	// Backup is the .bak the apply took, "" when it took none — either because
+	// there was no file to copy (fresh install) or because the run never got
+	// that far (refusal, or nothing to do).
+	Backup string `json:"backup"`
 }
 
 // assessJSONPlanChange is one row of the plan — the same row renderChanges
@@ -642,9 +729,19 @@ type assessJSONPlan struct {
 	Summary string `json:"summary"`
 }
 
-// assessJSONEnvelope is the whole `-compaction-assess -compaction-assess-json`
-// document: the measurement, the plan it justifies, the file a write would
-// touch, and what this run would do about any of it.
+// assessJSONEnvelope is the whole machine-readable compaction document —
+// `-compaction-assess -compaction-assess-json` and `-compaction-setup-apply
+// -compaction-assess-json` print this one, and nothing else: the measurement,
+// the plan it justifies, the file a write would touch, and what this run did
+// about any of it.
+//
+// THERE IS NO SEPARATE `shadow` BLOCK, deliberately: `assessment` is
+// compaction.Assessment reused verbatim and already carries shadow_path,
+// log_present, decisions, distinct_segments, expands, hits, used_outcomes and
+// malformed, so a second block naming the same ledger would put two numbers for
+// one fact inside one document — exactly the drift this package keeps
+// eliminating. Five top-level keys is the contract; the schema version stays 1
+// because every addition below is a new key, never a re-spelled old one.
 type assessJSONEnvelope struct {
 	// SchemaVersion is always assessJSONSchemaVersion. It is first in
 	// declaration order so it is the first line of the rendered document.
@@ -675,7 +772,15 @@ type assessJSONEnvelope struct {
 // the recommendation is a plan an apply refuses outright (applySetupPlan rule
 // 2), and a consumer that read both flags would be told the run would both
 // write and stop. TestBuildAssessJSONEnvelopeShape asserts it across every
-// combination of the two plan lists.
+// combination of the two plan lists. (withApplyResult keeps it true after the
+// write is attempted too: refusing then clears WouldWrite rather than leaving
+// the two flags asserting opposite things.)
+//
+// `applyRequested` is the COMMAND's answer, not a guess: runCompactionAssess
+// passes false because it has no write path at all, and runCompactionSetupApply
+// passes true. `Applied`, `Backup` and a refusal raised by the write itself are
+// not knowable here — the pure half of this file cannot see the disk — so
+// withApplyResult completes the block once the write has happened.
 func buildAssessJSON(a compaction.Assessment, p setupPlan, env configenv.Environment, layer, destPath string, applyRequested bool) assessJSONEnvelope {
 	return assessJSONEnvelope{
 		SchemaVersion: assessJSONSchemaVersion,
@@ -695,8 +800,72 @@ func buildAssessJSON(a compaction.Assessment, p setupPlan, env configenv.Environ
 			WouldWrite: len(p.Changes) > 0 && len(p.Refusals) == 0,
 			Refused:    len(p.Refusals) > 0,
 			Refusals:   append([]string(nil), p.Refusals...),
+			// The destination and its reach are known before the write and
+			// after it, so both are filled here rather than by the runner:
+			// a refusal still says which file it refused and how far that
+			// file reaches, and `path` is the SAME string `target.path`
+			// carries because both read the one `destPath` argument.
+			Path:  destPath,
+			Scope: assessJSONScope(layer),
 		},
 	}.normalised()
+}
+
+// withApplyResult completes the `apply` block with what only the write can
+// answer, and returns the envelope the applying route renders. It is a method
+// rather than extra parameters on buildAssessJSON so the pure half of this file
+// stays pure: the runner hands over facts it measured on the disk, and nothing
+// here reads anything.
+//
+// Two shapes, and the invariants in the type's doc are what make them safe:
+//
+//   - the write succeeded: `applied` true, `refused` false, `backup` the path
+//     backupConfigFile returned ("" for a fresh install, which is the truth
+//     rather than a blank the reader has to interpret), and `would_write` left
+//     as the plan said — a run that wrote did have something to write;
+//   - the write was refused: `refused` true, `applied` false, `backup` "" and
+//     `would_write` cleared. Clearing the last one is the part worth stating:
+//     a plan full of rows on a destination that could not take them is a run
+//     that reached no disk, and leaving `would_write` true would have the
+//     document both writing and refusing — the pair the type forbids. The
+//     refusal SENTENCE (multi-line, with the host command to retype) stays on
+//     stderr, so `refusals` remains exactly the planner's own rows.
+func (e assessJSONEnvelope) withApplyResult(writtenPath, backup string, writeErr error) assessJSONEnvelope {
+	if writeErr != nil {
+		e.Apply.Refused = true
+		e.Apply.Applied = false
+		e.Apply.WouldWrite = false
+		e.Apply.Backup = ""
+		return e
+	}
+	e.Apply.Applied = true
+	e.Apply.Refused = false
+	e.Apply.Backup = backup
+	if writtenPath != "" {
+		// applySetupPlan resolves its destination through the same
+		// compactionDestination this document was built with, so this is an
+		// assignment that cannot change anything today — and if the two ever
+		// did disagree, the document would report the file the bytes went to.
+		e.Apply.Path = writtenPath
+	}
+	return e
+}
+
+// assessJSONScope answers, for one layer word, the question a path cannot
+// answer on its own: how far does a write here reach? The wording is the
+// package's existing one, reused rather than re-spelled — configScopeLine is
+// what `late config where` prints for the user layer, and the project answer
+// mirrors its shape with the reach configenv documents for that layer
+// (late-podman stages it, and only for this workspace).
+//
+// It is a function of the LAYER and nothing else, so the same destination is
+// described identically in the text report and in the document, and a change to
+// one scope sentence has exactly one place to happen.
+func assessJSONScope(layer string) string {
+	if layer == string(configenv.LayerProject) {
+		return string(configenv.LayerProject) + " — this workspace only"
+	}
+	return configScopeLine
 }
 
 // assessJSONChanges converts the plan's rows and is the ONLY place a
@@ -1034,7 +1203,9 @@ func compactionDestination(env configenv.Environment, useProject bool) (layer, d
 // an unattended run gets reviewed — has to see what was INTENDED even when the
 // write then failed. Printing the table after the call would mean a refusal
 // explaining itself with no plan on screen, which is the case where the reader
-// most needs to know what was almost changed.
+// most needs to know what was almost changed. (`asJSON` keeps the same promise
+// in a different medium: the rows are in the document, which is rendered after
+// the write precisely so it can also say whether they landed.)
 //
 // A DESTINATION THAT CANNOT BE READ is a loadErr handed to applySetupPlan, not
 // an error message here: its first refusal rule is "never write over a file
@@ -1051,24 +1222,65 @@ func compactionDestination(env configenv.Environment, useProject bool) (layer, d
 // through to rule 0's refusal instead of reporting success about a file that
 // exists nowhere.
 //
-// On success the runner prints the file it wrote, the backup taken before it (or
-// the truth that there was nothing to back up), and applyScopeFooter — the same
-// tail the interactive menu prints, so neither surface can describe the reach of
-// a write better than the other. A refusal or a write failure is reported on
-// errOut prefixed "refused:" and returns 1; applySetupPlan has already made sure
-// in that case that nothing was written or backed up.
-func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment, useProject bool) int {
+// On success the text route prints the file it wrote, the backup taken before it
+// (or the truth that there was nothing to back up), and applyScopeFooter — the
+// same tail the interactive menu prints, so neither surface can describe the
+// reach of a write better than the other. A refusal or a write failure is
+// reported on errOut prefixed "refused:" and returns 1; applySetupPlan has
+// already made sure in that case that nothing was written or backed up.
+//
+// THE ASSESSMENT is handed in, and it is the same measurement the assess route
+// would have printed: -compaction-setup-apply -compaction-assess-json is one
+// command, not an assess followed by an apply, so the numbers in the document
+// are the numbers the plan was built from.
+//
+// `asJSON` swaps the prose for the document, and then stdout carries EXACTLY ONE
+// JSON DOCUMENT AND NOTHING ELSE — no plan table, no "wrote N change(s)" line,
+// no scope footer — because the whole reason the pairing exists is that a CI job
+// pipes this command into jq, and one sentence of prose around it breaks the
+// pipe. The document is printed on the refusal path too (with `applied` false
+// and `refused` true): the run a script most needs to read about is the one that
+// stopped, and exit 1 alone does not say which half of the plan it stopped or
+// where. stderr keeps the human refusal sentence verbatim, exactly as the text
+// route prints it. The exit codes do not move with the format: 0 wrote or had
+// nothing to write, 1 refused, 2 never reaches here (the validator answered that
+// before the dispatch).
+//
+// One asymmetry is worth stating, because it is the only way this runner can
+// return 0 while reporting a failure: if the document cannot be encoded AFTER a
+// successful write, the write is the fact the exit code describes, so the run
+// says so on stderr and still exits 0. Turning a write that happened into exit
+// 1 would be the exact lie this flow was built to prevent — a script reading "1"
+// as "nothing was written" while thirteen keys are live. (It is also very close
+// to unreachable: applySetupPlan refuses a row whose raw JSON it could not
+// stage, so every row that reaches the disk is encodable by construction.)
+func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment, useProject, asJSON bool) int {
 	layer, dest := compactionDestination(env, useProject)
 
 	cfg, raw, loadErr := readCompactionDestination(dest)
 	plan := buildPlan(cfg, raw, a, resolved)
+
+	// Built BEFORE the write, so the same document describes the run whether it
+	// wrote, refused, or had nothing to do: `applyRequested` is a literal true
+	// because this IS the applying path, and withApplyResult completes it with
+	// the facts only the write can supply.
+	doc := buildAssessJSON(a, plan, env, layer, dest, true)
 
 	if loadErr == nil && dest != "" && len(plan.Refusals) == 0 && len(plan.Changes) == 0 {
 		// Nothing to do, and provably nothing done: this returns before
 		// applySetupPlan is called, so no backup is taken, no directory is
 		// created and no file is touched. The advisories still print — an empty
 		// change set is exactly the state in which "kept X (already set)" is
-		// the whole answer to "what did the plan do with my keys?".
+		// the whole answer to "what did the plan do with my keys?". In JSON
+		// they are already inside the document, and `applied` false with
+		// `refused` false IS the "nothing to do" answer.
+		if asJSON {
+			if err := renderAssessJSON(out, doc); err != nil {
+				fmt.Fprintf(errOut, "Error: the compaction apply report could not be encoded: %v\n", err)
+				return 1
+			}
+			return 0
+		}
 		fmt.Fprintf(out, "%s: nothing to write to %s, so no file, directory or backup was created\n", planNoChangesSummary, dest)
 		for _, note := range plan.Advisories {
 			fmt.Fprintf(out, "advisory: %s\n", note)
@@ -1076,12 +1288,33 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 		return 0
 	}
 
-	renderSetupPlanBlock(out, plan, layer, dest)
+	// The prose route prints the plan before attempting the write; the JSON
+	// route's plan IS inside the document, and printing the table as well would
+	// put two descriptions of one plan on stdout with only one of them
+	// parseable.
+	if !asJSON {
+		renderSetupPlanBlock(out, plan, layer, dest)
+	}
 
 	written, backup, err := applySetupPlan(cfg, plan, loadErr, env, useProject)
 	if err != nil {
 		fmt.Fprintf(errOut, "refused: %v\n", err)
+		// The document still goes to stdout: a refusal is the answer, and the
+		// exit code plus one boolean is not enough for a job to tell "the
+		// destination could not take it" apart from "the planner refused a row".
+		if asJSON {
+			if jsonErr := renderAssessJSON(out, doc.withApplyResult("", "", err)); jsonErr != nil {
+				fmt.Fprintf(errOut, "Error: the compaction apply report could not be encoded: %v\n", jsonErr)
+			}
+		}
 		return 1
+	}
+	if asJSON {
+		if jsonErr := renderAssessJSON(out, doc.withApplyResult(written, backup, nil)); jsonErr != nil {
+			fmt.Fprintf(errOut, "Error: the plan was written to %s but the JSON report could not be encoded: %v\n", written, jsonErr)
+			return 0
+		}
+		return 0
 	}
 	fmt.Fprintf(out, "wrote %d change(s) to %s\n", len(plan.Changes), written)
 	if backup != "" {
@@ -1301,13 +1534,15 @@ func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolv
 //     reads the log at most once per command rather than twice. At most one, not
 //     always one — the invariant is one read, not a read guaranteed on a route
 //     that prints nothing.
-//  3. Route: assess -> runCompactionAssess (flags.assessJSON picks the format),
-//     apply -> runCompactionSetupApply and setup -> runCompactionSetup (both of
-//     which flags.projectConfig picks the destination for — apply writes that
-//     layer, setup hands it to the menu, which is the thing that writes). The
-//     validator guarantees at most one of those three is reachable, so this switch
-//     has no precedence rule of its own — it never has to, and it never will
-//     while both live here.
+//  3. Route: assess -> runCompactionAssess and apply -> runCompactionSetupApply
+//     (flags.assessJSON picks the FORMAT for both of them — the read-only report
+//     and the record of a write are the same document, and the validator only
+//     lets the format ride on one of these two or on neither), and setup ->
+//     runCompactionSetup (both of which flags.projectConfig picks the destination
+//     for — apply writes that layer, setup hands it to the menu, which is the
+//     thing that writes). The validator guarantees at most one of those three is
+//     reachable, so this switch has no precedence rule of its own — it never has
+//     to, and it never will while both live here.
 //
 // An assessment that fails to compute at all is an error, not an empty report:
 // it goes to errOut with exit 1, because every section of the report would
@@ -1369,7 +1604,7 @@ func runCompactionSetupCLI(out, errOut io.Writer, env configenv.Environment, fla
 		if !ok {
 			return 1
 		}
-		return runCompactionSetupApply(out, errOut, env, resolved, a, flags.projectConfig)
+		return runCompactionSetupApply(out, errOut, env, resolved, a, flags.projectConfig, flags.assessJSON)
 	case flags.setup:
 		// The lazy assessment and the destination both travel with the call: the
 		// menu measures and writes, and it must write to the layer this command
