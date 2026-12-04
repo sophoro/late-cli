@@ -1561,7 +1561,7 @@ func TestRunCompactionAssessWritesNothing(t *testing.T) {
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
-		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false)
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false, false)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0 (assess never writes, so it has nothing to fail on)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -1606,7 +1606,7 @@ func TestRunCompactionAssessWritesNothing(t *testing.T) {
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
-		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), true)
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), true, false)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -1677,7 +1677,7 @@ func TestRunCompactionAssessWritesNothing(t *testing.T) {
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
-		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false)
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false, false)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0 (a missing destination is a normal assessment, not an error)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -1728,15 +1728,30 @@ func forceCompactionSetupTTY(t *testing.T, tty bool) {
 	forceInteractiveTerminal(t, tty)
 }
 
+// settledAssessment is a compactionAssessment that already holds its answer: what
+// the dispatch would hand runCompactionSetup for a route that measured. Tests that
+// call a runner directly use it instead of onceCompactionAssess because the seam
+// they are counting is the stub above — a closure that went through it would make
+// "the runner read the log behind its back" and "the closure measured" the same
+// indistinguishable number.
+func settledAssessment(a compaction.Assessment, err error) compactionAssessment {
+	return func() (compaction.Assessment, error) { return a, err }
+}
+
 // menuLaunch is one recorded call of the configMenuLauncher seam: everything the
-// caller handed the menu, so "which step" and "which knobs" are asserted facts
-// rather than guesses.
+// caller handed the menu, so "which step", "which knobs" and "which layer" are
+// asserted facts rather than guesses.
 type menuLaunch struct {
 	out   io.Writer
 	errIO io.Writer
 	env   configenv.Environment
 	start configMenuStep
 	knobs *resolvedCompactionKnobs
+	// useProject is the destination the caller handed the menu. It is recorded
+	// because the flag that sets it is validated on this side of the seam and
+	// consumed on the other: a launcher call that dropped it would exit 0 and
+	// write the user's file, and nothing else here could see that.
+	useProject bool
 }
 
 // menuLauncherStub is a recorder with a fixed exit code.
@@ -1746,14 +1761,14 @@ type menuLauncherStub struct{ calls []menuLaunch }
 // for a recorder and restores it afterwards. Nothing here starts a program:
 // under `go test` both stdio ends are pipes, so the real launcher could not draw
 // even with the terminal probe pinned true, and what the setup route owes is the
-// CALL — the step it opens and the knobs it passes — while what the menu does
-// once it is running is config_menu_test.go's business.
+// CALL — the step it opens, the knobs it passes and the layer it plans against —
+// while what the menu does once it is running is config_menu_test.go's business.
 func stubConfigMenuLauncher(t *testing.T, code int) *menuLauncherStub {
 	t.Helper()
 	stub := &menuLauncherStub{}
 	original := configMenuLauncher
-	configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
-		stub.calls = append(stub.calls, menuLaunch{out: out, errIO: errOut, env: env, start: start, knobs: knobs})
+	configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs, useProject bool) int {
+		stub.calls = append(stub.calls, menuLaunch{out: out, errIO: errOut, env: env, start: start, knobs: knobs, useProject: useProject})
 		return code
 	}
 	t.Cleanup(func() { configMenuLauncher = original })
@@ -2035,7 +2050,7 @@ func TestRunCompactionSetupWithATerminalLaunchesTheMenuAtTheCompactionStep(t *te
 	knobs := setupKnobsFromAFlaggedRun()
 
 	var out, errOut bytes.Buffer
-	code := runCompactionSetup(&out, &errOut, env, knobs, setupApplyAssessment())
+	code := runCompactionSetup(&out, &errOut, env, knobs, settledAssessment(setupApplyAssessment(), nil), false)
 
 	// main() exits with what the dispatch returns, so the menu's verdict is the
 	// run's: a menu that died must not be reported as a setup that finished.
@@ -2086,6 +2101,94 @@ func TestRunCompactionSetupWithATerminalLaunchesTheMenuAtTheCompactionStep(t *te
 	f.assertNothingTouchedDisk(t)
 }
 
+// TestRunCompactionSetupPassesTheProjectSelectorToTheMenu is the destination
+// thread, pinned from the dispatch rather than from the runner:
+// -compaction-setup-project-config is VALIDATED here and CONSUMED inside the menu,
+// so the one thing that can honour it is the launcher call. Dropping it there
+// exits 0, opens the right step, prints a plausible plan — and writes
+// ~/.config/late/config.json for a user who asked for their workspace file, which
+// is the failure this whole flow exists to make impossible.
+//
+// It goes through runCompactionSetupCLI (not runCompactionSetup directly) so the
+// flag has to survive every hop: parsed flags -> validator -> route -> runner ->
+// launcher. Both states are pinned so the fix cannot arrive by making the selector
+// mean nothing in either direction: the model opened WITHOUT it must still be a
+// user-layer session.
+func TestRunCompactionSetupPassesTheProjectSelectorToTheMenu(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags compactionSetupFlags
+		// want is useProject; wantLayer and wantPath are what that has to resolve
+		// to, spelled through compactionDestination and the fixture rather than
+		// re-typed, so this asserts the SAME pair the apply runner resolves.
+		want      bool
+		wantLayer string
+		wantPath  func(f *planWriteFixture) string
+	}{
+		{
+			name:      "-compaction-setup -compaction-setup-project-config hands the project layer over",
+			flags:     compactionSetupFlags{setup: true, projectConfig: true},
+			want:      true,
+			wantLayer: string(configenv.LayerProject),
+			wantPath:  func(f *planWriteFixture) string { return f.projectPath },
+		},
+		{
+			name:      "-compaction-setup alone still hands over the user layer",
+			flags:     compactionSetupFlags{setup: true},
+			want:      false,
+			wantLayer: string(configenv.LayerUser),
+			wantPath:  func(f *planWriteFixture) string { return f.configPath },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forceCompactionSetupTTY(t, true)
+			stubCompactionAssess(t, setupApplyAssessment(), nil)
+			launcher := stubConfigMenuLauncher(t, 0)
+			f := newPlanWriteFixture(t, setupApplyOriginal)
+			env := f.durableHost()
+
+			var out, errOut bytes.Buffer
+			code := runCompactionSetupCLI(&out, &errOut, env, tc.flags, setupKnobsFromAFlaggedRun(), math.NaN(), 0)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+			}
+			if len(launcher.calls) != 1 {
+				t.Fatalf("configMenuLauncher called %d time(s), want exactly 1", len(launcher.calls))
+			}
+			got := launcher.calls[0]
+
+			if got.useProject != tc.want {
+				t.Errorf("the menu was handed useProject=%v, want %v: the destination the command line selected is the destination the menu must plan against and write", got.useProject, tc.want)
+			}
+			if got.start != configStepCompaction {
+				t.Errorf("the menu was opened at step %d, want configStepCompaction (%d)", got.start, configStepCompaction)
+			}
+
+			// The destination is one decision made in one place: the value the
+			// launcher received resolves, through the shared helper, to the file
+			// THIS run's environment says that layer is.
+			layer, dest := compactionDestination(env, got.useProject)
+			if layer != tc.wantLayer {
+				t.Errorf("the launcher's destination resolves to the %q layer, want %q", layer, tc.wantLayer)
+			}
+			if dest != tc.wantPath(f) {
+				t.Errorf("the launcher's destination is %q, want %q", dest, tc.wantPath(f))
+			}
+
+			// And the model the launcher would have run carries it into its header,
+			// where the user reads it before deciding to press `y`.
+			menu := newConfigMenuModel(got.env, got.start, got.knobs, got.useProject)
+			if menu.useProject != tc.want {
+				t.Errorf("the menu model carries useProject=%v, want %v", menu.useProject, tc.want)
+			}
+			if header := strings.SplitN(menu.View().Content, "\n", 2)[0]; !strings.Contains(header, tc.wantLayer+" layer") {
+				t.Errorf("the step header must name the layer it plans against, got %q", header)
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+}
+
 func TestRunCompactionSetupWithoutATerminalNeverLaunchesTheMenu(t *testing.T) {
 	forceCompactionSetupTTY(t, false)
 	counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
@@ -2101,7 +2204,7 @@ func TestRunCompactionSetupWithoutATerminalNeverLaunchesTheMenu(t *testing.T) {
 	knobs := setupKnobsFromAFlaggedRun()
 
 	var out, errOut bytes.Buffer
-	code := runCompactionSetup(&out, &errOut, env, knobs, setupApplyAssessment())
+	code := runCompactionSetup(&out, &errOut, env, knobs, settledAssessment(setupApplyAssessment(), nil), false)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (the report is what this run did, and it produced it)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 	}
@@ -2111,8 +2214,13 @@ func TestRunCompactionSetupWithoutATerminalNeverLaunchesTheMenu(t *testing.T) {
 	if errOut.String() != "" {
 		t.Errorf("stderr = %q, want nothing", errOut.String())
 	}
+	// The measurement came from the closure the dispatch handed over, and this
+	// test hands it a SETTLED one: so any call on the seam at all means the
+	// fallback went to the log behind its own argument's back. The count is one
+	// for the whole command either way — see
+	// TestRunCompactionSetupCLIReadsTheLogAtMostOnce.
 	if counter.calls != 0 {
-		t.Errorf("the fallback re-read the shadow log %d time(s); the dispatch measured it once and handed the answer over", counter.calls)
+		t.Errorf("the fallback read the shadow log %d time(s) instead of using the assessment it was handed", counter.calls)
 	}
 
 	stdout := out.String()
@@ -2149,11 +2257,27 @@ func TestRunCompactionSetupWithoutATerminalNeverLaunchesTheMenu(t *testing.T) {
 	f.assertNothingTouchedDisk(t)
 }
 
-// TestRunCompactionSetupCLIAssessesExactlyOnce is the single-measurement pin:
-// the dispatch reads the shadow log once per run and prints the report once, so
-// the three modes cannot disagree about a number and one run never costs two
-// full reads of a log that can be hundreds of megabytes.
-func TestRunCompactionSetupCLIAssessesExactlyOnce(t *testing.T) {
+// TestRunCompactionSetupCLIReadsTheLogAtMostOnce is the single-measurement pin,
+// stated as the invariant that is actually worth pinning: AT MOST ONE read of the
+// shadow log per command, on every route.
+//
+// "Exactly once" was the old claim, and it was wrong in the interesting
+// direction: it was satisfied by a dispatch that measured up front for a menu
+// run, which read the same (potentially hundreds-of-megabytes) log twice — once
+// here, once inside the menu's own command — and threw the first answer away.
+// Laziness is what the setup route owes:
+//
+//   - assess, apply: one read, because the report or the write IS the measurement;
+//   - setup WITH a terminal: ZERO reads at this seam. The menu measures for
+//     itself, and the case drives exactly what that program does first
+//     (newConfigMenuModel + its Init command) to show the whole command still
+//     costs exactly one read — one for the command, and zero thrown away;
+//   - setup WITHOUT a terminal: one read, because the fallback report IS the
+//     measurement, and it is printed once.
+//
+// The marker assertions stay for the routes that print: a second assessment would
+// print a second report, which is the same double-read seen from stdout.
+func TestRunCompactionSetupCLIReadsTheLogAtMostOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// marker is a string exactly ONE report carries: the text section in
@@ -2161,14 +2285,20 @@ func TestRunCompactionSetupCLIAssessesExactlyOnce(t *testing.T) {
 		// computed twice would print either of them twice.
 		marker string
 		flags  compactionSetupFlags
+		// tty is the terminal answer this route is taken with, and wantCLI is how
+		// many times the CLI layer itself may read the log under it.
+		tty     bool
+		wantCLI int
 	}{
-		{"assess", "SCORER HEALTH", compactionSetupFlags{assess: true}},
-		{"assess-json", `"schema_version": 1`, compactionSetupFlags{assess: true, assessJSON: true}},
-		{"setup", "SCORER HEALTH", compactionSetupFlags{setup: true}},
+		{"assess", "SCORER HEALTH", compactionSetupFlags{assess: true}, false, 1},
+		{"assess-json", `"schema_version": 1`, compactionSetupFlags{assess: true, assessJSON: true}, false, 1},
+		{"setup without a terminal (the fallback report)", "SCORER HEALTH", compactionSetupFlags{setup: true}, false, 1},
+		{"setup with a terminal (the menu measures)", "", compactionSetupFlags{setup: true}, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			forceCompactionSetupTTY(t, false)
+			forceCompactionSetupTTY(t, tc.tty)
 			counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
+			launcher := stubConfigMenuLauncher(t, 0)
 			f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
 			env := f.durableHost()
 			var out, errOut bytes.Buffer
@@ -2176,27 +2306,66 @@ func TestRunCompactionSetupCLIAssessesExactlyOnce(t *testing.T) {
 			if code := runCompactionSetupCLI(&out, &errOut, env, tc.flags, shadowResolved(), math.NaN(), 0); code != 0 {
 				t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, errOut.String())
 			}
-			if counter.calls != 1 {
-				t.Errorf("compactionAssess called %d time(s), want exactly 1", counter.calls)
+			if counter.calls != tc.wantCLI {
+				t.Errorf("the CLI layer read the shadow log %d time(s), want %d", counter.calls, tc.wantCLI)
 			}
-			if n := strings.Count(out.String(), tc.marker); n != 1 {
-				t.Errorf("the report appeared %d time(s) (marker %q), want 1:\n%s", n, tc.marker, out.String())
+			// An EMPTY marker means this route prints no report at all, so there is
+			// nothing it could have printed twice — the terminal case asserts its
+			// own emptiness below instead.
+			if tc.marker != "" {
+				if n := strings.Count(out.String(), tc.marker); n != 1 {
+					t.Errorf("a second assessment would print the report twice (marker %q seen %d time(s)):\n%s", tc.marker, n, out.String())
+				}
+			}
+
+			if tc.tty {
+				// Zero reads at this seam are only honest if the menu the launcher
+				// would have run reads the log EXACTLY once for itself: the
+				// invariant is ONE read per command, not "the CLI read nothing while
+				// the thing it launched read it twelve times". A step opened
+				// directly starts its read from Init, which is what that program
+				// does on its first frame, so this drives it and charges it to the
+				// same counter.
+				if out.String() != "" {
+					t.Errorf("with a terminal the menu owns the screen, but the CLI printed:\n%s", out.String())
+				}
+				if len(launcher.calls) != 1 {
+					t.Fatalf("configMenuLauncher called %d time(s), want exactly 1", len(launcher.calls))
+				}
+				menu := newConfigMenuModel(env, configStepCompaction, launcher.calls[0].knobs, launcher.calls[0].useProject)
+				cmd := menu.Init()
+				if cmd == nil {
+					t.Fatal("a menu opened at Compaction with no first command would never measure the log at all")
+				}
+				runMenuCmd(t, cmd)
+				if counter.calls != tc.wantCLI+1 {
+					t.Errorf("the whole command read the shadow log %d time(s), want exactly 1 (the menu's own read)", counter.calls)
+				}
 			}
 			f.assertNothingTouchedDisk(t)
 		})
 	}
 
-	t.Run("apply also assesses once", func(t *testing.T) {
+	// apply is the route that WRITES, so it is its own case rather than a table
+	// row: what it owes the disk is the opposite of the rows above (the file must
+	// change), and what it owes the log is the same — ONE measurement for the plan
+	// it prints and the file it writes, not one for each half.
+	t.Run("apply (the route that writes)", func(t *testing.T) {
+		forceCompactionSetupTTY(t, false)
 		counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
 		f := newPlanWriteFixture(t, setupApplyOriginal)
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
 		if code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{apply: true}, shadowResolved(), math.NaN(), 0); code != 0 {
-			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, errOut.String())
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
 		if counter.calls != 1 {
-			t.Errorf("compactionAssess called %d time(s), want exactly 1", counter.calls)
+			t.Errorf("the apply route read the shadow log %d time(s), want exactly 1", counter.calls)
+		}
+		// The write is the proof the measurement was usable, and it names the file.
+		if n := strings.Count(out.String(), "wrote 13 change(s) to "+f.configPath); n != 1 {
+			t.Errorf("the apply route must write the plan it measured (marker seen %d time(s)):\n%s", n, out.String())
 		}
 	})
 }

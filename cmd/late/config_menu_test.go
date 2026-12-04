@@ -338,7 +338,7 @@ func TestConfigMenuTTYGuardAndRouting(t *testing.T) {
 	// own rather than carry an override. TestConfigMenuCompactionUsesTheKnobsItWasGiven
 	// pins what each state does to a plan.
 	var out, errOut bytes.Buffer
-	code := runConfigMenu(&out, &errOut, configenv.Detect(), configStepMenu, nil)
+	code := runConfigMenu(&out, &errOut, configenv.Detect(), configStepMenu, nil, false)
 	if code == 0 {
 		t.Fatalf("runConfigMenu returned 0 with no terminal; a menu that cannot ask must not claim to have run")
 	}
@@ -1036,9 +1036,12 @@ func TestConfigMenuCompactionApply(t *testing.T) {
 // two things a direct open owes the user: the busy state that the enter key
 // would have set, and a cursor already on the Compaction row so esc back to the
 // chooser lands where they came from.
-func openCompactionStepDirectly(t *testing.T, env configenv.Environment, knobs *resolvedCompactionKnobs) configMenuModel {
+//
+// `useProject` is the destination the command line selected, so a test can drive
+// either layer through the exact entry point `-compaction-setup` uses.
+func openCompactionStepDirectly(t *testing.T, env configenv.Environment, knobs *resolvedCompactionKnobs, useProject bool) configMenuModel {
 	t.Helper()
-	m := newConfigMenuModel(env, configStepCompaction, knobs)
+	m := newConfigMenuModel(env, configStepCompaction, knobs, useProject)
 	if m.step != configStepCompaction {
 		t.Fatalf("opened at step %d, want configStepCompaction", m.step)
 	}
@@ -1094,7 +1097,7 @@ func TestConfigMenuCompactionUsesTheKnobsItWasGiven(t *testing.T) {
 		knobs.flagOverrides = []string{"compaction-mode"}
 		knobs.backendErr = errors.New("no logprob server reachable at JEV_GATEWAY_URL")
 
-		ran := openCompactionStepDirectly(t, env, &knobs)
+		ran := openCompactionStepDirectly(t, env, &knobs, false)
 		body := ran.body
 		for _, want := range []string{
 			"advisory: flag -compaction-mode was passed on the command line",
@@ -1121,7 +1124,7 @@ func TestConfigMenuCompactionUsesTheKnobsItWasGiven(t *testing.T) {
 		env := f.durableHost()
 		stubCompactionAssess(t, setupApplyAssessment(), nil)
 
-		ran := openCompactionStepDirectly(t, env, nil)
+		ran := openCompactionStepDirectly(t, env, nil, false)
 		body := ran.body
 		for _, forbidden := range []string{
 			"was passed on the command line",
@@ -1146,12 +1149,125 @@ func TestConfigMenuCompactionUsesTheKnobsItWasGiven(t *testing.T) {
 	})
 }
 
+// TestConfigMenuCompactionWritesTheLayerItWasGiven is N17b seen from inside the
+// menu: a step opened WITH the project selector plans against
+// `<workspace>/.late/podman-config.json`, SAYS which layer it means before the
+// user decides, and writes exactly that file — with a backup of that file's own
+// previous bytes — when `y` is pressed. The second case enters the same step
+// WITHOUT the selector and must still plan and write the USER layer: the fix is
+// the selector being honoured, not the default moving, and a menu that wrote a
+// workspace file for a user who never asked is the same bug aimed the other way.
+//
+// Every layer claim here is read off `compactionDestination` / the fixture rather
+// than typed, and the OTHER layer is asserted untouched, because "planned against
+// the project file" and "wrote the project file" are two different failures and
+// only one of them shows up in the file the test happened to look at.
+func TestConfigMenuCompactionWritesTheLayerItWasGiven(t *testing.T) {
+	// Both layers start with real, DIFFERENT bytes: the destination's file so the
+	// backup has something to hold, and the other layer's file so "the other layer
+	// was not touched" is a byte comparison rather than the absence of a file that
+	// was never going to exist.
+	const projectBefore = `{"compaction-mode":"shadow","compaction-threshold":0.9}`
+
+	for _, tc := range []struct {
+		name       string
+		useProject bool
+	}{
+		{"opened with the project selector plans and writes the project layer", true},
+		{"opened without it plans and writes the user layer", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanWriteFixture(t, setupApplyOriginal)
+			writeConfigFile(t, f.projectPath, projectBefore)
+			env := f.durableHost()
+			stubCompactionAssess(t, setupApplyAssessment(), nil)
+
+			wantLayer, wantPath := compactionDestination(env, tc.useProject)
+			otherPath := f.configPath
+			if !tc.useProject {
+				otherPath = f.projectPath
+			}
+
+			ran := openCompactionStepDirectly(t, env, nil, tc.useProject)
+
+			// (a) THE HEADER NAMES THE LAYER. The header is the one line that is
+			// on screen before the report is read and while it scrolls, so it is
+			// where "which file am I about to change?" has to be answered.
+			header := strings.SplitN(ran.View().Content, "\n", 2)[0]
+			if !strings.Contains(header, wantLayer+" layer") {
+				t.Errorf("the Compaction step header must name the %q layer it plans against, got %q", wantLayer, header)
+			}
+
+			// (b) THE PLAN BLOCK NAMES THE DESTINATION, and only that one: the
+			// table the user reads has to point at the file `y` will write.
+			if !strings.Contains(ran.body, "changes: "+compactionChangesFromLabel+" -> "+wantLayer+" ("+wantPath+")") {
+				t.Errorf("the plan must be printed against %s (%s):\n%s", wantLayer, wantPath, ran.body)
+			}
+
+			// (c) `y` WRITES THAT FILE, and backs up THAT file.
+			after, apply := sendMenuCmd(t, ran, menuPress('y'))
+			if apply == nil {
+				t.Fatal("y must run applySetupPlan with the step's destination")
+			}
+			done := sendMenu(t, after, runMenuCmd(t, apply))
+			content := done.View().Content
+			if done.exitCode != 0 {
+				t.Errorf("a durable destination must accept the write, exit code %d:\n%s", done.exitCode, content)
+			}
+			for _, want := range []string{
+				fmt.Sprintf("wrote %d change(s) to %s", len(ran.plan.Changes), wantPath),
+				"backup: " + wantPath + ".bak",
+				applyScopeFooter(env, wantPath, wantLayer),
+			} {
+				if !strings.Contains(content, want) {
+					t.Errorf("the apply outcome must say %q:\n%s", want, content)
+				}
+			}
+
+			// The bytes: the destination reloads as the plan that was on screen, its
+			// backup holds what THAT file said before, and the layer that was NOT
+			// selected is byte-identical to what this test put there. Both layers
+			// exist with different content, so none of these three can pass by
+			// comparing a missing file against a missing file.
+			written, _, err := readCompactionDestination(wantPath)
+			if err != nil {
+				t.Fatalf("the written destination %s does not reload: %v", wantPath, err)
+			}
+			if resolved := resolveCompactionKnobsFrom(written); resolved.mode != appconfig.CompactionModeEnabled || resolved.threshold != 0.42 {
+				t.Errorf("%s reloads as mode %q threshold %s, want enabled at 0.42", wantPath, resolved.mode, planFormatFloat(resolved.threshold))
+			}
+			wantBackup := setupApplyOriginal
+			otherBefore := projectBefore
+			if tc.useProject {
+				wantBackup, otherBefore = projectBefore, setupApplyOriginal
+			}
+			if got := mustReadFile(t, wantPath+".bak"); got != wantBackup {
+				t.Errorf("the backup of %s holds %q, want the file's own previous bytes %q", wantPath, got, wantBackup)
+			}
+			if got := mustReadFile(t, otherPath); got != otherBefore {
+				t.Errorf("the %s layer was changed by a write aimed at the other one: got %q, want the untouched %q", otherLayerOf(wantLayer), got, otherBefore)
+			}
+		})
+	}
+}
+
+// otherLayerOf is the layer a write did NOT target, for the message above.
+func otherLayerOf(layer string) string {
+	if layer == string(configenv.LayerProject) {
+		return string(configenv.LayerUser)
+	}
+	return string(configenv.LayerProject)
+}
+
 // TestConfigMenuPlainEntryPassesNoKnobs pins the wiring the test above cannot
 // reach from inside: `late config` with no verb — the only invocation of
 // runConfigMenu besides the -compaction-setup launcher — opens the CHOOSER with
-// nil knobs. It reads config_cmd.go's one call the way
+// nil knobs AND no destination selector. It reads config_cmd.go's one call the way
 // compaction_cli_test.go reads main.go's dispatch, because "a plain menu session
-// invents no flag override" is a fact about what that call site passes.
+// invents no flag override and selects no layer" is a fact about what that call
+// site passes. `late config` has no -compaction-setup-project-config of its own
+// (that flag belongs to the main command), so a `true` here would have the
+// chooser plan and write the workspace file of a user who never asked for it.
 func TestConfigMenuPlainEntryPassesNoKnobs(t *testing.T) {
 	raw, err := os.ReadFile("config_cmd.go")
 	if err != nil {
@@ -1161,8 +1277,8 @@ func TestConfigMenuPlainEntryPassesNoKnobs(t *testing.T) {
 	if n := strings.Count(src, "runConfigMenu("); n != 1 {
 		t.Fatalf("config_cmd.go must call runConfigMenu exactly once (found %d)", n)
 	}
-	if n := strings.Count(src, "runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil)"); n != 1 {
-		t.Errorf("config_cmd.go must open the chooser with nil knobs — runConfigMenu(out, errOut, …, configStepMenu, nil) — so a plain session derives its own (found %d)", n)
+	if n := strings.Count(src, "runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil, false)"); n != 1 {
+		t.Errorf("config_cmd.go must open the chooser with nil knobs and useProject=false — runConfigMenu(out, errOut, …, configStepMenu, nil, false) — so a plain session derives its own knobs and keeps the user layer (found %d)", n)
 	}
 }
 

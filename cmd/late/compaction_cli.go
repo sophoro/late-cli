@@ -27,11 +27,15 @@
 // code here that touches a filesystem, and between them they touch exactly two
 // files:
 //
-//   - THE SHADOW LOG, read exactly once by the dispatch through the
-//     compactionAssess seam and never by a runner — main.go hands over no
-//     assessment of its own, but it also reads nothing: every runner takes a
-//     computed compaction.Assessment, so "assess wrote nothing" stays a property
-//     of the code and the single-read contract stays countable from a test.
+//   - THE SHADOW LOG, read AT MOST ONCE per command through the compactionAssess
+//     seam and never by a runner: the dispatch creates the one memoising closure
+//     (onceCompactionAssess), the assess and apply routes measure through it, and
+//     the setup route passes it on so its no-terminal fallback can print a report
+//     — with a terminal the menu measures inside its own command instead, and
+//     nothing is read here. main.go hands over no assessment of its own, but it
+//     also reads nothing: every runner takes a computed compaction.Assessment, so
+//     "assess wrote nothing" stays a property of the code and the single-read
+//     contract stays countable from a test.
 //   - THE DESTINATION it is about to print or write, through
 //     readCompactionDestination, which reads it BY HAND (configenv.RawLayerValues
 //     plus config_sync.go's loadSyncDestinationDocument) precisely because
@@ -832,11 +836,16 @@ func renderSetupPlanBlock(out io.Writer, p setupPlan, layer, dest string) {
 // current mode is the very thing NEXT MODE proposes to change. assessText
 // covers the caller leaving either one unset.
 //
-// THE DESTINATION is the user layer, because assess has no destination selector
-// of its own: -compaction-setup-project-config is refused unless a write is in
-// the run (validateCompactionSetupFlags), so the file a read-only run describes
-// is always the one a plain apply would write. It is read by hand, for the raw
-// keys and the decoded config the plan's advisories ask about; a destination
+// THE DESTINATION comes from compactionDestination, and for a plain
+// `-compaction-assess` that is always the user layer:
+// validateCompactionSetupFlags refuses -compaction-setup-project-config unless a
+// write is in the run, so a read-only run has no destination to select and must
+// not advertise one (the caller passes that rule through as a literal false). The
+// one route that reaches here with useProject set is `-compaction-setup` WITHOUT
+// a terminal, whose fallback is this report — and a report that described the
+// user layer while the command line had asked for the project file would be the
+// same tool saying one thing and doing another. The file is read by hand, for the
+// raw keys and the decoded config the plan's advisories ask about; a destination
 // that cannot be read is reported on errOut with exit 1 rather than answered
 // with a plan built from nothing.
 //
@@ -844,9 +853,8 @@ func renderSetupPlanBlock(out io.Writer, p setupPlan, layer, dest string) {
 // writes, so it has no failure of consequence to report. Only a destination
 // read that failed, a JSON encode that failed (a planner that cannot spell a
 // value), or a failed write to `out` returns 1.
-func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a compaction.Assessment, resolved resolvedCompactionKnobs, asJSON bool) int {
-	layer := string(configenv.LayerUser)
-	dest := env.LoadedPath
+func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a compaction.Assessment, resolved resolvedCompactionKnobs, asJSON, useProject bool) int {
+	layer, dest := compactionDestination(env, useProject)
 
 	cfg, raw, err := readCompactionDestination(dest)
 	if err != nil {
@@ -876,6 +884,31 @@ func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a com
 	renderSetupPlanBlock(out, plan, layer, dest)
 	fmt.Fprintln(out, "read-only: nothing was written — -compaction-setup-apply is what commits this plan, and it refuses when the destination cannot persist the write.")
 	return 0
+}
+
+// compactionDestination answers, for any run that may plan or write a compaction
+// setup change, the one question nothing downstream can recover: WHICH layer does
+// this plan describe, and therefore which file does it touch?
+//
+// The pairs are fixed and there is no third state: `useProject` means the project
+// layer at env.ProjectPath (the file late-podman stages for this workspace), and
+// its absence means the user layer at env.LoadedPath (the file a plain host run
+// loads). The layer is returned WITH the path because every surface that resolves
+// one also prints the other — the plan block names both, the scope footer names
+// both, and the menu puts the layer in the step header — so they are decided
+// together or they can drift apart.
+//
+// It is a function rather than an inline `if useProject` because THREE runners
+// need the identical answer: this file's apply runner, this file's assess report,
+// and config_menu.go's Compaction step (which plans, prints and writes from one
+// resolution). A second copy is a second chance to get it wrong, and the way it
+// gets wrong is precisely the failure this feature exists to prevent — a plan
+// that names one file and writes another.
+func compactionDestination(env configenv.Environment, useProject bool) (layer, dest string) {
+	if useProject {
+		return string(configenv.LayerProject), env.ProjectPath
+	}
+	return string(configenv.LayerUser), env.LoadedPath
 }
 
 // runCompactionSetupApply is `-compaction-setup-apply`: build the plan, print
@@ -917,12 +950,7 @@ func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a com
 // errOut prefixed "refused:" and returns 1; applySetupPlan has already made sure
 // in that case that nothing was written or backed up.
 func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment, useProject bool) int {
-	layer := string(configenv.LayerUser)
-	dest := env.LoadedPath
-	if useProject {
-		layer = string(configenv.LayerProject)
-		dest = env.ProjectPath
-	}
+	layer, dest := compactionDestination(env, useProject)
 
 	cfg, raw, loadErr := readCompactionDestination(dest)
 	plan := buildPlan(cfg, raw, a, resolved)
@@ -967,7 +995,9 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 // setup run does lives behind that call, so the whole surface is exercisable
 // from a test — including the two properties nobody can check by reading a
 // branch in main(): that an invalid combination is answered WITHOUT reading the
-// shadow log, and that a valid one reads it exactly once.
+// shadow log, and that a valid one reads it AT MOST once — zero times for a menu
+// run, which measures inside its own command, and one for every route that
+// prints or writes what the measurement says.
 //
 // Three seams make that testable:
 //
@@ -985,25 +1015,82 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 //     overrode only one.
 //   - configMenuLauncher (config_menu.go) is the only thing that starts an
 //     interactive program, so "`-compaction-setup` opens the menu at the
-//     Compaction step, with the knobs THIS run resolved" is asserted against a
-//     recorded call rather than against a pty `go test` cannot give it. The
-//     fallback branch is asserted from the other side: no launcher call at all.
+//     Compaction step, with the knobs THIS run resolved, against the layer THIS
+//     command line selected" is asserted against a recorded call rather than
+//     against a pty `go test` cannot give it. Recording the destination is the
+//     point of the third argument: the flag is validated at this seam and
+//     consumed on the other side of it, so a call that dropped it would still
+//     exit 0 and would write the user's file. The fallback branch is asserted
+//     from the other side: no launcher call at all.
 
 // compactionAssess is compaction.Assess itself, held in a variable so the
-// "one assessment per run" claim is countable rather than argued. Nothing here
-// wraps or re-interprets it: the shadow path is "" (the documented default log,
-// which is the only log this flow judges), the candidates are nil (the engine's
-// own DefaultCandidateThresholds sweep), and the resolved backend and mode are
-// the ones main.go already resolved — the engine reads no config, so passing
-// anything else would have the report disagree with the session it describes.
+// "at most one assessment per command" claim is countable rather than argued —
+// it is the ONLY call site of compaction.Assess in this file, and it is reached
+// through onceCompactionAssess alone. Nothing here wraps or re-interprets it: the
+// shadow path is "" (the documented default log, which is the only log this flow
+// judges), the candidates are nil (the engine's own DefaultCandidateThresholds
+// sweep), and the resolved backend and mode are the ones main.go already resolved
+// — the engine reads no config, so passing anything else would have the report
+// disagree with the session it describes.
 var compactionAssess = compaction.Assess
+
+// compactionAssessment is a LAZY assessment: calling it measures the shadow log,
+// and a run hands around the MEASUREMENT RATHER THAN ITS RESULT so that a route
+// which never needed one does not pay for it.
+//
+// It exists because the three routes do not all read the log. assess and apply
+// cannot print anything without it; `-compaction-setup` with a terminal hands the
+// whole run to the menu, whose Compaction step measures inside its own tea.Cmd
+// (and re-measures on `r`, which is the only reason the menu reads at all). The
+// dispatch computing a value up front for that route therefore read the same
+// hundreds-of-megabytes file TWICE per command and threw the first answer away —
+// and a discarded result is a disagreement waiting to happen, because the two
+// reads can straddle a write.
+type compactionAssessment func() (compaction.Assessment, error)
+
+// onceCompactionAssess wraps the ONE compactionAssess call a command may make in
+// a memoising closure: the first call reads the log through the seam, and every
+// later call returns what that read produced — the same Assessment AND the same
+// error, so a route that failed to measure keeps failing with the same sentence
+// instead of reading a second time and printing a second verdict.
+//
+// The arguments are the dispatch's, unchanged: shadow path "" is the documented
+// default log (the only log this flow judges), candidates nil is the engine's own
+// DefaultCandidateThresholds sweep, and the backend and mode are the ones main.go
+// resolved — the engine reads no config, so passing anything else would have the
+// report describe a session other than this one.
+//
+// Memoising HERE rather than at each call site is what turns "at most one
+// assessment per command" from a promise into a property of the code: the closure
+// is created once, in runCompactionSetupCLI, and every route reaches the log only
+// through it.
+func onceCompactionAssess(resolved resolvedCompactionKnobs, maxLoss float64, minUsed int) compactionAssessment {
+	var (
+		cached   compaction.Assessment
+		failed   error
+		measured bool
+	)
+	return func() (compaction.Assessment, error) {
+		if !measured {
+			cached, failed = compactionAssess("", resolved.backend, resolved.mode, nil, maxLoss, minUsed)
+			measured = true
+		}
+		return cached, failed
+	}
+}
+
+// compactionAssessFailure is the sentence every surface prints when the log could
+// not be measured — the dispatch, the setup fallback, and the menu's Compaction
+// step all quote the error verbatim, because every section of the report would
+// otherwise print zeros that read like findings.
+const compactionAssessFailure = "Error: the compaction assessment could not be computed: %v\n"
 
 // runCompactionSetup is `-compaction-setup`.
 //
 // WITH A TERMINAL it IS the menu: the run hands the whole thing to
 // configMenuLauncher, opening config_menu.go at the Compaction step, and returns
 // that program's exit code — the menu is the run, so its verdict is the run's.
-// Two things travel with the call, and the second is the reason the seam takes
+// Three things travel with the call, and the second is the reason the seam takes
 // knobs at all:
 //
 //   - which step to open, so `-compaction-setup` lands on Compaction instead of
@@ -1017,6 +1104,11 @@ var compactionAssess = compaction.Assess
 //     enabled" while hiding that a -compaction-mode flag on this same command
 //     line overrides it again next run. A menu that invents or drops an advisory
 //     is a menu that disagrees with the report printed beside it.
+//   - which LAYER to plan against, from -compaction-setup-project-config: the
+//     menu is what writes, so the destination is the one thing here that cannot
+//     stop at the dispatch. A selector that passes validation and is then not
+//     forwarded makes the tool plan and write the user file anyway — the exact
+//     class of disagreement this flow was built to remove.
 //
 // WITHOUT ONE nothing is asked and NOTHING is written, and the run says so
 // before printing the part of -compaction-setup it can honestly deliver: the
@@ -1027,20 +1119,48 @@ var compactionAssess = compaction.Assess
 // 1 only when the destination could not be read or the output could not be
 // written — because the report is what the run actually did.
 //
-// The dispatch has already computed the one assessment by the time this runs;
-// with a terminal it is not printed here (the menu renders its own report inside
-// its own frame, and re-reads on `r`, because a clipped 24-line window and a
-// stdout report are different products and only the menu knows which it drew).
-func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment) int {
+// THE ASSESSMENT IS LAZY, and that is the whole shape of this function: with a
+// terminal the menu measures the log inside its own command (and re-measures on
+// `r`, because a clipped 24-line window and a stdout report are different
+// products and only the menu knows which it drew), so this route reads nothing
+// here — computing the assessment before the launch would read one file twice per
+// command and throw the first answer away. Without a terminal, the fallback below
+// IS the report, so it calls the closure — once, and through the same memoising
+// closure the dispatch made, which is what keeps "at most one measurement per
+// command" true in both branches.
+//
+// `useProject` is the destination the user selected with
+// -compaction-setup-project-config. It travels to the launcher, because the menu
+// is what writes and the write must land where the command line said it would;
+// the fallback gets it too, so the plan it prints is aimed at the same file the
+// menu would have written. Dropping it on the way is the bug this thread exists
+// to fix: a selector that passes validation and is then ignored makes the tool
+// say one thing and do another.
+func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, assess compactionAssessment, useProject bool) int {
 	if interactiveTerminalAvailable() {
-		return configMenuLauncher(out, errOut, env, configStepCompaction, &resolved)
+		return configMenuLauncher(out, errOut, env, configStepCompaction, &resolved, useProject)
+	}
+
+	a, err := assess()
+	if err != nil {
+		fmt.Fprintf(errOut, compactionAssessFailure, err)
+		return 1
+	}
+
+	// The fallback names the command that WOULD have done the work, spelled with
+	// the selector this run passed: recommending bare `-compaction-setup-apply`
+	// under a plan aimed at the project file would send the reader to a command
+	// that writes a different file.
+	applyCommand := "-compaction-setup-apply"
+	if useProject {
+		applyCommand = "-compaction-setup-apply -compaction-setup-project-config"
 	}
 
 	fmt.Fprintln(out, "COMPACTION SETUP")
 	fmt.Fprintln(out, "the interactive compaction setup menu needs a terminal on stdin AND stdout, and this run does not have both, so it cannot ask what you want and writes nothing.")
-	fmt.Fprintln(out, "the read-only assessment follows; -compaction-setup-apply is the command that writes this plan today, and -compaction-assess prints it without the note above.")
+	fmt.Fprintf(out, "the read-only assessment follows; %s is the command that writes this plan today, and -compaction-assess prints it without the note above.\n", applyCommand)
 	fmt.Fprintln(out)
-	return runCompactionAssess(out, errOut, env, a, resolved, false)
+	return runCompactionAssess(out, errOut, env, a, resolved, false, useProject)
 }
 
 // runCompactionSetupCLI is the one dispatch for the whole compaction setup
@@ -1056,19 +1176,25 @@ func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolv
 //     report it prints would be about a question nobody asked. 2 is the code
 //     the flag package itself uses for a bad command line, and it is what a
 //     script sees.
-//  2. ONE compaction.Assess call, on the resolved backend and mode, with the
-//     caller's maxLoss/minUsed passed verbatim (compaction.Assess reads
-//     NaN/out-of-range maxLoss and any minUsed below 1 as "unset" — main.go
-//     passes math.NaN()/0 for exactly that, because a maxLoss of 0 is a REAL
-//     budget, not an absent one). Doing it here rather than in each runner is
-//     what makes "the three modes describe one measurement" structural: assess
-//     and apply cannot disagree about a number, and one run never reads one
-//     log file twice.
+//  2. ONE door to compaction.Assess (onceCompactionAssess), on the resolved
+//     backend and mode, with the caller's maxLoss/minUsed passed verbatim
+//     (compaction.Assess reads NaN/out-of-range maxLoss and any minUsed below 1
+//     as "unset" — main.go passes math.NaN()/0 for exactly that, because a
+//     maxLoss of 0 is a REAL budget, not an absent one). Making it ONE CALLER is
+//     what makes "the modes describe one measurement" structural: assess and
+//     apply cannot disagree about a number, and one run never reads one log file
+//     twice. Making it LAZY is what stops the third route paying for a
+//     measurement it discards: the menu measures for itself, so the setup route
+//     reads the log at most once per command rather than twice. At most one, not
+//     always one — the invariant is one read, not a read guaranteed on a route
+//     that prints nothing.
 //  3. Route: assess -> runCompactionAssess (flags.assessJSON picks the format),
-//     apply -> runCompactionSetupApply (flags.projectConfig picks the layer),
-//     setup -> runCompactionSetup. The validator guarantees at most one of
-//     those three is reachable, so this switch has no precedence rule of its
-//     own — it never has to, and it never will while both live here.
+//     apply -> runCompactionSetupApply and setup -> runCompactionSetup (both of
+//     which flags.projectConfig picks the destination for — apply writes that
+//     layer, setup hands it to the menu, which is the thing that writes). The
+//     validator guarantees at most one of those three is reachable, so this switch
+//     has no precedence rule of its own — it never has to, and it never will
+//     while both live here.
 //
 // An assessment that fails to compute at all is an error, not an empty report:
 // it goes to errOut with exit 1, because every section of the report would
@@ -1092,21 +1218,47 @@ func runCompactionSetupCLI(out, errOut io.Writer, env configenv.Environment, fla
 		return 0
 	}
 
-	// THE one read. Shadow path "" is the default log, candidates nil is the
-	// engine's documented sweep.
-	a, err := compactionAssess("", resolved.backend, resolved.mode, nil, maxLoss, minUsed)
-	if err != nil {
-		fmt.Fprintf(errOut, "Error: the compaction assessment could not be computed: %v\n", err)
-		return 1
+	// THE one read, made LAZY: this closure is the only door to the shadow log for
+	// the whole command, and it opens at most once (see onceCompactionAssess). The
+	// assess and apply routes go through it below and always measure; the setup
+	// route hands it to runCompactionSetup, which needs it only for its
+	// no-terminal fallback — with a terminal the menu's own command measures, so
+	// this command reads the log zero times here rather than twice.
+	assess := onceCompactionAssess(resolved, maxLoss, minUsed)
+
+	// The failure wording is the dispatch's own and one route's worth of code: a
+	// run that could not measure has no report to print and no plan to write, so
+	// both callers stop with 1 rather than describing zeros.
+	measure := func() (compaction.Assessment, bool) {
+		a, err := assess()
+		if err != nil {
+			fmt.Fprintf(errOut, compactionAssessFailure, err)
+			return compaction.Assessment{}, false
+		}
+		return a, true
 	}
 
 	switch {
 	case flags.assess:
-		return runCompactionAssess(out, errOut, env, a, resolved, flags.assessJSON)
+		a, ok := measure()
+		if !ok {
+			return 1
+		}
+		// The destination is the literal false: -compaction-setup-project-config
+		// with a read-only assess is refused by the validator above, so this route
+		// has no destination to select and must not advertise one.
+		return runCompactionAssess(out, errOut, env, a, resolved, flags.assessJSON, false)
 	case flags.apply:
+		a, ok := measure()
+		if !ok {
+			return 1
+		}
 		return runCompactionSetupApply(out, errOut, env, resolved, a, flags.projectConfig)
 	case flags.setup:
-		return runCompactionSetup(out, errOut, env, resolved, a)
+		// The lazy assessment and the destination both travel with the call: the
+		// menu measures and writes, and it must write to the layer this command
+		// line picked.
+		return runCompactionSetup(out, errOut, env, resolved, assess, flags.projectConfig)
 	}
 
 	// Reachable only with the two modifiers alone, and those are refused by the

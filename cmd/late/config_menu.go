@@ -62,6 +62,15 @@
 //     way there is exactly one place that turns a config into knobs, the menu
 //     never re-types a default, and it never invents a flag override or a
 //     backend failure that this run did not actually see.
+//   - The Compaction step writes to the DESTINATION it was handed, too. That is
+//     the same argument one level up: `-compaction-setup
+//     -compaction-setup-project-config` selected a file, so the step plans
+//     against it, names its layer in the frame header, and writes it on `y`;
+//     every caller that selected nothing (which is every other caller) gets the
+//     user layer it has always had. The pair comes from compactionDestination —
+//     the helper -compaction-setup-apply uses — so the menu's plan, its header
+//     and its write are one decision made in one place, and the menu is never
+//     the surface that reads one file and edits another.
 //   - A write that has to be refused is SHOWN as a refusal, not hidden behind a
 //     disabled key: applySetupPlan already refuses a destination that cannot
 //     persist, and its sentence is what reaches the screen.
@@ -262,6 +271,22 @@ type configMenuModel struct {
 	// state — leaveStep does NOT clear it, because esc does not un-type a flag.
 	knobs *resolvedCompactionKnobs
 
+	// useProject is the DESTINATION the run was given: true means the Compaction
+	// step plans against, and writes, the PROJECT layer (env.ProjectPath, the
+	// file late-podman stages for this workspace) instead of the user layer
+	// (env.LoadedPath). It arrives from `-compaction-setup
+	// -compaction-setup-project-config`, whose whole meaning is "write the file
+	// in my workspace", and it is resolved through compactionDestination — the
+	// same helper -compaction-setup-apply uses — so the layer the step's header
+	// names, the destination its plan block prints and the file `y` writes are
+	// one decision rather than three.
+	//
+	// Like knobs it is SESSION state: leaveStep does not clear it, because esc
+	// does not un-type a flag. false is every other way in — `late config`, a
+	// plain -compaction-setup, and every hand-built model in these tests — and
+	// false means exactly what this field meant before it existed: the user layer.
+	useProject bool
+
 	// initCmd is the command Init hands to Bubble Tea, and it is set in exactly
 	// one place (newConfigMenuModel) together with the busy state it belongs to.
 	// A model built by hand — every step test here — has none, and a chooser
@@ -289,13 +314,15 @@ func (m configMenuModel) Init() tea.Cmd { return m.initCmd }
 // cursor moves onto ITS row, so esc back to the chooser lands the user where
 // they came from instead of at the top of the list, and the step's own read
 // starts immediately. `knobs` is stored verbatim — nil means the step derives
-// them from the destination (see the field's doc).
+// them from the destination (see the field's doc) — and `useProject` is stored
+// verbatim too, because which FILE the step reads and writes is decided by the
+// command line, not by the step (see that field's doc).
 //
 // An unknown `start` is not special-cased here: View already renders "unknown
 // step N" honestly, and the cursor stays on the first row so the user is never
 // stranded on a screen with no way back.
-func newConfigMenuModel(env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) configMenuModel {
-	m := configMenuModel{env: env, step: start, knobs: knobs}
+func newConfigMenuModel(env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs, useProject bool) configMenuModel {
+	m := configMenuModel{env: env, step: start, knobs: knobs, useProject: useProject}
 	if start == configStepMenu {
 		return m
 	}
@@ -380,6 +407,12 @@ func (m *configMenuModel) finishRun() {
 // inherit the sync body for the frame between the two, and the plan the
 // Compaction step captured must not outlive it (a stale plan is a write aimed at
 // a config that has moved on).
+//
+// What it must NOT clear is what the command line handed the session: `knobs` and
+// `useProject`. Both are inputs the user typed, and esc backs out of a screen, it
+// does not un-type a flag — a menu that forgot the destination selector on esc
+// would plan the user layer for the rest of a run whose command line said
+// "project", which is the disagreement this field exists to prevent.
 func (m *configMenuModel) leaveStep() {
 	m.body = ""
 	m.scroll = 0
@@ -656,12 +689,19 @@ func (m configMenuModel) captureCmd(step configMenuStep, apply bool) (tea.Cmd, s
 // knobs → one assessment → plan. All four happen here, in the command, so Update
 // and View never touch a file.
 //
-// The destination is the USER layer because the menu has no destination selector:
-// it is the file a plain `-compaction-setup-apply` writes and the file
-// runCompactionAssess describes. It is read BY HAND (readCompactionDestination)
-// for the same reason the CLI reads it by hand — appconfig.LoadConfig CREATES a
-// config.json when the file is missing, and opening a menu must not materialise
-// the file it came to look at.
+// THE DESTINATION is the run's, not this step's guess: compactionDestination
+// resolves `m.useProject` to the pair the CLI uses, so `-compaction-setup
+// -compaction-setup-project-config` plans against, and `y` writes,
+// env.ProjectPath, while every other way into the menu keeps env.LoadedPath. The
+// layer travels with the path into renderSetupPlanBlock below, so the table on
+// screen says which file its rows would change — and stepTitle puts the same word
+// in the frame header, so a project-layer plan can never be read as a user-layer
+// one by the person deciding whether to press `y`.
+//
+// The destination is read BY HAND (readCompactionDestination) for the same reason
+// the CLI reads it by hand — appconfig.LoadConfig CREATES a config.json when the
+// file is missing, and opening a menu must not materialise the file it came to
+// look at.
 //
 // THE KNOBS come from whoever called the menu, and both states are honest:
 //
@@ -680,8 +720,9 @@ func (m configMenuModel) captureCmd(step configMenuStep, apply bool) (tea.Cmd, s
 func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 	env := m.env
 	knobs := m.knobs
+	useProject := m.useProject
 	return func() tea.Msg {
-		dest := env.LoadedPath
+		layer, dest := compactionDestination(env, useProject)
 		cfg, raw, loadErr := readCompactionDestination(dest)
 
 		resolved := resolvedCompactionKnobs{}
@@ -698,10 +739,11 @@ func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 		if assessErr != nil {
 			// Every section of the report would otherwise print zeros that read
 			// like findings, so the failure is the body (compaction_cli.go's
-			// dispatch says the same thing with the same wording).
+			// dispatch says the same thing with the same wording, from the same
+			// constant).
 			return configMenuAssessMsg{
 				step:      configStepCompaction,
-				body:      fmt.Sprintf("Error: the compaction assessment could not be computed: %v\n", assessErr),
+				body:      fmt.Sprintf(compactionAssessFailure, assessErr),
 				code:      1,
 				cfg:       cfg,
 				loadErr:   loadErr,
@@ -718,7 +760,7 @@ func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 		fmt.Fprintf(&b, "COMPACTION ASSESSMENT\nbackend: %s\ncurrent mode: %s\n", assessText(a.Backend), assessText(a.CurrentMode))
 		_ = renderAssessReport(&b, a)
 		fmt.Fprint(&b, "\nWOULD CHANGE\n")
-		renderSetupPlanBlock(&b, plan, string(configenv.LayerUser), dest)
+		renderSetupPlanBlock(&b, plan, layer, dest)
 		if loadErr != nil {
 			// runCompactionAssess's own sentence for this state, plus the
 			// consequence here: `y` still works and applySetupPlan still refuses
@@ -738,6 +780,14 @@ func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 // re-reads nothing, re-assesses nothing, and hands applySetupPlan the same
 // (cfg, plan, loadErr) triple the assess command captured.
 //
+// It also hands it the SAME `useProject` the plan was built with — read off the
+// model, the same field compactionAssessCmd resolved its destination from, so
+// there is no state a caller could pass that points the write at a different
+// layer than the table above it. That pairing is the whole promise of `y`: press
+// it and the file that changes is the file the plan block named. Passing a
+// literal false here, however convenient, would make the menu plan one layer and
+// write another.
+//
 // The outcome text is the CLI apply runner's own shape — "wrote N change(s)
 // to", the backup line, applyScopeFooter — because the menu and
 // `-compaction-setup-apply` must not describe one write in two voices. A refusal
@@ -747,8 +797,10 @@ func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 func (m configMenuModel) compactionApplyCmd() (tea.Cmd, string, bool) {
 	env := m.env
 	plan, cfg, loadErr := m.plan, m.planCfg, m.planLoadErr
+	useProject := m.useProject
+	layer, _ := compactionDestination(env, useProject)
 	return func() tea.Msg {
-		written, backup, err := applySetupPlan(cfg, plan, loadErr, env, false)
+		written, backup, err := applySetupPlan(cfg, plan, loadErr, env, useProject)
 		var b strings.Builder
 		if err != nil {
 			fmt.Fprintf(&b, "refused: %v\n", err)
@@ -760,7 +812,7 @@ func (m configMenuModel) compactionApplyCmd() (tea.Cmd, string, bool) {
 		} else {
 			fmt.Fprintln(&b, "no backup: the file did not exist")
 		}
-		fmt.Fprintln(&b, applyScopeFooter(env, written, string(configenv.LayerUser)))
+		fmt.Fprintln(&b, applyScopeFooter(env, written, layer))
 		return configMenuApplyMsg{step: configStepCompaction, body: b.String()}
 	}, "applying the compaction setup plan", true
 }
@@ -978,14 +1030,31 @@ func (m configMenuModel) header() string {
 	return fmt.Sprintf("late config — %s", m.stepTitle())
 }
 
+// stepTitle names the screen, and for the Compaction step it names the LAYER too:
+// "Compaction · project layer" vs "Compaction · user layer". The frame header is
+// the one line on that screen that is present before the report is read, while
+// the user is deciding whether to press `y`, and it is the only line that stays
+// attached to a clipped report as it scrolls. A project plan whose header said
+// only "Compaction" would let a reader approve a write to their workspace while
+// believing they were editing ~/.config/late — the two plans touch different
+// files, and the difference has to be on screen where the decision is made, not
+// only inside the plan table's destination column.
+//
+// The word is compactionDestination's own — the same layer string the plan block
+// and applyScopeFooter print — so the header cannot disagree with the write.
 func (m configMenuModel) stepTitle() string {
 	if m.step == configStepMenu {
 		return "menu"
 	}
-	if entry, ok := configMenuEntryFor(m.step); ok {
-		return entry.title
+	entry, ok := configMenuEntryFor(m.step)
+	if !ok {
+		return fmt.Sprintf("unknown step %d", int(m.step))
 	}
-	return fmt.Sprintf("unknown step %d", int(m.step))
+	if m.step == configStepCompaction {
+		layer, _ := compactionDestination(m.env, m.useProject)
+		return entry.title + " · " + layer + " layer"
+	}
+	return entry.title
 }
 
 // The key hints live in ONE line, shown only when toggled, so the menu body is
@@ -1160,15 +1229,20 @@ const (
 )
 
 // runConfigMenu runs the menu. It has TWO callers and they differ only in where
-// they open and who owns the knobs:
+// they open, who owns the knobs, and which layer they write:
 //
-//   - `late config` with no verb (config_cmd.go): start configStepMenu and knobs
-//     nil — the chooser, planning from the destination file because this run
-//     parsed no compaction flag.
+//   - `late config` with no verb (config_cmd.go): start configStepMenu, knobs
+//     nil and useProject false — the chooser, planning from the user-layer
+//     destination file because this run parsed no compaction flag and selected
+//     no destination.
 //   - `late -compaction-setup` (runCompactionSetup in compaction_cli.go, via the
-//     configMenuLauncher seam): start configStepCompaction and the knobs main.go
-//     resolved, so the step the user lands on is the one that flag is about and
-//     its advisories are about that command line.
+//     configMenuLauncher seam): start configStepCompaction, the knobs main.go
+//     resolved, and useProject from -compaction-setup-project-config — so the
+//     step the user lands on is the one that flag is about, its advisories are
+//     about that command line, and its write goes to the file that command line
+//     picked. The destination has to reach the model or the selector is dropped
+//     on the floor: validation accepts the pair, the menu then plans and writes
+//     the user layer anyway, and the tool has said one thing and done another.
 //
 // It REFUSES without a terminal: prints the two lines above and returns 1
 // without starting a Bubble Tea program, without loading a config and without
@@ -1184,14 +1258,14 @@ const (
 // exits, and one closing line records that the run happened. The exit code is 0
 // whenever the program ran to completion and 1 when it died, because a menu
 // that stopped on an internal error is not a run that answered anything.
-func runConfigMenu(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
+func runConfigMenu(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs, useProject bool) int {
 	if !interactiveTerminalAvailable() {
 		fmt.Fprintln(errOut, configMenuNoTTYLine)
 		fmt.Fprintln(errOut, configMenuNoTTYVerbs)
 		return 1
 	}
 
-	model := newConfigMenuModel(env, start, knobs)
+	model := newConfigMenuModel(env, start, knobs, useProject)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintf(errOut, "Error: the config menu stopped before it was done: %v\n", err)
 		return 1
@@ -1204,10 +1278,16 @@ func runConfigMenu(out, errOut io.Writer, env configenv.Environment, start confi
 // the interactive menu, and it is a package var so a test can watch the call
 // instead of needing a pty: under `go test` both stdio ends are pipes, so
 // runConfigMenu would only ever take its refusal branch, and "the
-// -compaction-setup flag opens the menu AT the Compaction step WITH these knobs"
-// is a claim about a call and its arguments. Nothing but runCompactionSetup
-// calls it, and nothing else may start a Bubble Tea program: one launcher is
-// what keeps a second interactive surface from appearing in config land.
-var configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
-	return runConfigMenu(out, errOut, env, start, knobs)
+// -compaction-setup flag opens the menu AT the Compaction step WITH these knobs
+// and AGAINST that layer" is a claim about a call and its arguments. Nothing but
+// runCompactionSetup calls it, and nothing else may start a Bubble Tea program:
+// one launcher is what keeps a second interactive surface from appearing in
+// config land.
+//
+// `useProject` is on this signature because the menu is the thing that writes, so
+// the destination cannot stop at the dispatch that validated the flag: a selector
+// recorded at the seam and dropped before the model is a plan for one file and a
+// write to another, which is exactly what a test could not otherwise see.
+var configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs, useProject bool) int {
+	return runConfigMenu(out, errOut, env, start, knobs, useProject)
 }

@@ -106,6 +106,11 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 		// Compaction step must derive its knobs from the destination rather than
 		// invent an override nobody typed (config_menu.go's nil state).
 		//
+		// It also opens with NO destination selector: -compaction-setup-project-config
+		// is a flag of the main command, not of `late config`, so this path has
+		// never selected a layer and selects none — false is the user layer it has
+		// always planned and written (config_menu.go's useProject).
+		//
 		// Without a terminal NOTHING changes for a caller: the where report and
 		// the verb list, on stdout, exit 0. A script that runs `late config` to
 		// ask which file is in force must keep getting that answer, and must
@@ -113,7 +118,7 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 		// for humans, not a replacement for the text this path has always
 		// printed. The verbs below stay callable either way.
 		if interactiveTerminalAvailable() {
-			return runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil)
+			return runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil, false)
 		}
 		writeConfigWhere(out, configenv.Detect())
 		fmt.Fprintln(out)
