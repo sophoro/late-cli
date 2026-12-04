@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1274,5 +1275,415 @@ func TestRenderAssessJSONEncoding(t *testing.T) {
 		if got := assessJSONRender(t, buildAssessJSON(a, plan, assessJSONEnvFixture(), "user", dest, false)); got != first {
 			t.Errorf("an envelope rebuilt from equal values must encode identically:\n--- want ---\n%s\n--- got ---\n%s", first, got)
 		}
+	})
+}
+
+// --- running the two modes ---------------------------------------------------
+//
+// Everything above pins pure functions against fixtures. The three tests here
+// pin the runners, which are the only code in this file that touches a disk, so
+// they use the opposite apparatus: a REAL temp config home and workspace
+// (compaction_plan_test.go's planWriteFixture) plus an Environment VALUE built by
+// hand instead of a detected one. The hand-built environment is the point, not a
+// shortcut: the suite runs as root, so a chmod fixture does not fail a write, and
+// a case that "refused because the run was read-only" while pointing at a
+// directory root can write to would pass for entirely the wrong reason. Each case
+// therefore (a) proves the temp dir really accepts writes and (b) hands the
+// runner the durability it is supposed to honour, so the only possible source of
+// a refusal is the reported environment — and each one finishes with the
+// fixture's tree walk, which is the difference between a message claiming nothing
+// was written and nothing having been written.
+
+// setupApplyOriginal is the on-disk config the runner tests start from: a
+// shadow-mode file carrying one key no plan row mentions, so a write assembled
+// from a blank Config instead of the destination is caught by the theme alone.
+const setupApplyOriginal = `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`
+
+// setupApplyAssessment is the hand-built Assessment both runners are driven
+// with: sufficiency ready, the calibrated tier won, and the exact numbers
+// compaction_plan_test.go's fullSetupPlan uses. That identity is what lets the
+// happy path re-check its output with that file's own
+// assertWrittenPlanConfigReadsBack — mode, global threshold, per-group
+// thresholds and the ten Step 4.1 starter keys, every one resolving with an
+// EMPTY warning.
+func setupApplyAssessment() compaction.Assessment {
+	return compaction.Assessment{
+		ShadowPath:       "/home/u/.config/late/compaction-shadow.jsonl",
+		LogPresent:       true,
+		Decisions:        140,
+		DistinctSegments: 52,
+		Expands:          6,
+		Hits:             4,
+		UsedOutcomes:     10,
+		Backend:          "gateway",
+		CurrentMode:      appconfig.CompactionModeShadow,
+		Sufficiency:      compaction.VerdictReady,
+		Calibratability:  compaction.VerdictReady,
+		FitPossible:      true,
+		SuggestedMode:    appconfig.CompactionModeEnabled,
+		Recommendation: compaction.Recommendation{
+			Threshold: 0.42,
+			Source:    "calibrated",
+			Rationale: "calibrated at 1% max loss",
+			Overrides: map[string]float64{"tool:read": 0.2, "tool:write": 0.35},
+		},
+	}
+}
+
+// noChangeAssessment is the other edge: a log that argues for exactly what the
+// run already resolves to, so buildPlan emits no row at all. It is the state an
+// apply must treat as success rather than as a refusal to do something.
+func noChangeAssessment() compaction.Assessment {
+	return compaction.Assessment{
+		ShadowPath:  "/home/u/.config/late/compaction-shadow.jsonl",
+		LogPresent:  false,
+		CurrentMode: appconfig.CompactionModeShadow,
+		Sufficiency: compaction.VerdictEmpty,
+		Recommendation: compaction.Recommendation{
+			Threshold: 0.35, // the reference default the run already uses
+			Source:    "reference-default",
+			Rationale: "nothing to judge yet, so the documented default stands",
+		},
+	}
+}
+
+// shadowResolved is what a shadow-mode run with no compaction flags and no
+// compaction-threshold in config.json resolves to: the reference default, 0.35.
+func shadowResolved() resolvedCompactionKnobs {
+	return resolvedCompactionKnobs{mode: appconfig.CompactionModeShadow, threshold: 0.35}
+}
+
+// TestRunCompactionSetupApplyWritesThePlan is the happy path end to end: a real
+// shadow-mode config on disk, an assessment arguing for enabled at 0.42, and one
+// call. Three properties are pinned together, and the order of them is the
+// order a reviewer reads a log in: the rows BEFORE any write message, the paths
+// the write produced, and a destination that reloads to what the plan promised
+// with a byte-identical backup behind it.
+func TestRunCompactionSetupApplyWritesThePlan(t *testing.T) {
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.durableHost()
+	var out, errOut bytes.Buffer
+
+	code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (a durable host and a writable plan have nothing to refuse)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+	if errOut.String() != "" {
+		t.Errorf("a successful apply wrote %q to stderr, want nothing", errOut.String())
+	}
+	stdout := out.String()
+
+	// ORDER. Every change row must already be on stdout by the time anything
+	// says the file was written: the table is the promise, and a log that
+	// printed "wrote" first would have a success with nothing behind it.
+	rows := strings.Index(stdout, "  "+planKeyMode)
+	wrote := strings.Index(stdout, "wrote 13 change(s) to ")
+	if rows < 0 {
+		t.Fatalf("no compaction-mode row in:\n%s", stdout)
+	}
+	if wrote < 0 {
+		t.Fatalf("no write line in:\n%s", stdout)
+	}
+	if rows > wrote {
+		t.Errorf("the change rows (offset %d) must precede the write message (offset %d):\n%s", rows, wrote, stdout)
+	}
+	if !strings.Contains(stdout, "changes: "+compactionChangesFromLabel+" -> "+string(configenv.LayerUser)+" ("+f.configPath+")") {
+		t.Errorf("the table header must name the destination it is a plan for:\n%s", stdout)
+	}
+
+	// The three things a successful apply owes the reader: the file, the
+	// backup, and the scope sentence saying what the write did NOT reach.
+	if !strings.Contains(stdout, "wrote 13 change(s) to "+f.configPath) {
+		t.Errorf("stdout must name the file written:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "backup: "+f.configPath+".bak") {
+		t.Errorf("stdout must name the backup taken:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "no backup") {
+		t.Errorf("a file that existed WAS backed up; stdout must not claim otherwise:\n%s", stdout)
+	}
+	if footer := applyScopeFooter(env, f.configPath, string(configenv.LayerUser)); !strings.Contains(stdout, footer) {
+		t.Errorf("stdout must end with the shared apply footer %q, got:\n%s", footer, stdout)
+	}
+
+	// The reload is the assertion that matters: 13 keys written are worth
+	// nothing if config rejects every one of them and the next run behaves as
+	// though the apply had never happened.
+	reloaded := readWrittenPlanConfig(t, f.configPath)
+	assertWrittenPlanConfigReadsBack(t, reloaded)
+	if reloaded.Theme != "gruvbox" {
+		t.Errorf("theme = %q, want gruvbox: the plan writes its rows onto the destination, not onto a blank config", reloaded.Theme)
+	}
+
+	// And the backup is the file as it was, byte for byte — not a re-render of
+	// it, which is the only property that makes a restore worth doing.
+	backed, err := os.ReadFile(f.configPath + ".bak")
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", f.configPath+".bak", err)
+	}
+	if string(backed) != setupApplyOriginal {
+		t.Errorf("backup = %q, want the original bytes %q", backed, setupApplyOriginal)
+	}
+}
+
+// TestRunCompactionSetupApplyRefusesADestinationThatCannotPersist is the
+// container case, and it is only meaningful because of what surrounds the call:
+// the temp config directory is proven writable (by writing and unlinking a probe
+// file) before every case, so a refusal cannot be a filesystem accident. The
+// read-only and container-copy verdicts are handed to the runner as the
+// environment it detected; honouring them when the bytes would in fact land is
+// the whole safety argument, because the copy reports success and then evaporates.
+func TestRunCompactionSetupApplyRefusesADestinationThatCannotPersist(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		durability configenv.Durability
+	}{
+		{"read-only mount", configenv.ReadOnlyMount},
+		{"container copy", configenv.EphemeralCopy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanWriteFixture(t, setupApplyOriginal)
+
+			// Prove the disk would have taken it. If this fails the case below
+			// proves nothing, so it fails the test rather than skipping.
+			probe := filepath.Join(f.configDir, "probe-is-writable")
+			if err := os.WriteFile(probe, []byte("writable"), 0o600); err != nil {
+				t.Fatalf("the fixture's config dir is not writable, so this case cannot prove the refusal came from the environment: %v", err)
+			}
+			if err := os.Remove(probe); err != nil {
+				t.Fatalf("Remove(%s): %v", probe, err)
+			}
+
+			// Durability says the user layer cannot keep a write; the workspace
+			// layer is marked writable on purpose, so the refusal is about the
+			// layer this run chose and not about a dead filesystem.
+			env := f.environment(tc.durability, true)
+			var out, errOut bytes.Buffer
+
+			code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (the destination cannot keep the bytes)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+			}
+			stderr := errOut.String()
+			if !strings.Contains(stderr, "refused:") {
+				t.Errorf("stderr must say the run was refused, got %q", stderr)
+			}
+			// The guidance is the one `late config sync` gives, not a paraphrase
+			// invented here: one container must not be told two stories about
+			// how its settings get onto the host.
+			for _, want := range []string{"not writable here", planSetupApplyHostCommand, "ON THE HOST"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("the refusal must carry the shared host guidance (%q), got:\n%s", want, stderr)
+				}
+			}
+			// The plan is still printed: a refusal that explains itself with no
+			// plan on screen leaves the reader guessing what was almost written.
+			if !strings.Contains(out.String(), "13 change(s)") {
+				t.Errorf("the plan must be printed before the refusal, got:\n%s", out.String())
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+}
+
+// TestRunCompactionSetupApplyEmptyPlanIsSuccess covers the two ways an apply can
+// end without writing: the plan has nothing to do (which is a success, not a
+// refusal, and must not create the file it was told to write), and the
+// destination cannot be parsed (which is a refusal, and must not replace it).
+func TestRunCompactionSetupApplyEmptyPlanIsSuccess(t *testing.T) {
+	t.Run("nothing to change exits 0 and creates no file", func(t *testing.T) {
+		// No config.json at all: the state a first install is in, and the one
+		// an empty plan must leave exactly as it found it.
+		f := newPlanWriteFixture(t, "")
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), noChangeAssessment(), false)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (a config that already matches the recommendation is a success)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing: an empty plan is not a failure", errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, planNoChangesSummary) {
+			t.Errorf("stdout must carry the no-changes line %q, got:\n%s", planNoChangesSummary, stdout)
+		}
+		for _, forbidden := range []string{"wrote ", "backup:"} {
+			if strings.Contains(stdout, forbidden) {
+				t.Errorf("stdout claims a write happened (%q) when the plan had no rows:\n%s", forbidden, stdout)
+			}
+		}
+		// The strongest claim available: not one path appeared anywhere under
+		// the root — no config.json, no .bak, no .late directory.
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("an unparseable destination is refused and left untouched", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{not json`)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupApply(&out, &errOut, env, shadowResolved(), setupApplyAssessment(), false)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (a file this run could not parse must never be written over)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		stderr := errOut.String()
+		if !strings.Contains(stderr, "refused:") || !strings.Contains(stderr, "could not be read") {
+			t.Errorf("stderr must refuse and name the read failure, got %q", stderr)
+		}
+		// The intended plan is printed anyway — this is exactly the case where
+		// the reviewer needs to know what nearly happened.
+		if !strings.Contains(out.String(), "13 change(s)") {
+			t.Errorf("the plan must be printed even when the write is then refused, got:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestRunCompactionAssessWritesNothing pins the read-only half of the flow.
+// assess is the command a user runs while still deciding, so the two properties
+// that matter are that it tells the whole story (the diagnosis AND the plan it
+// justifies) and that it leaves the disk exactly as it found it — including not
+// creating the config.json that appconfig.LoadConfig would materialise.
+func TestRunCompactionAssessWritesNothing(t *testing.T) {
+	// A destination that already carries ONE starter key, so rule (e) fills the
+	// other nine: 3 core rows + 9 = 12 changes. Twelve rows is the point — a
+	// runner that leaked a write would leave a trace, and a table that short
+	// could pass by accident.
+	const assessDestination = `{"compaction-mode":"shadow","compaction-threshold":0.35,"compaction-retrieval":true}`
+
+	t.Run("text mode prints the report and the plan it would write", func(t *testing.T) {
+		f := newPlanWriteFixture(t, assessDestination)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (assess never writes, so it has nothing to fail on)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing", errOut.String())
+		}
+		stdout := out.String()
+
+		// Backend and current mode are Assessment fields the report body omits;
+		// the header owes them to the reader, because the band the candidate
+		// table is judged against is a backend fact.
+		if !strings.HasPrefix(stdout, "COMPACTION ASSESSMENT\nbackend: gateway\ncurrent mode: shadow\n") {
+			t.Errorf("the header must name the backend and the current mode, got:\n%s", stdout)
+		}
+		for _, heading := range assessReportHeadings {
+			if !strings.Contains(stdout, heading+"\n") {
+				t.Errorf("missing report section %q in:\n%s", heading, stdout)
+			}
+		}
+		// The consequence comes after the diagnosis, under its own heading.
+		changeIdx := strings.Index(stdout, "\nWOULD CHANGE\n")
+		if changeIdx < 0 {
+			t.Fatalf("no WOULD CHANGE block in:\n%s", stdout)
+		}
+		if readIdx := strings.Index(stdout, "WHAT WAS READ"); readIdx < 0 || readIdx > changeIdx {
+			t.Errorf("the plan must follow the report it is justified by (report at %d, plan at %d):\n%s", readIdx, changeIdx, stdout)
+		}
+		if !strings.Contains(stdout, "12 change(s)") {
+			t.Errorf("the plan must be rendered with its 12 rows, got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "advisory: kept compaction-retrieval") {
+			t.Errorf("the key the destination already carries must be reported as kept, got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "read-only: nothing was written") {
+			t.Errorf("assess must say out loud that it wrote nothing:\n%s", stdout)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("json mode prints the document and nothing else", func(t *testing.T) {
+		f := newPlanWriteFixture(t, assessDestination)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), true)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing", errOut.String())
+		}
+		// Parsing ALL of stdout is itself the assertion that nothing else was
+		// printed: a banner, a heading or a trailing note makes the artefact
+		// unparseable, and a CI job's `jq` is the thing that would notice first.
+		top := assessJSONTop(t, out.String())
+
+		if len(top) != len(assessJSONTopLevelKeys) {
+			t.Errorf("the envelope has %d top-level keys, want exactly %d: %v", len(top), len(assessJSONTopLevelKeys), assessJSONTopLevelKeys)
+		}
+		for _, want := range assessJSONTopLevelKeys {
+			if _, ok := top[want]; !ok {
+				t.Errorf("missing top-level key %q", want)
+			}
+		}
+		for got := range top {
+			known := false
+			for _, want := range assessJSONTopLevelKeys {
+				if got == want {
+					known = true
+					break
+				}
+			}
+			if !known {
+				t.Errorf("unexpected top-level key %q in the assess document", got)
+			}
+		}
+
+		// apply.requested is the field that separates this document from an
+		// apply's: assess has no write path, so it is always false.
+		applyObj := assessJSONObj(t, top["apply"], "apply")
+		var requested bool
+		if err := json.Unmarshal(applyObj["requested"], &requested); err != nil {
+			t.Fatalf("apply.requested is not a boolean: %v\n%s", err, applyObj["requested"])
+		}
+		if requested {
+			t.Error("apply.requested = true; -compaction-assess never requests a write")
+		}
+
+		// The target is the destination the runner resolved, named as the user
+		// layer at the file it read.
+		target := assessJSONObj(t, top["target"], "target")
+		var path, layer string
+		if err := json.Unmarshal(target["path"], &path); err != nil {
+			t.Fatalf("target.path is not a string: %v", err)
+		}
+		if err := json.Unmarshal(target["layer"], &layer); err != nil {
+			t.Fatalf("target.layer is not a string: %v", err)
+		}
+		if path != f.configPath {
+			t.Errorf("target.path = %q, want %q", path, f.configPath)
+		}
+		if layer != string(configenv.LayerUser) {
+			t.Errorf("target.layer = %q, want %q", layer, string(configenv.LayerUser))
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a missing destination is assessed, not created", func(t *testing.T) {
+		// The LoadConfig trap, proven: assessing a fresh install (no
+		// config.json anywhere) reports the 13-row plan a first apply would
+		// write, and the tree walk then proves the file is still absent.
+		f := newPlanWriteFixture(t, "")
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (a missing destination is a normal assessment, not an error)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing: a missing destination is not a failure", errOut.String())
+		}
+		if !strings.Contains(out.String(), "13 change(s)") {
+			t.Errorf("a fresh destination must produce the full 13-row plan, got:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
 	})
 }

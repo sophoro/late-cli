@@ -21,18 +21,33 @@
 // flags and hands the five booleans over; that is what makes the rules testable
 // without running main(), and what keeps -h rendering single-sourced with the
 // registrations themselves.
+//
+// THE ONE EXCEPTION is at the bottom of the file: runCompactionAssess and
+// runCompactionSetupApply, the two runners that dispatch calls. They are the
+// only code here that touches a filesystem, and they touch exactly one file —
+// the destination they are about to print or write — through
+// readCompactionDestination, which reads it BY HAND (configenv.RawLayerValues
+// plus config_sync.go's loadSyncDestinationDocument) precisely because
+// appconfig.LoadConfig CREATES a default config.json when the file is missing:
+// a read-only assess, or an apply that is about to refuse, must never
+// materialise the file it came to inspect. The shadow log is read by the caller
+// (main.go), so both runners take an already-computed compaction.Assessment and
+// everything above them stays pure.
 package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
 	"late/internal/compaction"
+	appconfig "late/internal/config"
 	"late/internal/configenv"
 )
 
@@ -661,4 +676,247 @@ func renderAssessJSON(w io.Writer, e assessJSONEnvelope) error {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	return enc.Encode(e.normalised())
+}
+
+// --- running the two non-interactive modes ----------------------------------
+//
+// Everything above this line is a decision or a renderer; this is where the CLI
+// meets the disk. The two runners share three rules, and those rules are why
+// they are functions taking their whole world as arguments instead of branches
+// written inline in main():
+//
+//   - THE SHADOW LOG IS NOT THEIRS TO READ. The caller reads it and hands over
+//     the compaction.Assessment, so the only filesystem access left inside a
+//     runner is the destination file it is about to print or write. "assess
+//     wrote nothing" is then a property of the code rather than of a fixture,
+//     and a test can drive both modes without a log, a home directory or a
+//     gateway.
+//   - THE DESTINATION IS READ BY HAND (readCompactionDestination), never
+//     through appconfig.LoadConfig — which CREATES a default config.json when
+//     the file is missing. That side effect is unacceptable twice over: a
+//     read-only assess must not materialise the file it came to inspect, and an
+//     apply that is about to refuse must not have created anything either.
+//   - RETURN CODES, NEVER os.Exit. main() turns the int into the process exit.
+//     A runner that called os.Exit could not be called from a test, and a test
+//     is the only proof that a refusal really refuses.
+
+// compactionChangesFromLabel names the left side of a setup plan's change
+// table. A plan is not a diff between two files — it is the difference between
+// what this run RESOLVED and what the destination file would hold after the
+// write — so it borrows neither layer word, and the header line
+// `changes: resolved -> user (/path/config.json)` still names the file the rows
+// land in without pretending the resolved knobs are one. It is a constant
+// because assess and apply print through the same call: the preview is the
+// promise, and a promise re-worded between the preview and the write is a
+// different promise.
+const compactionChangesFromLabel = "resolved"
+
+// readCompactionDestination reads the file a setup run targets and returns the
+// two views buildPlan and applySetupPlan need, neither of which a decoded
+// Config alone can supply:
+//
+//   - raw is the destination's OWN top-level keys, the only answer to "is this
+//     key already set?" (buildPlan documents why presence is never inferred
+//     from a struct). A missing file is an EMPTY set rather than nil — the
+//     check ran and the file simply has nothing to say. nil is reserved for "no
+//     file was read at all", which is the case that earns buildPlan's
+//     "the unknown-key check was unavailable" advisory.
+//   - cfg is the decoded destination, via loadSyncDestinationDocument:
+//     os.ReadFile plus json.Unmarshal, so nothing is created and no defaults
+//     are invented. A missing file yields a nil cfg — "nothing was loaded",
+//     which is what buildPlan's cfg-reading advisories expect (a nil and an
+//     empty Config answer them identically) and what applySetupPlan stages as
+//     the fresh-install file.
+//   - err is any other failure to read the file: garbage JSON, a directory in
+//     its place, a path the process cannot open. It is a LOAD error rather than
+//     a crash — the apply runner passes it to applySetupPlan, whose first
+//     refusal rule is precisely "never write over a file this run could not
+//     read", and the assess runner reports it and exits 1. A missing file is
+//     NOT an error here: it is the normal state of a fresh install.
+func readCompactionDestination(path string) (*appconfig.Config, map[string]json.RawMessage, error) {
+	raw, err := configenv.RawLayerValues(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, map[string]json.RawMessage{}, nil
+		}
+		return nil, nil, err
+	}
+	cfg, err := loadSyncDestinationDocument(path)
+	if err != nil {
+		// Reachable and specific: RawLayerValues only asks the file to be a
+		// JSON object, so a file whose values have the wrong SHAPE for the
+		// Config struct (`"compaction-threshold":"plausible but not a number"`)
+		// passes the first read and fails the second. The keys are still known,
+		// so raw is returned exactly as read; cfg is nil because there is no
+		// decoded config for anyone to hold.
+		return nil, raw, err
+	}
+	return cfg, raw, nil
+}
+
+// renderSetupPlanBlock prints one plan: its rows through the shared
+// renderChanges, then the notes the planner collected. Both runners call this
+// and nothing else, which is what makes the `-compaction-assess` preview and
+// the `-compaction-setup-apply` that follows it print the same table byte for
+// byte — config_diff.go's rule that no third surface may "know what would
+// change" is satisfied by there being exactly one way to print a plan.
+//
+// Advisories and refusals are printed, not dropped, and prefixed rather than
+// re-worded: they are already single-line sentences written by the planner
+// (planAddAdvisory owns that rule), the JSON envelope reports both lists, and a
+// text surface that quietly omitted one would leave the two outputs disagreeing
+// about whether this plan was blocked.
+func renderSetupPlanBlock(out io.Writer, p setupPlan, layer, dest string) {
+	renderChanges(out, p.Changes, compactionChangesFromLabel, layer, dest)
+	for _, note := range p.Advisories {
+		fmt.Fprintf(out, "advisory: %s\n", note)
+	}
+	for _, note := range p.Refusals {
+		fmt.Fprintf(out, "refusal: %s\n", note)
+	}
+}
+
+// runCompactionAssess is `-compaction-assess`: the diagnosis, plus the
+// consequence of acting on it, with nothing written.
+//
+// The plan is part of the report on purpose. renderAssessReport says what the
+// shadow log measured and what the engine recommends; a reader who stops there
+// still does not know what would change about their config, and the gap between
+// "the data says 0.42" and "so config.json would gain thirteen keys" is exactly
+// where a rollout stalls. So the human path prints the report and then a WOULD
+// CHANGE block built from the same plan the applying path prints.
+//
+// The header carries Backend and CurrentMode because both are fields of the
+// Assessment and neither appears in its body: the report describes the log, and
+// a log read while a different backend is configured is a different finding —
+// the "band" the candidate table judges against is a backend fact, and the
+// current mode is the very thing NEXT MODE proposes to change. assessText
+// covers the caller leaving either one unset.
+//
+// THE DESTINATION is the user layer, because assess has no destination selector
+// of its own: -compaction-setup-project-config is refused unless a write is in
+// the run (validateCompactionSetupFlags), so the file a read-only run describes
+// is always the one a plain apply would write. It is read by hand, for the raw
+// keys and the decoded config the plan's advisories ask about; a destination
+// that cannot be read is reported on errOut with exit 1 rather than answered
+// with a plan built from nothing.
+//
+// The return is 0 for every run that produced its report: this path never
+// writes, so it has no failure of consequence to report. Only a destination
+// read that failed, a JSON encode that failed (a planner that cannot spell a
+// value), or a failed write to `out` returns 1.
+func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a compaction.Assessment, resolved resolvedCompactionKnobs, asJSON bool) int {
+	layer := string(configenv.LayerUser)
+	dest := env.LoadedPath
+
+	cfg, raw, err := readCompactionDestination(dest)
+	if err != nil {
+		fmt.Fprintf(errOut, "Error: the compaction setup destination %s could not be read: %v\n", dest, err)
+		return 1
+	}
+	plan := buildPlan(cfg, raw, a, resolved)
+
+	if asJSON {
+		// The document ALONE: a consumer pipes this into jq, so a banner or a
+		// trailing "read-only" note would make the artefact unparseable. apply
+		// says not requested — this runner has no write path at all, which is
+		// why applyRequested is a literal false rather than a flag.
+		if err := renderAssessJSON(out, buildAssessJSON(a, plan, env, layer, dest, false)); err != nil {
+			fmt.Fprintf(errOut, "Error: the JSON assessment could not be encoded: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(out, "COMPACTION ASSESSMENT\nbackend: %s\ncurrent mode: %s\n", assessText(a.Backend), assessText(a.CurrentMode))
+	if err := renderAssessReport(out, a); err != nil {
+		fmt.Fprintf(errOut, "Error: the assessment report could not be written: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(out, "\nWOULD CHANGE\n")
+	renderSetupPlanBlock(out, plan, layer, dest)
+	fmt.Fprintln(out, "read-only: nothing was written — -compaction-setup-apply is what commits this plan, and it refuses when the destination cannot persist the write.")
+	return 0
+}
+
+// runCompactionSetupApply is `-compaction-setup-apply`: build the plan, print
+// it, then write it — in that order, and with no prompt.
+//
+// THE DESTINATION is chosen first because nothing downstream can recover it:
+// buildPlan is pure and never picked a file, so `useProject` decides between the
+// project layer (the file late-podman stages for this workspace) and the user
+// layer (the file a plain host run loads). It is the same choice applySetupPlan
+// makes, and the runner resolves the identical pair rather than asking twice, so
+// the path printed above the write is the path that gets written to.
+//
+// THE PLAN IS PRINTED BEFORE THE WRITE IS ATTEMPTED, and that ordering is the
+// point rather than a nicety: a user reading a log afterwards — the common way
+// an unattended run gets reviewed — has to see what was INTENDED even when the
+// write then failed. Printing the table after the call would mean a refusal
+// explaining itself with no plan on screen, which is the case where the reader
+// most needs to know what was almost changed.
+//
+// A DESTINATION THAT CANNOT BE READ is a loadErr handed to applySetupPlan, not
+// an error message here: its first refusal rule is "never write over a file
+// this run never understood", so the plan is printed, the refusal names the read
+// failure verbatim, and the file is left alone. An EMPTY PLAN is not a failure
+// at all and is answered here rather than by applySetupPlan, which refuses it as
+// rule 3 of its matrix: "your config already says what the assessment
+// recommends" is a successful read, not a rejected command — so the runner stops
+// before any write is attempted and says so with planNoChangesSummary, the
+// constant scripts grep. The two conditions that outrank it in that matrix — a
+// load error and a planner refusal — are checked first here too, so stopping
+// early never hides a real refusal behind a "no changes" line, and an
+// unresolvable destination (no config directory and no workspace) still falls
+// through to rule 0's refusal instead of reporting success about a file that
+// exists nowhere.
+//
+// On success the runner prints the file it wrote, the backup taken before it (or
+// the truth that there was nothing to back up), and applyScopeFooter — the same
+// tail the interactive menu prints, so neither surface can describe the reach of
+// a write better than the other. A refusal or a write failure is reported on
+// errOut prefixed "refused:" and returns 1; applySetupPlan has already made sure
+// in that case that nothing was written or backed up.
+func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment, useProject bool) int {
+	layer := string(configenv.LayerUser)
+	dest := env.LoadedPath
+	if useProject {
+		layer = string(configenv.LayerProject)
+		dest = env.ProjectPath
+	}
+
+	cfg, raw, loadErr := readCompactionDestination(dest)
+	plan := buildPlan(cfg, raw, a, resolved)
+
+	if loadErr == nil && dest != "" && len(plan.Refusals) == 0 && len(plan.Changes) == 0 {
+		// Nothing to do, and provably nothing done: this returns before
+		// applySetupPlan is called, so no backup is taken, no directory is
+		// created and no file is touched. The advisories still print — an empty
+		// change set is exactly the state in which "kept X (already set)" is
+		// the whole answer to "what did the plan do with my keys?".
+		fmt.Fprintf(out, "%s: nothing to write to %s, so no file, directory or backup was created\n", planNoChangesSummary, dest)
+		for _, note := range plan.Advisories {
+			fmt.Fprintf(out, "advisory: %s\n", note)
+		}
+		return 0
+	}
+
+	renderSetupPlanBlock(out, plan, layer, dest)
+
+	written, backup, err := applySetupPlan(cfg, plan, loadErr, env, useProject)
+	if err != nil {
+		fmt.Fprintf(errOut, "refused: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "wrote %d change(s) to %s\n", len(plan.Changes), written)
+	if backup != "" {
+		fmt.Fprintf(out, "backup: %s\n", backup)
+	} else {
+		// A fresh install: backupConfigFile returns "" only when there was no
+		// file to copy, and saying so beats a silent blank where the reader
+		// expects a path — the absence IS the information.
+		fmt.Fprintln(out, "no backup: the file did not exist")
+	}
+	fmt.Fprintln(out, applyScopeFooter(env, written, layer))
+	return 0
 }
