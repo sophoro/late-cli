@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"late/internal/compaction"
 	appconfig "late/internal/config"
@@ -499,12 +500,14 @@ func footerOf(view string) string {
 }
 
 // TestConfigMenuAllRowsAreSelectable pins the N15/N16 flip: every row is one
-// enter can open, and the three steps that need to read something hand back a
-// command instead of doing the read inside Update.
+// enter can open, and the steps whose answer comes from outside the model — the
+// two config runners, the Compaction chain and the Preflight — hand back a
+// command instead of doing the work inside Update.
 func TestConfigMenuAllRowsAreSelectable(t *testing.T) {
 	configSandbox(t)
 	env := configenv.Detect()
 	stub := stubMenuRunners(t, menuReply{stdout: "stub output\n"})
+	preflight := stubCompactionPreflight(t, preflightReply{report: "stub preflight\n", ok: true})
 
 	for i, entry := range configMenuSteps {
 		if !entry.available {
@@ -518,7 +521,7 @@ func TestConfigMenuAllRowsAreSelectable(t *testing.T) {
 		}
 
 		switch entry.step {
-		case configStepDiff, configStepSync, configStepCompaction:
+		case configStepDiff, configStepSync, configStepCompaction, configStepPreflight:
 			if cmd == nil {
 				t.Errorf("enter on %q returned no command; its I/O must run in a Cmd, not in Update", entry.title)
 				continue
@@ -526,8 +529,11 @@ func TestConfigMenuAllRowsAreSelectable(t *testing.T) {
 			if !after.busy {
 				t.Errorf("enter on %q did not mark the model busy, so a second key could start a second run", entry.title)
 			}
-			if len(stub.calls) != 0 {
-				t.Errorf("enter on %q ran its runner inside Update (%d call(s))", entry.title, len(stub.calls))
+			// The Preflight reports through its OWN seam, so the runner stub above
+			// proves nothing about it: "enter must not run it" has to be asked of
+			// the function that actually runs it.
+			if n := len(stub.calls) + preflight.calls; n != 0 {
+				t.Errorf("enter on %q ran its runner inside Update (%d call(s))", entry.title, n)
 			}
 			// The wait has to be on screen: an empty frame under a header reads
 			// as an empty report, not as work in progress.
@@ -692,23 +698,26 @@ func TestConfigMenuBusyGuard(t *testing.T) {
 	configSandbox(t)
 	env := configenv.Detect()
 	stub := stubMenuRunners(t, menuReply{stdout: "one run\n"})
+	preflight := stubCompactionPreflight(t, preflightReply{report: "one preflight\n", ok: true})
 
-	for _, step := range []configMenuStep{configStepDiff, configStepSync, configStepCompaction} {
+	for _, step := range []configMenuStep{configStepDiff, configStepSync, configStepCompaction, configStepPreflight} {
 		// Every count below is relative to HERE: the previous iteration
 		// deliberately ran its pending command at the bottom of the loop, and an
-		// absolute count would read that as a keystroke starting a run.
-		callsBefore := len(stub.calls)
+		// absolute count would read that as a keystroke starting a run. The
+		// preflight is counted with the runners because it reports through its own
+		// seam, and "no second run" means no second run of ANY of them.
+		callsBefore := len(stub.calls) + preflight.calls
 		m := configMenuModel{env: env, cursor: configMenuRow(step)}
 		after, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
 		if cmd == nil {
 			t.Fatalf("enter on step %d returned no command", step)
 		}
-		if len(stub.calls) != callsBefore {
+		if len(stub.calls)+preflight.calls != callsBefore {
 			t.Fatalf("enter on step %d ran its runner inside Update", step)
 		}
 
 		for _, key := range []tea.KeyPressMsg{
-			menuPress('r'), menuPress('y'), menuPress('a'), menuPress('n'), menuSpecial(tea.KeyEnter),
+			menuPress('r'), menuPress('y'), menuPress('a'), menuPress('n'), menuPress('p'), menuSpecial(tea.KeyEnter),
 		} {
 			got, gotCmd := sendMenuCmd(t, after, key)
 			if gotCmd != nil {
@@ -718,8 +727,8 @@ func TestConfigMenuBusyGuard(t *testing.T) {
 				t.Errorf("%q while step %d was busy changed the model: %+v vs %+v", key.String(), step, got, after)
 			}
 		}
-		if len(stub.calls) != callsBefore {
-			t.Errorf("keys started %d runner call(s) while the first run was still in flight", len(stub.calls)-callsBefore)
+		if n := len(stub.calls) + preflight.calls; n != callsBefore {
+			t.Errorf("keys started %d runner call(s) while the first run was still in flight", n-callsBefore)
 		}
 
 		// ctrl+c is the one key that stays live: it is how a user leaves a run
@@ -1490,7 +1499,7 @@ func TestConfigMenuHelpStepIsTheOnlyHelpText(t *testing.T) {
 	// --- `?` enters Help from the chooser and from inside every step -------
 	for _, step := range []configMenuStep{
 		configStepMenu, configStepOverview, configStepKeys,
-		configStepDiff, configStepSync, configStepCompaction, configStepRaw,
+		configStepDiff, configStepSync, configStepCompaction, configStepPreflight, configStepRaw,
 	} {
 		after, cmd := sendMenuCmd(t, configMenuModel{env: env, step: step}, menuPress('?'))
 		if cmd != nil {
@@ -1527,7 +1536,11 @@ func TestConfigMenuHelpStepIsTheOnlyHelpText(t *testing.T) {
 	}{
 		{configStepDiff, []string{"r re-run `late config diff`", "scroll the report"}, []string{"APPLY"}},
 		{configStepSync, []string{"a APPLY the sync preview", "re-run the preview"}, nil},
-		{configStepCompaction, []string{"y APPLY the plan on screen", "n back out without writing"}, nil},
+		// The preflight key is documented where it is pressable: the plan whose
+		// backend advisory says "run -check-compaction to vet it" now names the key
+		// that answers it, and the Preflight's own screen names no write key.
+		{configStepCompaction, []string{"y APPLY the plan on screen", "n back out without writing", "p run the compaction preflight", "REAL requests"}, nil},
+		{configStepPreflight, []string{"r run the preflight again", "scroll the report"}, []string{"APPLY"}},
 		{configStepRaw, []string{"d read the destination file again", "scroll the JSON"}, []string{"APPLY"}},
 		// The negative half, and the reason the change was worth making: the
 		// Overview has no write key, and the old always-the-same help line said
@@ -1548,6 +1561,18 @@ func TestConfigMenuHelpStepIsTheOnlyHelpText(t *testing.T) {
 		}
 	}
 
+	// The write policy, for the Preflight specifically. Adding a step that talks to
+	// the network is exactly the change that could have made "exactly two keys ever
+	// write" false, so the sentence has to name the new key as a non-writer AND
+	// state the cost the read-only sentence would otherwise hide.
+	preflightPolicy := sendMenu(t, configMenuModel{env: env, step: configStepPreflight}, menuPress('?'))
+	_, policy := helpSplit(t, preflightPolicy.View().Content)
+	for _, want := range []string{"not p", "REAL requests", "the timeout is what stops it"} {
+		if !strings.Contains(policy, want) {
+			t.Errorf("the write policy opened from the Preflight does not say %q:\n%s", want, policy)
+		}
+	}
+
 	// --- THE OLD INLINE TOGGLE IS GONE -------------------------------------
 	// Asserted, not merely absent, and this is why the test changed rather than
 	// the assertion: `?` used to flip a showHelp flag that appended the constant
@@ -1559,7 +1584,7 @@ func TestConfigMenuHelpStepIsTheOnlyHelpText(t *testing.T) {
 	// it, `?` moves instead of flipping, and `?` cannot hide it.
 	for _, step := range []configMenuStep{
 		configStepMenu, configStepOverview, configStepKeys,
-		configStepDiff, configStepSync, configStepCompaction, configStepRaw,
+		configStepDiff, configStepSync, configStepCompaction, configStepPreflight, configStepRaw,
 	} {
 		if screen := (configMenuModel{env: env, step: step, helpAbout: step}).View().Content; strings.Contains(screen, configMenuWritesHeader) {
 			t.Errorf("step %d still appends a help block of its own; the help is a step now:\n%s", step, screen)
@@ -1899,5 +1924,346 @@ func TestConfigMenuOverviewNamesShadowedLayers(t *testing.T) {
 	plain := configMenuModel{env: inForce, step: configStepOverview}.View().Content
 	if !strings.Contains(plain, configMenuUnusedLayersNone) {
 		t.Errorf("with nothing shadowed the Overview must say none, in the shared words:\n%s", plain)
+	}
+}
+
+// --- T5: the Preflight step (the preflight -check-compaction runs, in the menu)
+
+// preflightReply is one stubbed preflight: the report the seam hands back, and the
+// verdict that goes with it. The two are separate because the report's own
+// "result:" line is prose while the verdict is what the footer's "exit N" comes
+// from — pinning both is the only way to notice a step that printed a FAIL and
+// reported success.
+type preflightReply struct {
+	report string
+	ok     bool
+}
+
+// preflightStub stands in for main.go's compactionPreflight seam, and records what
+// it was asked: how many runs, against which scorer, under which bound.
+//
+// Like the diff/sync runner stub it exists for two reasons. The obvious one is that
+// the alternative is sending real requests at whatever backend the test machine's
+// environment happens to resolve — which the suite must never do, and must never
+// depend on either. The one that matters is that "the step prints the preflight's
+// OWN bytes, verbatim" can only be proved against bytes this test wrote: against a
+// real report, a paraphrase passes just as well.
+type preflightStub struct {
+	replies  []preflightReply
+	calls    int
+	offline  []bool
+	timeouts []time.Duration
+	reports  []string
+}
+
+func (s *preflightStub) run(offline bool, timeout time.Duration) (string, bool) {
+	s.calls++
+	s.offline = append(s.offline, offline)
+	s.timeouts = append(s.timeouts, timeout)
+	if len(s.replies) == 0 {
+		// Forward: the real report function, ONE run, so a caller can compare what a
+		// surface printed against what that call returned (the stage latencies in a
+		// real report are not reproducible across two runs, so a test that wants
+		// byte equality has to be looking at one).
+		report, ok := compactionPreflightReport(offline, timeout)
+		s.reports = append(s.reports, report)
+		return report, ok
+	}
+	reply := s.replies[min(s.calls-1, len(s.replies)-1)]
+	s.reports = append(s.reports, reply.report)
+	return reply.report, reply.ok
+}
+
+// stubCompactionPreflight pins the ONE preflight seam for one test and restores it
+// afterwards, so a leaked stub cannot make a later case pass by printing a report
+// no backend ever sent. With no replies it forwards to the real
+// compactionPreflightReport, which is how a test asserts a surface prints exactly
+// what that function returned without a key or a network (the offline scripted
+// scorer needs neither).
+func stubCompactionPreflight(t *testing.T, replies ...preflightReply) *preflightStub {
+	t.Helper()
+	stub := &preflightStub{replies: replies}
+	original := compactionPreflight
+	compactionPreflight = stub.run
+	t.Cleanup(func() { compactionPreflight = original })
+	return stub
+}
+
+// failPreflightReport is a failing preflight rendered by the SAME renderer the flag
+// prints, so the stage names, the verdict line and the cost line are the
+// preflight's own wording rather than wording this test would like.
+func failPreflightReport() string {
+	return compaction.FormatCheckReport([]compaction.CheckResult{
+		{Stage: compaction.CheckStageBackend, OK: true, Detail: `backend "gateway" url http://127.0.0.1:4317/v1 model "scorer" (api key: env GATEWAY_KEY)`},
+		{Stage: compaction.CheckStageQuestions, OK: false, Latency: 2 * time.Second, Detail: "unreachable or erroring backend: dial tcp 127.0.0.1:4317: connect: connection refused"},
+	}, false)
+}
+
+// openPreflightStep drives the menu to a finished Preflight report: enter on the
+// row, INVOKE the command the row handed back, deliver its message. The invocation
+// is the premise — the requests have to be sent from inside that Cmd.
+func openPreflightStep(t *testing.T, env configenv.Environment) configMenuModel {
+	t.Helper()
+	after, cmd := sendMenuCmd(t, configMenuModel{env: env, cursor: configMenuRow(configStepPreflight)}, menuSpecial(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatal("enter on Preflight returned no command: the preflight must run in a tea.Cmd, never in Update or View")
+	}
+	if !after.busy {
+		t.Error("enter on Preflight did not mark the model busy, so a second key could start a second run of real requests")
+	}
+	if after.busyWrite {
+		t.Error("the preflight must not be marked a WRITE: it sends requests and writes nothing, so esc has to stay usable while it runs")
+	}
+	return sendMenu(t, after, runMenuCmd(t, cmd))
+}
+
+// TestConfigMenuPreflightRowRunsUnderTheBusyGuard is the row's contract: it is a
+// row at all, it warns before the user chooses it, it runs the report in a Cmd
+// rather than in Update, and — because this is the one step that spends something
+// — a second `r` while the first is in flight must not start a second run.
+func TestConfigMenuPreflightRowRunsUnderTheBusyGuard(t *testing.T) {
+	configSandbox(t)
+	env := configenv.Detect()
+	stub := stubCompactionPreflight(t, preflightReply{report: "late compaction preflight\nresult: PASS (4/4 stages ok)\n", ok: true})
+
+	row := configMenuRow(configStepPreflight)
+	if row < 0 {
+		t.Fatal("Preflight has no row in configMenuSteps; the menu recommends vetting a backend it cannot vet")
+	}
+	entry := configMenuSteps[row]
+	if !entry.available {
+		t.Errorf("the Preflight row is marked %q, so the cursor can never rest on it", configMenuNotAvailable)
+	}
+
+	// BEFORE it is chosen. This is the last screen the user reads before entering
+	// something that costs requests and time, so the row cannot be the vague
+	// "check the backend" a local read would deserve.
+	menu := configMenuModel{env: env}.View().Content
+	if !strings.Contains(menu, entry.title) {
+		t.Fatalf("the menu does not list the Preflight row:\n%s", menu)
+	}
+	for _, want := range []string{"real requests", "writes nothing"} {
+		if !strings.Contains(menu, want) {
+			t.Errorf("the Preflight row must warn the user %q before they choose it:\n%s", want, menu)
+		}
+	}
+
+	// WHILE it runs: the wait line names the cost and the bound, because a frame
+	// with inert keys is a price that has to be stated.
+	after, cmd := sendMenuCmd(t, configMenuModel{env: env, cursor: row}, menuSpecial(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatal("enter on Preflight returned no command")
+	}
+	if stub.calls != 0 {
+		t.Errorf("enter sent %d preflight run(s) inside Update", stub.calls)
+	}
+	view := after.View().Content
+	for _, want := range []string{"REAL requests", compactionCheckTimeout.String(), "keys are ignored"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the running Preflight must say %q:\n%s", want, view)
+		}
+	}
+	if !strings.Contains(view, "writes nothing") {
+		t.Errorf("even while it runs the step has to say no file is written:\n%s", view)
+	}
+
+	for _, key := range []tea.KeyPressMsg{
+		menuPress('r'), menuPress('p'), menuPress('y'), menuPress('a'), menuPress('n'),
+		menuSpecial(tea.KeyEnter), menuSpecial(tea.KeyDown),
+	} {
+		got, gotCmd := sendMenuCmd(t, after, key)
+		if gotCmd != nil {
+			t.Errorf("%q while the Preflight was pending returned a second command", key.String())
+		}
+		if !got.busy || got.step != configStepPreflight || got.body != "" {
+			t.Errorf("%q while the Preflight was pending changed the model (busy=%t step=%d body=%q)", key.String(), got.busy, got.step, got.body)
+		}
+	}
+	if stub.calls != 0 {
+		t.Errorf("keys started %d preflight run(s) while the first was still in flight", stub.calls)
+	}
+
+	// ctrl+c still quits (it is how a user leaves a run that is not finishing), and
+	// esc leaves too — this reads no more than the other previews do, so losing the
+	// result loses nothing the user cannot re-run.
+	if _, quit := sendMenuCmd(t, after, menuCtrl('c')); !isQuit(quit) {
+		t.Error("ctrl+c while the Preflight was pending must still quit")
+	}
+	left, escCmd := sendMenuCmd(t, after, menuSpecial(tea.KeyEscape))
+	if escCmd != nil || left.step != configStepMenu {
+		t.Error("esc could not leave a pending preflight; only a WRITE may hold the screen")
+	}
+	// The message that lands afterwards has nowhere to be written.
+	if late := sendMenu(t, left, runMenuCmd(t, cmd)); late.body != "" || late.step != configStepMenu {
+		t.Errorf("a dropped preflight result still reached the chooser (step=%d body=%q)", late.step, late.body)
+	}
+
+	// Delivered while the step is still open, it clears the busy state and shows the
+	// report.
+	done := sendMenu(t, after, runMenuCmd(t, cmd))
+	if done.busy || done.body == "" {
+		t.Errorf("the Preflight is still busy or empty after its message landed (busy=%t body=%q)", done.busy, done.body)
+	}
+	if !strings.Contains(done.View().Content, "result: PASS") {
+		t.Errorf("the delivered report is not on screen:\n%s", done.View().Content)
+	}
+}
+
+// TestConfigMenuPreflightReportIsVerbatimAndWritesNothing is the step's other half:
+// it shows the preflight's bytes unedited — a FAIL and all, with its stage names
+// and its own verdict — and it is read-only in the strict, checkable sense: the
+// config root is byte-identical afterwards and not one path appeared.
+func TestConfigMenuPreflightReportIsVerbatimAndWritesNothing(t *testing.T) {
+	const fixture = `{"compaction-mode":"shadow","compaction-backend":"offline"}`
+	failReport := failPreflightReport()
+
+	f := newPlanWriteFixture(t, fixture)
+	env := f.durableHost()
+	stub := stubCompactionPreflight(t, preflightReply{report: failReport, ok: false})
+
+	ran := openPreflightStep(t, env)
+	if stub.calls != 1 {
+		t.Fatalf("the step ran the preflight %d time(s) for one entry, want 1", stub.calls)
+	}
+	// WHICH scorer: the destination this run resolves says compaction-backend
+	// "offline", so the step must run the scripted preflight rather than send
+	// anything at a real endpoint — main.go's rule, read from the same knobs the
+	// plan above it used.
+	if !stub.offline[0] {
+		t.Error("the destination selects the offline backend, so the step must not send real requests")
+	}
+	if stub.timeouts[0] != compactionCheckTimeout {
+		t.Errorf("the step bounded its run by %v, want the flag's own %v: two bounds would be two different checks", stub.timeouts[0], compactionCheckTimeout)
+	}
+
+	// VERBATIM — equal, not contained-in. The step adds no heading, no apology and
+	// no re-formatting; clipping happens when the frame is drawn, never to the text.
+	if ran.body != failReport {
+		t.Errorf("the step did not print the report verbatim:\n got: %q\nwant: %q", ran.body, failReport)
+	}
+	view := ran.View().Content
+	for _, want := range []string{
+		"late compaction preflight",
+		"[FAIL] " + compaction.CheckStageQuestions,
+		fmt.Sprintf("result: FAIL (stage %q failed)", compaction.CheckStageQuestions),
+		"connect: connection refused",
+		"exit 1",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("a FAIL preflight must reach the screen with %q intact:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "result: PASS") {
+		t.Errorf("the step softened a FAIL report:\n%s", view)
+	}
+
+	// The footer carries both halves of the bargain: the verdict is above it, and it
+	// says the run wrote nothing and what a re-run costs.
+	footer := footerOf(view)
+	for _, want := range []string{"writes nothing", "r run it again"} {
+		if !strings.Contains(footer, want) {
+			t.Errorf("the Preflight footer must say %q, got: %s", want, footer)
+		}
+	}
+
+	// `r` re-runs it — the point being that a timeout or a refused connection is
+	// retried by a keystroke rather than by leaving the menu.
+	again, reload := sendMenuCmd(t, ran, menuPress('r'))
+	if reload == nil {
+		t.Fatal("r on the Preflight returned no command")
+	}
+	if stub.calls != 1 {
+		t.Error("r re-ran the preflight inside Update")
+	}
+	ran = sendMenu(t, again, runMenuCmd(t, reload))
+	if stub.calls != 2 {
+		t.Errorf("r re-ran the preflight %d time(s), want exactly 1 more call", stub.calls-1)
+	}
+	if ran.body != failReport || ran.scroll != 0 {
+		t.Errorf("the re-run's report did not replace the old one at the top of the frame (scroll=%d)", ran.scroll)
+	}
+
+	// And the read-only promise, asserted the way every other read here asserts it:
+	// the file is the bytes it was, and nothing else under the root exists now.
+	if got := mustReadFile(t, f.configPath); got != fixture {
+		t.Errorf("the preflight modified the destination file:\nbefore: %s\nafter:  %s", fixture, got)
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestConfigMenuCompactionStepOpensPreflightWithP is the gap this step closes: the
+// plan's backend advisory tells the user to run -check-compaction, and
+// -compaction-setup -check-compaction is a usage error, so the key has to exist
+// HERE — and adding it must not disturb the two keys that write.
+func TestConfigMenuCompactionStepOpensPreflightWithP(t *testing.T) {
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.durableHost()
+	stubCompactionAssess(t, setupApplyAssessment(), nil)
+	preflight := stubCompactionPreflight(t, preflightReply{report: failPreflightReport(), ok: false})
+
+	ran := openCompactionStep(t, env)
+	if preflight.calls != 0 {
+		t.Errorf("opening the Compaction step ran the preflight %d time(s); it is a step the user enters, never a side effect of assessing", preflight.calls)
+	}
+
+	after, cmd := sendMenuCmd(t, ran, menuPress('p'))
+	if after.step != configStepPreflight {
+		t.Fatalf("`p` from the Compaction step landed on step %d, want the Preflight", after.step)
+	}
+	if cmd == nil {
+		t.Fatal("`p` returned no command: the preflight has to run in a tea.Cmd like every other read")
+	}
+	if !after.busy || after.busyWrite {
+		t.Errorf("`p` must mark a READ in flight (busy=%t busyWrite=%t)", after.busy, after.busyWrite)
+	}
+	if preflight.calls != 0 {
+		t.Error("`p` ran the preflight inside Update")
+	}
+	// The plan goes with the screen that showed it: a preflight cannot be run over
+	// a plan the user is no longer reading, and cannot leave one armed behind it.
+	if len(after.plan.Changes) != 0 {
+		t.Error("`p` left a compaction plan armed on a screen that is not showing it")
+	}
+
+	done := sendMenu(t, after, runMenuCmd(t, cmd))
+	if preflight.calls != 1 {
+		t.Errorf("the preflight ran %d time(s) for one `p`, want 1", preflight.calls)
+	}
+	if !strings.Contains(done.View().Content, "result: FAIL") {
+		t.Errorf("the preflight report is not on screen after `p`:\n%s", done.View().Content)
+	}
+	// The whole route — assess, `p`, two reports — touched no file.
+	f.assertNothingTouchedDisk(t)
+
+	// esc goes back to the chooser, not to the plan, and clears the report like
+	// every other step: re-entering Compaction re-assesses.
+	back := sendMenu(t, done, menuSpecial(tea.KeyEscape))
+	if back.step != configStepMenu || back.body != "" {
+		t.Errorf("esc from the Preflight left step %d with %d byte(s) of body", back.step, len(back.body))
+	}
+
+	// `y` is untouched by all of this: still the only key that writes, still the
+	// CLI's own apply, still reached from the plan.
+	wrote := openCompactionStep(t, env)
+	arming, apply := sendMenuCmd(t, wrote, menuPress('y'))
+	if apply == nil {
+		t.Fatal("`y` stopped applying: adding the Preflight must not touch the write path")
+	}
+	if !arming.busy || !arming.busyWrite {
+		t.Error("`y` must still mark a WRITE in flight")
+	}
+	res := sendMenu(t, arming, runMenuCmd(t, apply))
+	if res.exitCode != 0 || preflight.calls != 1 {
+		t.Errorf("`y` reached the preflight seam (exit %d, %d preflight call(s))", res.exitCode, preflight.calls)
+	}
+	if mustReadFile(t, f.configPath) == setupApplyOriginal {
+		t.Error("`y` wrote nothing; the plan route has to still work")
+	}
+
+	// And `p` is a key of the Compaction step only: from the chooser it is not a key
+	// at all, so there is no way to reach the preflight by accident.
+	idle, idleCmd := sendMenuCmd(t, configMenuModel{env: env, step: configStepMenu}, menuPress('p'))
+	if idleCmd != nil || idle.step != configStepMenu {
+		t.Error("`p` from the chooser started something; it belongs to the plan that recommends it")
 	}
 }

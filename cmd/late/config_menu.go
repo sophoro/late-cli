@@ -28,6 +28,14 @@
 //     compaction.Assess → buildPlan → applySetupPlan, rendered through
 //     renderAssessReport and renderSetupPlanBlock. There is no third wording of a
 //     plan row, an advisory or a refusal anywhere in this file.
+//   - Preflight prints the SAME report `-check-compaction` prints, because it calls
+//     the same function main.go's flag wrapper prints (compactionPreflight) and
+//     shows its bytes unedited in the same clipped frame — same stages, same
+//     verdict line, same exit-code-in-the-footer. Without it the Compaction
+//     step's own advisory ("run -check-compaction to vet it") was a dead end: the
+//     menu recommended the one thing it could not do, and
+//     `-compaction-setup -check-compaction` is a usage error, so vetting a backend
+//     meant leaving the wizard, running another command, and coming back.
 //   - `d` shows the file a compaction plan WOULD write — the pair
 //     compactionDestination resolves for this run, never a recomputed one — and it
 //     shows it masked by configMaskTree, the walk configMaskedValue runs for
@@ -51,8 +59,12 @@
 // key the user presses on purpose: `a` on the Sync step re-runs the same runner
 // WITH --apply (so the menu makes --apply the opt-in exactly as the CLI does),
 // and `y` on the Compaction step applies the plan that is on screen. Everything
-// else, including every view the menu opens by default, is a preview. The rules
-// that make that trustworthy are structural rather than polite:
+// else, including every view the menu opens by default, is a preview. The one
+// step that previews nothing is the Preflight: it does real work against the
+// scoring backend, and says so both before it runs (the row, the `p` hint) and
+// while it runs (the wait line names the cost and the timeout) — and even it
+// writes not one byte, which is why adding it left configMenuWriteKeys at two.
+// The rules that make that trustworthy are structural rather than polite:
 //
 //   - ALL I/O lives in a tea.Cmd. Update and View never open a file, never run a
 //     runner and never assess a shadow log; the command does the work and hands
@@ -132,6 +144,14 @@ const (
 	configStepDiff
 	configStepSync
 	configStepCompaction
+	// configStepPreflight is the compaction preflight: the same three real stages
+	// -check-compaction runs, run by the menu so the advisory that says "run
+	// -check-compaction to vet it" has an answer INSIDE the surface that printed
+	// it. It is a row of its own rather than a mode of the Compaction step
+	// because it is a different kind of action: it sends real requests, it has
+	// nothing to do with the plan on screen, and it must never be the thing `y`
+	// does.
+	configStepPreflight
 	configStepHelp
 
 	// configStepRaw is the `d` screen: the destination file as masked JSON. Like
@@ -179,6 +199,10 @@ var configMenuSteps = []configMenuEntry{
 	{configStepDiff, "Diff", "compare two config layers (the sync preview)", true},
 	{configStepSync, "Sync", "copy settings between config layers (dry run unless applied)", true},
 	{configStepCompaction, "Compaction", "assess the shadow log, confirm, write the recommended plan", true},
+	// The row says real requests and seconds in the words a user reads BEFORE they
+	// choose it: this step spends a fraction of a cent and takes time, so it cannot
+	// be summarised as "check the backend" the way a local read would be.
+	{configStepPreflight, "Preflight", "real requests to the resolved backend — takes seconds, writes nothing", true},
 	{configStepHelp, "Help", "the keys of the screen you are on, and the only two keys that write", true},
 }
 
@@ -605,6 +629,24 @@ func (m configMenuModel) handleStepKey(key string) (tea.Model, tea.Cmd) {
 		if m.step == configStepCompaction {
 			return m.beginRun(true)
 		}
+	case "p":
+		// THE PREFLIGHT, offered from the ONE step that recommends it: the
+		// Compaction plan's backend advisory tells the user to "run
+		// -check-compaction to vet it", and `-compaction-setup -check-compaction`
+		// is a usage error, so without this key the menu recommends a thing the
+		// user can only do by leaving the menu, running another command, and
+		// coming back.
+		//
+		// It is a step of its own rather than a key that prints inside this
+		// screen for the same reason `d` is: beginRun → leaveStep clears the plan,
+		// so a preflight cannot be run over a plan the user is no longer looking
+		// at, and cannot leave one armed behind it. `y` and `n` are untouched —
+		// this key reaches no writer, and the write path stays exactly two keys
+		// (configMenuWriteKeys).
+		if m.step == configStepCompaction {
+			m.step = configStepPreflight
+			return m.beginRun(false)
+		}
 	}
 	return m, nil
 }
@@ -728,6 +770,10 @@ func (m configMenuModel) stepCmd(apply bool) (cmd tea.Cmd, label string, isWrite
 			return m.compactionApplyCmd()
 		}
 		return m.compactionAssessCmd()
+	case configStepPreflight:
+		// `apply` never reaches here from a key: no key on this step writes, and
+		// this step has no write variant to reach.
+		return m.compactionPreflightCmd()
 	case configStepRaw:
 		// `apply` is meaningless here: this screen reads. There is no variant of
 		// it that writes, and no key on it reaches a writer.
@@ -889,6 +935,64 @@ func (m configMenuModel) compactionApplyCmd() (tea.Cmd, string, bool) {
 	}, "applying the compaction setup plan", true
 }
 
+// --- the Preflight step: the preflight -check-compaction runs, in the menu ----
+
+// configMenuPreflightBusy is the line the Preflight step prints while it runs,
+// and it is a constant because the claim inside it is the thing the user is
+// deciding to accept: this is not a local read. The three stages send real
+// requests to the resolved scorer, they cost real tokens, and the wait ends when
+// the timeout expires — nothing polite about it. Naming the bound is what makes
+// a 90-second frame with inert keys a stated price rather than a hang, and it is
+// why the timeout is interpolated instead of paraphrased: a step that advertised
+// a different bound from the one it runs would be advertising a different check.
+const configMenuPreflightBusy = "running the compaction preflight — REAL requests to the resolved backend: this costs tokens and can take seconds, and the wait ends when %s is up, not sooner. It writes nothing."
+
+// compactionPreflightCmd runs the preflight through the same seam
+// -check-compaction prints (main.go's compactionPreflight), and hands the report
+// back VERBATIM through the runner message the Diff/Sync/`d` steps already use —
+// so a FAIL report is clipped, scrolled and footered exactly as the flag's own
+// output is read, and there is no second renderer here that could soften
+// "result: FAIL" into advice.
+//
+// THE REPORT IS NOT REWRITTEN, and the exit code is not a restatement either: 0
+// when every stage passed, 1 when any failed, which is the flag's own mapping and
+// the reason the footer of a failed preflight reads "exit 1". The stage names,
+// the latencies and the failing detail are the preflight's words.
+//
+// IT WRITES NOTHING. It resolves no destination to change, opens no writer and
+// creates no config.json: the read it does needs is the same by-hand destination
+// read the assess step uses, and only to answer one question — whether THIS run's
+// config selects the offline scorer, which is the state in which the preflight
+// must run against the scripted scorer instead of sending anything at all. That
+// is main.go's rule (compaction-backend "offline" wins over the environment), read
+// from the knobs this step already resolves rather than re-derived: a
+// `-compaction-setup` route hands the step main.go's snapshot, so the menu vets
+// the backend THAT command line selected, and plain `late config` reads the
+// destination through resolveCompactionKnobsFrom — the same resolver the plan
+// above it used, and the only reason the two screens can be trusted to have vetted
+// and planned the same backend.
+func (m configMenuModel) compactionPreflightCmd() (tea.Cmd, string, bool) {
+	env := m.env
+	knobs := m.knobs
+	useProject := m.useProject
+	return func() tea.Msg {
+		resolved := resolvedCompactionKnobs{}
+		if knobs != nil {
+			resolved = *knobs
+		} else {
+			_, dest := compactionDestination(env, useProject)
+			cfg, _, _ := readCompactionDestination(dest)
+			resolved = resolveCompactionKnobsFrom(cfg)
+		}
+		report, ok := compactionPreflight(resolved.backend == appconfig.CompactionBackendOffline, compactionCheckTimeout)
+		code := 0
+		if !ok {
+			code = 1
+		}
+		return configMenuRunMsg{step: configStepPreflight, body: report, code: code}
+	}, fmt.Sprintf(configMenuPreflightBusy, compactionCheckTimeout), false
+}
+
 // --- the `d` screen: the destination file, masked ---------------------------
 
 // configMenuRawNotice is the line above every raw dump, and it is a constant
@@ -1046,9 +1150,10 @@ func (m configMenuModel) content() string {
 		b.WriteString(m.keysBody())
 	case configStepHelp:
 		b.WriteString(m.helpBody())
-	case configStepDiff, configStepSync, configStepCompaction, configStepRaw:
-		// The three captured runners and the `d` read share one renderer: text
-		// produced by a command, clipped to the frame, scrolled a line at a time.
+	case configStepDiff, configStepSync, configStepCompaction, configStepPreflight, configStepRaw:
+		// The three captured runners, the preflight and the `d` read share one
+		// renderer: text produced by a command, clipped to the frame, scrolled a
+		// line at a time.
 		b.WriteString(m.capturedBody())
 	default:
 		// A step this table does not contain (or one marked unavailable again, if
@@ -1179,6 +1284,12 @@ func (m configMenuModel) stepHints() []string {
 		// file on screen is the one a Compaction `y` would write, so a reader has
 		// to be able to tell "looking" from "changing" without scrolling for it.
 		return []string{"read-only view — nothing here writes", "d/r read it again", "up/down scroll", "esc back"}
+	case configStepPreflight:
+		// Same discipline as `d`: no write key, named as such. The difference is
+		// that this step's re-run is not free either — it sends the requests again
+		// — so the price is on the key that spends it, which is the footer's job
+		// just as much as "nothing was written" is on the Sync step's.
+		return []string{"read-only — the preflight sends requests, it writes nothing", "r run it again (real requests, takes seconds)", "up/down scroll", "esc back"}
 	case configStepSync:
 		if m.syncApplied {
 			return []string{"the run above WAS the write (see its output)", "r preview again", "up/down scroll", "esc back"}
@@ -1330,6 +1441,11 @@ func configMenuKeysFor(step configMenuStep) []configMenuKeyLine {
 			configMenuKeyLine{"y", "APPLY the plan on screen — the other of only two keys that write"},
 			configMenuKeyLine{"n", "back out without writing"},
 			configMenuKeyLine{"r", "re-assess the shadow log and rebuild the plan"},
+			configMenuKeyLine{"p", "run the compaction preflight against the resolved backend (the report's backend advisory asks for it; it sends REAL requests and writes nothing)"},
+			configMenuKeyLine{"up/down", "scroll the report"})
+	case configStepPreflight:
+		keys = append(keys,
+			configMenuKeyLine{"r", "run the preflight again — the same three stages, against the same backend, at the same cost in requests"},
 			configMenuKeyLine{"up/down", "scroll the report"})
 	case configStepRaw:
 		keys = append(keys,
@@ -1362,15 +1478,21 @@ const (
 	configMenuWritesHeader = "what this menu writes:"
 	// configMenuWriteKeys is the whole write surface, named as keys and as
 	// screens. A user who knows this sentence cannot write a config by accident.
-	configMenuWriteKeys = "exactly two keys ever write a file: a on the Sync step, and y on the Compaction step. Nothing else — not enter, not r, not d, not esc, not q."
+	configMenuWriteKeys = "exactly two keys ever write a file: a on the Sync step, and y on the Compaction step. Nothing else — not enter, not r, not p, not d, not esc, not q."
 	// configMenuPlanFirst is the half that makes those two keys safe rather than
 	// scary: neither writes on entry, and what is on screen when they are offered
 	// IS the change.
-	configMenuPlanFirst   = "both show the plan first: the report above the key is the change, and until you press it nothing has been written (the Sync footer says so out loud)."
-	configMenuRefusals    = "both can refuse, and a refusal is shown, not hidden: sync refuses a destination that cannot keep the write, compaction refuses when its read, the plan or the destination is not sound. The file is left alone either way, in the runner's own words."
-	configMenuReadsOnly   = "every other screen is a read: Overview, Keys, the Diff preview, Help and `d`'s raw JSON never write, never create a config.json, and never edit the file they show."
-	configMenuQuitLine    = "q quits at the menu only. Inside a step it does nothing; esc is the way back, and esc clears that step's report — including a Compaction plan, which is why a plan cannot be written from behind a screen that is not showing it."
-	configMenuSecretsLine = "no screen prints a credential in the clear: Keys, `show`, `diff` and `d` mask every value under a key named key/token/secret/password, and `d` says on screen that it did."
+	configMenuPlanFirst = "both show the plan first: the report above the key is the change, and until you press it nothing has been written (the Sync footer says so out loud)."
+	configMenuRefusals  = "both can refuse, and a refusal is shown, not hidden: sync refuses a destination that cannot keep the write, compaction refuses when its read, the plan or the destination is not sound. The file is left alone either way, in the runner's own words."
+	configMenuReadsOnly = "every other screen is a read: Overview, Keys, the Diff preview, the Preflight, Help and `d`'s raw JSON never write, never create a config.json, and never edit the file they show."
+	// configMenuPreflightLine is the exception inside the sentence above, stated
+	// separately because "read-only" would undersell it: the Preflight is read-only
+	// about FILES and is not free — it sends real requests to the scorer the plan
+	// resolved, and the bound on it is the timeout. A help page that called that
+	// merely a read would be the one place the menu hid a cost from the user.
+	configMenuPreflightLine = "the Preflight reads nothing but it is not free: it sends REAL requests to the resolved scoring backend (three stages, one attempt each) and can take seconds — the timeout is what stops it. No key on it writes."
+	configMenuQuitLine      = "q quits at the menu only. Inside a step it does nothing; esc is the way back, and esc clears that step's report — including a Compaction plan, which is why a plan cannot be written from behind a screen that is not showing it."
+	configMenuSecretsLine   = "no screen prints a credential in the clear: Keys, `show`, `diff` and `d` mask every value under a key named key/token/secret/password, and `d` says on screen that it did."
 )
 
 // helpBody is the Help step: the keys of the screen the user was on, then what
@@ -1397,6 +1519,7 @@ func (m configMenuModel) helpBody() string {
 		configMenuPlanFirst,
 		configMenuRefusals,
 		configMenuReadsOnly,
+		configMenuPreflightLine,
 		configMenuQuitLine,
 		configMenuSecretsLine,
 	} {

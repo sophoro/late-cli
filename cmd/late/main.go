@@ -1763,42 +1763,68 @@ func compactionSetupBackendErr(backendName string) error {
 // compactionProbeTimeout bounds the light startup probe. Generous enough for
 // a slow local gateway, short enough that a dead endpoint cannot hang the
 // flag or the startup path.
+//
+// config_menu.go's Preflight step passes compactionCheckTimeout too: the menu
+// runs the SAME preflight as the flag, so it must give it the same time and
+// give up on the same deadline — a step that waited longer would be a second,
+// different check.
 const (
 	compactionCheckTimeout = 90 * time.Second
 	compactionProbeTimeout = 30 * time.Second
 )
 
-// runCompactionCheck runs the compaction preflight against the backend the
-// normal startup path resolves — the same compaction.ResolveBackendEnv("")
-// call the pipeline wiring makes — and returns the process exit code: 0 when
-// every stage passes, 1 otherwise. A missing backend or key is stage 0's
-// failure: the report then says what to configure instead of starting a run
-// that cannot score anything. With offline (config.json compaction-backend
-// "offline") the same three stages run against the deterministic scripted
-// scorer instead: no backend is resolved, no key is consulted, no request is
-// sent, and the stages pass by construction — the demo path's self-test.
-func runCompactionCheck(offline bool) int {
+// compactionPreflightReport runs the compaction preflight against the backend
+// the normal startup path resolves — the same compaction.ResolveBackendEnv("")
+// call the pipeline wiring makes — and returns the report TEXT plus the verdict:
+// true when every stage passed. It prints nothing and touches no file: the
+// report is a value, so the surfaces that can show it are the ones that decide
+// how (the flag prints it to stdout and turns the verdict into an exit code,
+// the config menu's Preflight step captures it into its clipped frame).
+//
+// A missing backend or key is stage 0's failure: the report then says what to
+// configure instead of starting a run that cannot score anything. With offline
+// (config.json compaction-backend "offline") the same three stages run against
+// the deterministic scripted scorer instead: no backend is resolved, no key is
+// consulted, no request is sent, and the stages pass by construction — the demo
+// path's self-test.
+//
+// `timeout` bounds the whole thing and is the ONLY thing that bounds it: the
+// stages send one real request each and a dead endpoint would otherwise wait on
+// its own OS-level TCP patience. -check-compaction passes
+// compactionCheckTimeout, and so does the menu, because a preflight that gave up
+// earlier on one surface would answer a different question there.
+func compactionPreflightReport(offline bool, timeout time.Duration) (string, bool) {
 	if offline {
-		ctx, cancel := context.WithTimeout(context.Background(), compactionCheckTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		results, usage, ok := compaction.RunPreflightOffline(ctx)
-		fmt.Print(compaction.FormatCheckReport(results, ok))
-		fmt.Print(compaction.FormatUsageLine(usage))
-		if !ok {
-			return 1
-		}
-		return 0
+		return compaction.FormatCheckReport(results, ok) + compaction.FormatUsageLine(usage), ok
 	}
 	backend, backendErr := compaction.ResolveBackendEnv("")
 	if backendErr != nil {
-		fmt.Print(compaction.FormatCheckReport(noBackendCheckResults(backendErr), false))
-		return 1
+		return compaction.FormatCheckReport(noBackendCheckResults(backendErr), false), false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), compactionCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	results, usage, ok := compaction.RunPreflight(ctx, backend, "", nil)
-	fmt.Print(compaction.FormatCheckReport(results, ok))
-	fmt.Print(compaction.FormatUsageLine(usage))
+	return compaction.FormatCheckReport(results, ok) + compaction.FormatUsageLine(usage), ok
+}
+
+// compactionPreflight is the seam onto that report, and BOTH surfaces call it:
+// runCompactionCheck below, and config_menu.go's Preflight step. One seam rather
+// than one per surface is what lets a test substitute the very report the flag
+// prints — which is the only way to prove the menu shows what -check-compaction
+// shows instead of a paraphrase of it, and to pin the verdict→exit mapping for
+// the FAIL half without a backend that fails on command.
+var compactionPreflight = compactionPreflightReport
+
+// runCompactionCheck is the -check-compaction wrapper: print the report, exit 0
+// when every stage passed and 1 otherwise. It adds nothing to the text — not a
+// header, not a re-format — because the report is the product and its tests pin
+// its bytes.
+func runCompactionCheck(offline bool) int {
+	report, ok := compactionPreflight(offline, compactionCheckTimeout)
+	fmt.Print(report)
 	if !ok {
 		return 1
 	}

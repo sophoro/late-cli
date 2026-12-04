@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"flag"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -100,5 +101,72 @@ func TestNoBackendCheckReport(t *testing.T) {
 func errNoBackendForTest() error {
 	return &compaction.NoBackendError{
 		Detail: "typesafe: no API key for backend \"typesafe\": set TYPESAFE_API_KEY=<key> in the environment, or write the key to /keys/compaction-typesafe.key",
+	}
+}
+
+// TestCheckCompactionPrintsTheFactoredReport pins the factoring: the flag is a
+// wrapper and nothing more. Its stdout is EXACTLY what compactionPreflightReport
+// returned, byte for byte, and its exit code is that function's verdict mapped 0
+// pass / 1 fail — so the menu's Preflight step and `-check-compaction` cannot be
+// two checks that disagree, and a report change happens in one place.
+func TestCheckCompactionPrintsTheFactoredReport(t *testing.T) {
+	// The seam the flag prints through IS the factored function. Func values are
+	// not comparable in Go, so the comparison is by code pointer: without this, the
+	// stubbed halves below would only prove the wrapper prints what some function
+	// returned.
+	if got, want := reflect.ValueOf(compactionPreflight).Pointer(), reflect.ValueOf(compactionPreflightReport).Pointer(); got != want {
+		t.Error("-check-compaction no longer prints compactionPreflightReport: the seam points at something else")
+	}
+
+	// --- (a) the pass half, through the real report function ----------------
+	// Forwarding stub: ONE real run of the offline scripted preflight (no key, no
+	// network), so the bytes printed can be compared with the bytes that single
+	// call returned. Comparing two runs would not do: the stage latencies in a real
+	// report differ between them.
+	forwarding := stubCompactionPreflight(t)
+	var code int
+	out := captureStdout(t, func() { code = runCompactionCheck(true) })
+	if forwarding.calls != 1 {
+		t.Fatalf("the flag ran the preflight %d time(s), want 1", forwarding.calls)
+	}
+	if !forwarding.offline[0] {
+		t.Error(`runCompactionCheck(true) must ask for the offline scripted scorer`)
+	}
+	if forwarding.timeouts[0] != compactionCheckTimeout {
+		t.Errorf("the flag bounded the run by %v, want compactionCheckTimeout (%v)", forwarding.timeouts[0], compactionCheckTimeout)
+	}
+	if out != forwarding.reports[0] {
+		t.Errorf("-check-compaction did not print the factored report verbatim:\n printed: %q\nreturned: %q", out, forwarding.reports[0])
+	}
+	if code != 0 {
+		t.Errorf("runCompactionCheck on a passing preflight = %d, want 0", code)
+	}
+	// Non-vacuity, in the wording the pre-existing tests already pin: this really is
+	// the stage report and not an empty string printed twice.
+	for _, want := range []string{
+		"late compaction preflight",
+		"[ok  ] " + compaction.CheckStageQuestions,
+		"[ok  ] " + compaction.CheckStageGate,
+		"[ok  ] " + compaction.CheckStageExpand,
+		"result: PASS",
+		"cost: n/a (the decisions client does not track token usage)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the factored output lost %q:\n%s", want, out)
+		}
+	}
+
+	// --- (b) the fail half, which no offline run can produce ----------------
+	const failReport = "late compaction preflight\n  [FAIL] backend     0.00ms  no compaction backend configured\nresult: FAIL (stage \"backend\" failed)\n"
+	stub := stubCompactionPreflight(t, preflightReply{report: failReport, ok: false})
+	out = captureStdout(t, func() { code = runCompactionCheck(false) })
+	if out != failReport {
+		t.Errorf("a failing preflight must be printed unedited, got %q", out)
+	}
+	if code != 1 {
+		t.Errorf("runCompactionCheck on a failing preflight = %d, want 1", code)
+	}
+	if stub.offline[0] {
+		t.Error(`runCompactionCheck(false) must run the backend preflight, not the offline one`)
 	}
 }
