@@ -9,15 +9,22 @@
 // will not offer can never be reached by typing it, and one the flags reject
 // can never be talked into running from the menu.
 //
-// The file is deliberately pure: apart from the compaction types it renders
-// and the tabwriter that aligns them, it imports nothing, touches no global,
-// and never names the flag package. main.go owns flag.CommandLine and the order
-// of the dispatch branches, so it parses the flags and hands the five booleans
-// over; that is what makes the rules testable without running main(), and what
-// keeps -h rendering single-sourced with the registrations themselves.
+// The file is deliberately pure: it reads no file, no environment and no
+// global, never names the flag package, and reaches outside itself only for
+// values passed in — the compaction types it renders, the tabwriter that
+// aligns them, and (for the JSON envelope) the configenv types it describes a
+// destination with plus the two shared helpers that already own the facts it
+// restates: configMaskedValue, so a value cannot be masked in one surface and
+// unmasked in another, and syncDestinationFate, so the envelope cannot claim a
+// write would persist where applySetupPlan refuses to write. main.go owns
+// flag.CommandLine and the order of the dispatch branches, so it parses the
+// flags and hands the five booleans over; that is what makes the rules testable
+// without running main(), and what keeps -h rendering single-sourced with the
+// registrations themselves.
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
@@ -26,6 +33,7 @@ import (
 	"text/tabwriter"
 
 	"late/internal/compaction"
+	"late/internal/configenv"
 )
 
 // compactionSetupFlags is the five setup/assess booleans exactly as parsed —
@@ -344,4 +352,313 @@ func assessDegenerate(degenerate bool) string {
 		return "max-min is under 0.01 across the samples: the scorer returns one number, so no threshold can separate essential from noise and the candidate table cannot be used to pick one (Step 3.3)"
 	}
 	return "clear: the scores span enough that a threshold can separate essential from noise"
+}
+
+// --- the machine-readable -compaction-assess report -------------------------
+//
+// The JSON half of -compaction-assess (`-compaction-assess -compaction-assess-
+// json`) is a different product from the text report above, and the difference
+// is WHO reads it: a CI job or a cron entry that runs the assessment nightly
+// and diffs the answer. So this document is a contract where the text report is
+// a layout — a numbered schema, a fixed set of top-level keys, a list that is
+// always a list. Re-wording a WARNINGS line is invisible to a consumer here;
+// renaming `plan.changes` breaks one. That is why no key name below is derived
+// from prose, why every name is asserted in compaction_cli_test.go, and why
+// adding a field is fine while removing or renaming one is a schema bump.
+//
+// Determinism is the second promise, and it is the property a machine actually
+// tests: the same Assessment and plan must encode to the same bytes twice, or a
+// night-over-night diff reports a change that never happened. So this level of
+// the document carries no map fields and no timestamps — field order comes from
+// the declarations below (encoding/json marshals struct fields in declaration
+// order), and the only map anywhere inside it is
+// compaction.Assessment.Recommendation.Overrides, whose keys encoding/json
+// sorts. buildAssessJSON inherits the plan's ordering guarantees for the same
+// reason: it never re-sorts, never re-words, and reads nothing but its
+// arguments.
+
+// assessJSONSchemaVersion is the schema this emitter writes, and the only one
+// it has ever written. It travels IN the document because a consumer pinned to
+// version 1 must be able to notice version 2 in the artefact it was handed
+// rather than by reading this file: `jq -e '.schema_version == 1'` is the check
+// a cron job can make, and it is the check this constant and a test agree on.
+const assessJSONSchemaVersion = 1
+
+// assessJSONTarget is the write destination this run would use — which file,
+// in which layer, and what a write there would actually be worth. It is present
+// on a read-only assess on purpose: "where WOULD this land" is the question a
+// CI operator asks before allowing an apply anywhere, and inside a container
+// the answer includes the fact that the file would not survive the run.
+type assessJSONTarget struct {
+	// Path is the file a write would touch, "" when no config directory or
+	// workspace could be resolved (there is then nothing to write to).
+	Path string `json:"path"`
+	// Layer is the configenv layer word that names that file: "user" or
+	// "project".
+	Layer string `json:"layer"`
+	// Durability is configenv's answer for THIS destination — "durable",
+	// "read-only" or "container-copy" — and it is deliberately not spelled as
+	// a boolean: a "container-copy" write succeeds, reports success, and is
+	// gone when the run exits, which is the one thing a boolean cannot say.
+	Durability string `json:"durability"`
+	// Writable says whether a write to Path could succeed at the filesystem
+	// level. Pair it with durability: `writable: true` plus
+	// `durability: "container-copy"` means the bytes land and evaporate.
+	Writable bool `json:"writable"`
+}
+
+// assessJSONApply states what this run would DO about the plan. An assess run
+// never writes, so `requested` is the flag's answer and `would_write` is the
+// plan's — the two are reported separately so a consumer can tell "no write was
+// asked for" from "a write was asked for and the plan has nothing to say".
+type assessJSONApply struct {
+	// Requested is true only for a run that came through the applying path;
+	// -compaction-assess always says false.
+	Requested bool `json:"requested"`
+	// WouldWrite is true when the plan has at least one change AND nothing
+	// refused — i.e. an apply would reach the disk (still subject to the
+	// write-boundary refusals applySetupPlan owns, which are about the
+	// destination and the config in hand, not about the plan).
+	WouldWrite bool `json:"would_write"`
+	// Refused is true when the planner blocked part of the recommendation,
+	// which stops an apply outright.
+	Refused bool `json:"refused"`
+	// Refusals are the planner's own single-line reasons, verbatim: they name
+	// the key and the rule, and a consumer alerting on `refused` needs to
+	// print the same sentence the terminal prints, not a paraphrase.
+	Refusals []string `json:"refusals,omitempty"`
+}
+
+// assessJSONPlanChange is one row of the plan — the same row renderChanges
+// prints, in the same vocabulary, plus the value as JSON.
+type assessJSONPlanChange struct {
+	Key string `json:"key"`
+	// Old and New are the display cells, masked by the same helper the text
+	// surfaces use (see assessMaskDisplay). They stay strings rather than
+	// typed values because they are what the table shows: `compaction-gate-on`
+	// displays bare `keep` where the file holds `"keep"`, and a per-group map
+	// displays `tool:bash=0.2` where the file holds an object.
+	Old    string `json:"old"`
+	New    string `json:"new"`
+	Action string `json:"action"`
+	// NewValue is the plan's NewRaw: the real JSON config.json would hold, so
+	// an object stays an object and a bool stays a bool instead of arriving as
+	// a quoted rendering of one. It is copied VERBATIM, which is why it is
+	// unmasked, and that is safe only because of what it can contain: NewRaw is
+	// set by the planner and nothing else (config_diff.go documents it as a
+	// write-side fact), so the keys it carries are the compaction keys the
+	// planner itself proposed, and none of those is a credential. A row whose
+	// raw text is not valid JSON makes the whole document unencodable and is
+	// reported by renderAssessJSON as an error — a planner that cannot spell a
+	// value is a bug, and a report that quietly dropped the row would hide it.
+	// One exception fails closed: a row whose OWN key name looks like a
+	// credential carries no new_value at all (see assessJSONChanges), because
+	// raw bytes under such a name are the secret, not a rendering of it.
+	NewValue json.RawMessage `json:"new_value,omitempty"`
+	// Rationale is the planner's one-line reason, omitted when the row has
+	// none (a diff-shaped row carries no opinion).
+	Rationale string `json:"rationale,omitempty"`
+}
+
+// assessJSONPlan is the plan as a consumer sees it.
+type assessJSONPlan struct {
+	// Changes is ALWAYS an array, never null: assessJSONChanges builds it and
+	// assessJSONEnvelope.normalised guarantees it again at the encode
+	// boundary, so `len(.plan.changes)` and `for row in .plan.changes[]` are
+	// both safe without a nil check in every consumer script.
+	Changes []assessJSONPlanChange `json:"changes"`
+	// Advisories are notes about state the plan left alone. Omitted when there
+	// are none, because unlike Changes nobody iterates them arithmetically and
+	// an empty list there would be a finding that says nothing.
+	Advisories []string `json:"advisories,omitempty"`
+	// Summary is the planner's own one-line answer ("no changes — config
+	// already matches the recommendation", or "N change(s): key1, key2") —
+	// copied verbatim so the string scripts grep is the string the terminal
+	// prints. buildPlan always fills it; an empty value here means a caller
+	// handed over a plan nobody summarised.
+	Summary string `json:"summary"`
+}
+
+// assessJSONEnvelope is the whole `-compaction-assess -compaction-assess-json`
+// document: the measurement, the plan it justifies, the file a write would
+// touch, and what this run would do about any of it.
+type assessJSONEnvelope struct {
+	// SchemaVersion is always assessJSONSchemaVersion. It is first in
+	// declaration order so it is the first line of the rendered document.
+	SchemaVersion int `json:"schema_version"`
+	// Assessment is the engine's own type, reused rather than re-declared: the
+	// JSON report and the text report cannot then disagree about a number,
+	// because there is exactly one struct holding them.
+	Assessment compaction.Assessment `json:"assessment"`
+	Plan       assessJSONPlan        `json:"plan"`
+	Target     assessJSONTarget      `json:"target"`
+	Apply      assessJSONApply       `json:"apply"`
+}
+
+// buildAssessJSON assembles the document from what the run already resolved.
+//
+// It is PURE: no disk, no configenv.Detect, no config load, no flag access.
+// The caller owns the three things this function must not decide — the
+// assessment it read, the plan it built, and the environment/destination it
+// resolved — and hands them over, which is what lets a test pin the contract
+// with fixtures instead of a home directory.
+//
+// THE ONE DERIVED PAIR, and the invariant that governs it:
+//
+//	WouldWrite = len(Changes) > 0 && len(Refusals) == 0
+//	Refused    = len(Refusals) > 0
+//
+// so WouldWrite and Refused are NEVER both true: a plan that refused part of
+// the recommendation is a plan an apply refuses outright (applySetupPlan rule
+// 2), and a consumer that read both flags would be told the run would both
+// write and stop. TestBuildAssessJSONEnvelopeShape asserts it across every
+// combination of the two plan lists.
+func buildAssessJSON(a compaction.Assessment, p setupPlan, env configenv.Environment, layer, destPath string, applyRequested bool) assessJSONEnvelope {
+	return assessJSONEnvelope{
+		SchemaVersion: assessJSONSchemaVersion,
+		Assessment:    a,
+		Plan: assessJSONPlan{
+			Changes: assessJSONChanges(p.Changes),
+			// The string lists are snapshots rather than aliases: the
+			// envelope is what gets encoded later, and a plan mutated in
+			// between must not be able to change a report already produced.
+			// append(nil, nil…) stays nil, which is what omitempty wants.
+			Advisories: append([]string(nil), p.Advisories...),
+			Summary:    p.Summary,
+		},
+		Target: assessJSONTargetFor(env, layer, destPath),
+		Apply: assessJSONApply{
+			Requested:  applyRequested,
+			WouldWrite: len(p.Changes) > 0 && len(p.Refusals) == 0,
+			Refused:    len(p.Refusals) > 0,
+			Refusals:   append([]string(nil), p.Refusals...),
+		},
+	}.normalised()
+}
+
+// assessJSONChanges converts the plan's rows and is the ONLY place a
+// configChange reaches this document. The result is non-nil even for an empty
+// plan — `make(…, 0, …)`, not a nil slice — because `plan.changes` is
+// iterated by consumers, and a null there is a crash in the scripts that
+// assumed the contract.
+//
+// Each row's NewRaw is copied into NewValue verbatim (see the field's doc);
+// Old and New go through assessMaskDisplay, so the values this document can
+// carry are masked exactly as the terminal's are.
+func assessJSONChanges(changes []configChange) []assessJSONPlanChange {
+	out := make([]assessJSONPlanChange, 0, len(changes))
+	for _, c := range changes {
+		newValue := c.NewRaw
+		if configIsSecretName(c.Key) {
+			// new_value is copied verbatim and therefore NOT masked, so a row
+			// under a credential-shaped name carries no raw value at all: a
+			// masked cell is still a sentence about a value, while the JSON
+			// bytes under a key like "…api-key" are the value. No planner rule
+			// proposes such a key today — this is the floor for the one that
+			// someday will, and it costs nothing the apply path needs (that
+			// reads setupPlan.Changes, never this envelope).
+			newValue = nil
+		}
+		out = append(out, assessJSONPlanChange{
+			Key:       c.Key,
+			Old:       assessMaskDisplay(c.Key, c.Old),
+			New:       assessMaskDisplay(c.Key, c.New),
+			Action:    c.Action,
+			NewValue:  newValue,
+			Rationale: c.Rationale,
+		})
+	}
+	return out
+}
+
+// assessMaskDisplay applies the shared masking discipline (configMaskedValue,
+// the same helper `config diff` builds its cells with and the plan runs its
+// "kept …" advisories through) to one already-rendered Old/New cell.
+//
+// The cell is text, not raw JSON, so it is re-spelled the way the planner
+// spells a value for the file (planRawDisplay: valid JSON stays JSON, a bare
+// word becomes a JSON string) and then masked with the row's own key name. Two
+// consequences, both wanted:
+//
+//   - it is the IDENTITY for everything the planner proposes — "shadow", "0.42",
+//     `["change_site","evidence"]` and "tool:bash=0.2" all come back exactly as
+//     they went in, so the JSON report and the text table cannot show two
+//     different values for one row;
+//   - it FAILS CLOSED on a key that looks like a credential, or on a structured
+//     value with one nested inside it, so a plan row about such a key can never
+//     print the secret here any more than it can on the terminal.
+//
+// The unset marker is passed through untouched: "-" is not a value, and
+// masking it would turn "the key is absent" into a redacted secret.
+func assessMaskDisplay(key, display string) string {
+	if display == "" || display == configValueUnset {
+		return display
+	}
+	return configMaskedValue(key, planRawDisplay(display))
+}
+
+// assessJSONTargetFor reports the destination's fate. It asks the question
+// applySetupPlan asks — syncDestinationFate, per LAYER rather than
+// env.Durability, because inside a throwaway run the loaded path evaporates
+// while the workspace file in the same run is perfectly durable — so the
+// document cannot claim a write would persist in a place the writer refuses
+// to write. None of this touches the filesystem: syncDestinationFate and
+// Environment.Layer read the measurements configenv.Detect already gathered,
+// which is what keeps buildAssessJSON pure.
+func assessJSONTargetFor(env configenv.Environment, layer, destPath string) assessJSONTarget {
+	// "effective" (config_diff.go's word for the file this run loaded) names
+	// the user file, so its fate is the user layer's; every other word is
+	// configenv's own and is passed through.
+	fateLayer := layer
+	if layer == configLayerEffective {
+		fateLayer = string(configenv.LayerUser)
+	}
+	durability, _ := syncDestinationFate(env, fateLayer)
+
+	writable := env.Writable // the config directory, the honest default
+	if info, ok := env.Layer(configenv.Layer(fateLayer)); ok {
+		writable = info.Writable
+	}
+	return assessJSONTarget{
+		Path:       destPath,
+		Layer:      layer,
+		Durability: string(durability),
+		Writable:   writable,
+	}
+}
+
+// normalised returns a copy of the envelope in which every list a consumer
+// indexes is non-nil, so `plan.changes` encodes as `[]` and never as `null` —
+// even for an envelope assembled by hand instead of by buildAssessJSON. It is
+// the single place that rule lives: buildAssessJSON calls it on the way out and
+// renderAssessJSON calls it on the way in, so the guarantee holds at both
+// boundaries without an `if x == nil` at any call site. Lists that omitempty
+// suppresses (advisories, refusals) are left alone: nil is the correct answer
+// for "there was nothing to report".
+func (e assessJSONEnvelope) normalised() assessJSONEnvelope {
+	if e.Plan.Changes == nil {
+		e.Plan.Changes = []assessJSONPlanChange{}
+	}
+	return e
+}
+
+// renderAssessJSON writes the document: two-space indent for whoever cats it
+// into a pager, no HTML escaping (a rationale full of "<", ">" and "&" — the
+// shape the threshold rules are written in — must read as itself, and a `\u003c`
+// in a log a human also reads helps nobody), and the trailing newline
+// json.Encoder adds so the artefact ends on a line boundary instead of gluing
+// onto the next shell prompt.
+//
+// Same input, byte-identical output: no map field, no clock and no per-run
+// state enters here, and encoding/json's own map handling (sorted keys) covers
+// the one map nested inside the assessment.
+//
+// The error result is the encode or write error and nothing else — including an
+// invalid json.RawMessage in a row's new_value, which fails the whole document
+// rather than emitting a report missing a row.
+func renderAssessJSON(w io.Writer, e assessJSONEnvelope) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(e.normalised())
 }

@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
 	"late/internal/compaction"
+	appconfig "late/internal/config"
+	"late/internal/configenv"
 )
 
 // compactionSetupFlagNames are the five setup/assess flags in the spelling a
@@ -725,4 +730,549 @@ func TestRenderAssessReportNoShadowLog(t *testing.T) {
 	if strings.Contains(out, "\t") {
 		t.Errorf("report contains a literal tab:\n%q", out)
 	}
+}
+
+// --- the machine-readable -compaction-assess report -------------------------
+
+// assessJSONTopLevelKeys is the document contract in declaration order. A CI
+// consumer reads this envelope for months after the release that shipped it, so
+// a key added here without being named there — or one renamed out of existence —
+// fails this test instead of a nightly job.
+var assessJSONTopLevelKeys = []string{"schema_version", "assessment", "plan", "target", "apply"}
+
+// assessJSONEnvFixture is a plain host assembled by hand. buildAssessJSON must
+// NOT call configenv.Detect (that probes the filesystem), so the test hands it
+// what Detect would have returned: a writable user layer that persists, and a
+// writable workspace.
+func assessJSONEnvFixture() configenv.Environment {
+	return configenv.Environment{
+		ConfigDir:     "/home/u/.config/late",
+		LoadedPath:    "/home/u/.config/late/config.json",
+		Durability:    configenv.DurableHome,
+		Writable:      true,
+		Workspace:     "/repo",
+		ProjectPath:   "/repo/.late/podman-config.json",
+		ProjectExists: true,
+		Layers: []configenv.LayerInfo{
+			{Layer: configenv.LayerUser, Path: "/home/u/.config/late/config.json", Exists: true, Writable: true, InForce: true},
+			{Layer: configenv.LayerProject, Path: "/repo/.late/podman-config.json", Exists: true, Writable: true},
+		},
+	}
+}
+
+// assessJSONEnv returns a fresh fixture with one thing adjusted. It rebuilds
+// from assessJSONEnvFixture() rather than copying an Environment, because
+// Environment.Layers is a SLICE: a copied struct shares the backing array, so a
+// case that flipped one layer's Writable would silently flip every other case's
+// too — and the failure would show up in an unrelated subtest.
+func assessJSONEnv(mutate func(*configenv.Environment)) configenv.Environment {
+	e := assessJSONEnvFixture()
+	if mutate != nil {
+		mutate(&e)
+	}
+	return e
+}
+
+// assessJSONPlanFixture is the row shape buildPlan emits, built through the same
+// raw helpers so new_value is the bytes config.json would hold rather than a
+// re-guess of them: a quoted string for the mode, a bare number for the
+// threshold, an OBJECT for the per-group map, and a bare bool for a starter key.
+func assessJSONPlanFixture() setupPlan {
+	changes := []configChange{
+		{
+			Key: planKeyMode, Old: "shadow", New: "enabled", Action: configActionChange,
+			NewRaw: planRawString("enabled"), Rationale: "sufficiency is ready and the score spread carries no scorer signature, so relocation can start (Step 3.3/3.4)",
+		},
+		{
+			Key: planKeyThreshold, Old: "0.35", New: "0.42", Action: configActionChange,
+			NewRaw: planRawFloat(0.42), Rationale: "0.42 is the highest candidate whose relocated share stays inside the band (Step 3.4)",
+		},
+		{
+			Key: planKeyThresholds, Old: configValueUnset, New: "tool:bash=0.2, tool:read=0.35", Action: configActionSet,
+			NewRaw: planRawFloatMap(map[string]float64{"tool:read": 0.35, "tool:bash": 0.2}), Rationale: "per-group thresholds [source: calibrated]",
+		},
+		{
+			Key: "compaction-retrieval", Old: configValueUnset, New: "true", Action: configActionSet,
+			NewRaw: planRawDisplay("true"),
+		},
+		// A row with no raw value at all (diff-shaped, nothing to write): its
+		// new_value must be ABSENT rather than null or "".
+		{Key: "compaction-gate-on", Old: "keep", New: configValueUnset, Action: configActionRemove},
+	}
+	return setupPlan{
+		Changes:    changes,
+		Advisories: []string{"flag -compaction-threshold was passed on the command line, so it overrides config.json for this run"},
+		Summary:    planSummary(changes),
+	}
+}
+
+// assessJSONRender renders one envelope and fails the test on any encode error.
+func assessJSONRender(t *testing.T, e assessJSONEnvelope) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := renderAssessJSON(&buf, e); err != nil {
+		t.Fatalf("renderAssessJSON() error = %v", err)
+	}
+	return buf.String()
+}
+
+// assessJSONTop decodes the top-level object, keeping every value raw so a
+// subtest can look at the bytes a consumer would look at.
+func assessJSONTop(t *testing.T, out string) map[string]json.RawMessage {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &top); err != nil {
+		t.Fatalf("the report is not valid JSON: %v\n%s", err, out)
+	}
+	return top
+}
+
+// assessJSONObj decodes one raw value as an object.
+func assessJSONObj(t *testing.T, raw json.RawMessage, what string) map[string]json.RawMessage {
+	t.Helper()
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("%s is not a JSON object: %v\n%s", what, err, raw)
+	}
+	return obj
+}
+
+// TestBuildAssessJSONEnvelopeShape pins the machine-readable contract: the exact
+// top-level key set in declaration order, schema_version 1, `plan.changes` an
+// array even for an empty plan, new_value carrying REAL JSON (an object stays an
+// object, a bool stays a bool), the target's per-destination durability, the
+// shared masking discipline on Old/New, and the WouldWrite/Refused invariant
+// across every shape a plan can have.
+func TestBuildAssessJSONEnvelopeShape(t *testing.T) {
+	a := assessFullReportFixture()
+	env := assessJSONEnvFixture()
+	const dest = "/home/u/.config/late/config.json"
+
+	out := assessJSONRender(t, buildAssessJSON(a, assessJSONPlanFixture(), env, "user", dest, false))
+	top := assessJSONTop(t, out)
+
+	t.Run("the top-level keys are exactly the contract, in declaration order", func(t *testing.T) {
+		for _, want := range assessJSONTopLevelKeys {
+			if _, ok := top[want]; !ok {
+				t.Errorf("missing top-level key %q in:\n%s", want, out)
+			}
+		}
+		for got := range top {
+			known := false
+			for _, want := range assessJSONTopLevelKeys {
+				if got == want {
+					known = true
+					break
+				}
+			}
+			if !known {
+				t.Errorf("unexpected top-level key %q: adding a field is a schema change, and renaming one breaks every consumer pinned to it", got)
+			}
+		}
+		if len(top) != len(assessJSONTopLevelKeys) {
+			t.Errorf("got %d top-level keys, want %d: %v", len(top), len(assessJSONTopLevelKeys), out)
+		}
+		// Declaration order, because it is what makes two releases diffable.
+		prev := -1
+		for _, want := range assessJSONTopLevelKeys {
+			idx := strings.Index(out, "\n  \""+want+"\": ")
+			if idx < 0 {
+				t.Errorf("top-level key %q is not rendered at the top-level indent in:\n%s", want, out)
+				continue
+			}
+			if idx <= prev {
+				t.Errorf("top-level key %q is out of declaration order (index %d, previous %d)", want, idx, prev)
+			}
+			prev = idx
+		}
+	})
+
+	t.Run("schema_version is 1", func(t *testing.T) {
+		var v int
+		if err := json.Unmarshal(top["schema_version"], &v); err != nil {
+			t.Fatalf("schema_version is not a JSON number: %v (%s)", err, top["schema_version"])
+		}
+		if v != 1 {
+			t.Errorf("schema_version = %d, want 1: CI pins this number and must not move without a release", v)
+		}
+		if v != assessJSONSchemaVersion {
+			t.Errorf("schema_version %d disagrees with assessJSONSchemaVersion %d", v, assessJSONSchemaVersion)
+		}
+	})
+
+	t.Run("plan.changes is always an array, never null", func(t *testing.T) {
+		// An empty plan is the common nightly answer, and `null` there is the
+		// one thing a consumer script must not have to nil-check.
+		raw := assessJSONObj(t, assessJSONTop(t, assessJSONRender(t, buildAssessJSON(a, setupPlan{}, env, "user", dest, false)))["plan"], "plan")["changes"]
+		if string(raw) != "[]" {
+			t.Errorf("an empty plan must render plan.changes as [], got %s", raw)
+		}
+		// And an envelope assembled by hand, not by buildAssessJSON, gets the
+		// same guarantee from the encode boundary.
+		raw = assessJSONObj(t, assessJSONTop(t, assessJSONRender(t, assessJSONEnvelope{}))["plan"], "plan")["changes"]
+		if string(raw) != "[]" {
+			t.Errorf("renderAssessJSON must normalise a nil Changes to [], got %s", raw)
+		}
+	})
+
+	t.Run("new_value is real JSON, not a rendering of it", func(t *testing.T) {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(assessJSONObj(t, top["plan"], "plan")["changes"], &rows); err != nil {
+			t.Fatalf("plan.changes is not an array of objects: %v", err)
+		}
+		byKey := make(map[string]map[string]json.RawMessage, len(rows))
+		for _, row := range rows {
+			var key string
+			if err := json.Unmarshal(row["key"], &key); err != nil {
+				t.Fatalf("a change row has no string key: %v (%s)", err, row["key"])
+			}
+			byKey[key] = row
+		}
+
+		kindOf := func(t *testing.T, key string) (any, json.RawMessage) {
+			t.Helper()
+			row, ok := byKey[key]
+			if !ok {
+				t.Fatalf("no change row for %q in the fixture", key)
+			}
+			var v any
+			if err := json.Unmarshal(row["new_value"], &v); err != nil {
+				t.Fatalf("%s new_value is not valid JSON: %v (%s)", key, err, row["new_value"])
+			}
+			return v, row["new_value"]
+		}
+
+		if v, raw := kindOf(t, planKeyThresholds); v == nil || reflect.TypeOf(v).Kind() != reflect.Map {
+			t.Errorf("%s new_value must unmarshal as a JSON OBJECT, got %T (%s)", planKeyThresholds, v, raw)
+		} else if obj, ok := v.(map[string]any); !ok || obj["tool:bash"] != 0.2 {
+			t.Errorf("%s new_value lost its keys: %s", planKeyThresholds, raw)
+		}
+		if v, raw := kindOf(t, planKeyMode); v == nil || reflect.TypeOf(v).Kind() != reflect.String {
+			t.Errorf("%s new_value must unmarshal as a JSON STRING, got %T (%s)", planKeyMode, v, raw)
+		}
+		if v, raw := kindOf(t, planKeyThreshold); v == nil || reflect.TypeOf(v).Kind() != reflect.Float64 {
+			t.Errorf("%s new_value must unmarshal as a JSON number, got %T (%s)", planKeyThreshold, v, raw)
+		}
+		if v, raw := kindOf(t, "compaction-retrieval"); v != true {
+			t.Errorf("a bool plan value must stay a bool true in new_value, got %#v (%s)", v, raw)
+		}
+		// A row with no raw value omits new_value entirely.
+		if row, ok := byKey["compaction-gate-on"]; !ok {
+			t.Fatalf(`the "remove" row is missing from the fixture`)
+		} else if _, present := row["new_value"]; present {
+			t.Errorf("a row with no NewRaw must omit new_value, not send null: %s", row["new_value"])
+		}
+	})
+
+	t.Run("old and new are the masked display cells", func(t *testing.T) {
+		var rows []assessJSONPlanChange
+		if err := json.Unmarshal(assessJSONObj(t, top["plan"], "plan")["changes"], &rows); err != nil {
+			t.Fatalf("plan.changes does not decode into the row type: %v", err)
+		}
+		// Identity for the planner's own vocabulary: the JSON report and the
+		// text table must not show two different values for one row.
+		want := map[string][2]string{
+			planKeyMode:          {"shadow", "enabled"},
+			planKeyThreshold:     {"0.35", "0.42"},
+			planKeyThresholds:    {configValueUnset, "tool:bash=0.2, tool:read=0.35"},
+			"compaction-gate-on": {"keep", "-"},
+		}
+		for _, row := range rows {
+			w, ok := want[row.Key]
+			if !ok {
+				continue
+			}
+			if row.Old != w[0] || row.New != w[1] {
+				t.Errorf("%s: masking must leave the display cell alone, got %q -> %q, want %q -> %q", row.Key, row.Old, row.New, w[0], w[1])
+			}
+		}
+
+		// And it fails closed: a row about a credential-shaped key carries the
+		// same redaction `config show` and `config diff` print, and no raw
+		// value either — the JSON bytes under such a name WOULD be the secret.
+		const oldSecret = "sk-live-abcdefghijklmnop"
+		const newSecret = "sk-live-zyxwvutsrqponmlk"
+		masked := buildAssessJSON(a, setupPlan{Changes: []configChange{{
+			Key: "openai-api-key", Old: oldSecret, New: newSecret,
+			Action: configActionChange, NewRaw: planRawString(newSecret),
+		}}}, env, "user", dest, false)
+		maskedOut := assessJSONRender(t, masked)
+		for _, secret := range []string{oldSecret, newSecret} {
+			if strings.Contains(maskedOut, secret) {
+				t.Errorf("a credential in a plan row must never reach the JSON report (%q leaked):\n%s", secret, maskedOut)
+			}
+		}
+		if !strings.Contains(maskedOut, "…") {
+			t.Errorf("a masked credential must say it was masked (the same … the text surfaces print), got:\n%s", maskedOut)
+		}
+		var maskedRows []map[string]json.RawMessage
+		if err := json.Unmarshal(assessJSONObj(t, assessJSONTop(t, maskedOut)["plan"], "plan")["changes"], &maskedRows); err != nil {
+			t.Fatalf("the masked report's plan.changes does not decode: %v", err)
+		}
+		if len(maskedRows) != 1 {
+			t.Fatalf("want the one masked row, got %d", len(maskedRows))
+		}
+		if _, present := maskedRows[0]["new_value"]; present {
+			t.Errorf("a credential-shaped key must carry no raw new_value, got %s", maskedRows[0]["new_value"])
+		}
+	})
+
+	t.Run("no credential-shaped key is ever emitted", func(t *testing.T) {
+		// new_value is raw JSON and is deliberately NOT masked, so it may only
+		// ever carry keys the planner itself proposed — and none of those is a
+		// credential. That is checked here against real plans rather than
+		// against this document's own schema names: `key` is a field name,
+		// `openai_api_key` is what a leak looks like.
+		assertNoCredentialConfigKey(t, assessJSONPlanFixture())
+
+		// Including every key a real buildPlan proposes, not just this
+		// fixture's four rows: the whole Step 4.1 starter set plus the two
+		// knobs the assessment argues for.
+		assertNoCredentialConfigKey(t, buildPlan(&appconfig.Config{}, map[string]json.RawMessage{}, compaction.Assessment{
+			SuggestedMode: appconfig.CompactionModeEnabled,
+			Recommendation: compaction.Recommendation{
+				Threshold: 0.42, Source: "calibrated",
+				Overrides: map[string]float64{"tool:bash": 0.2},
+			},
+		}, resolvedCompactionKnobs{mode: appconfig.CompactionModeShadow, threshold: 0.35}))
+	})
+
+	t.Run("would_write and refused are never both true", func(t *testing.T) {
+		refusal := "refusing to write compaction-threshold=0: config reads 0 as UNSET and valid thresholds are (0,1] (Step 5 rule 2), so no global threshold change is proposed"
+		row := configChange{Key: planKeyMode, Old: "shadow", New: "enabled", Action: configActionChange, NewRaw: planRawString("enabled")}
+
+		for _, shape := range []struct {
+			name     string
+			changes  int
+			refusals int
+		}{
+			{"empty plan", 0, 0},
+			{"changes only", 2, 0},
+			{"refusals only", 0, 1},
+			{"changes AND refusals", 2, 1},
+		} {
+			for _, requested := range []bool{false, true} {
+				var p setupPlan
+				for i := 0; i < shape.changes; i++ {
+					p.Changes = append(p.Changes, row)
+				}
+				for i := 0; i < shape.refusals; i++ {
+					p.Refusals = append(p.Refusals, refusal)
+				}
+				e := buildAssessJSON(a, p, env, "user", dest, requested)
+
+				// THE INVARIANT: a plan that refused part of the recommendation
+				// is a plan an apply refuses outright, so the two flags are
+				// mutually exclusive by construction.
+				if e.Apply.WouldWrite && e.Apply.Refused {
+					t.Errorf("%s requested=%v: would_write and refused are both true", shape.name, requested)
+				}
+				if e.Apply.WouldWrite != (shape.changes > 0 && shape.refusals == 0) {
+					t.Errorf("%s requested=%v: would_write = %v, want changes>0 && no refusals", shape.name, requested, e.Apply.WouldWrite)
+				}
+				if e.Apply.Refused != (shape.refusals > 0) {
+					t.Errorf("%s requested=%v: refused = %v, want refusals>0", shape.name, requested, e.Apply.Refused)
+				}
+				if e.Apply.Requested != requested {
+					t.Errorf("%s: requested = %v, want %v", shape.name, e.Apply.Requested, requested)
+				}
+
+				// The consumer reads the document, not the struct.
+				applyObj := assessJSONObj(t, assessJSONTop(t, assessJSONRender(t, e))["apply"], "apply")
+				if got := string(applyObj["would_write"]); got != fmt.Sprintf("%t", e.Apply.WouldWrite) {
+					t.Errorf("%s: would_write rendered %s, struct says %t", shape.name, got, e.Apply.WouldWrite)
+				}
+				if got := string(applyObj["refused"]); got != fmt.Sprintf("%t", e.Apply.Refused) {
+					t.Errorf("%s: refused rendered %s, struct says %t", shape.name, got, e.Apply.Refused)
+				}
+				if shape.refusals == 0 {
+					if _, present := applyObj["refusals"]; present {
+						t.Errorf("with nothing refused, apply.refusals must be omitted, got %s", applyObj["refusals"])
+					}
+					continue
+				}
+				var lines []string
+				if err := json.Unmarshal(applyObj["refusals"], &lines); err != nil {
+					t.Fatalf("apply.refusals is not an array of strings: %v (%s)", err, applyObj["refusals"])
+				}
+				if len(lines) != 1 || lines[0] != refusal {
+					t.Errorf("apply.refusals must carry the planner's own lines verbatim, got %q", lines)
+				}
+			}
+		}
+	})
+
+	t.Run("target names the file a write would touch and what it would keep", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			env      configenv.Environment
+			layer    string
+			dest     string
+			wantDur  string
+			wantWrit bool
+		}{
+			{"host user layer", assessJSONEnv(nil), "user", "/home/u/.config/late/config.json", "durable", true},
+			{"host project layer", assessJSONEnv(nil), "project", "/repo/.late/podman-config.json", "durable", true},
+			{"read-only mount", assessJSONEnv(func(e *configenv.Environment) {
+				e.Durability = configenv.ReadOnlyMount
+				e.Writable = false
+				e.Layers[0].Writable = false
+				e.Layers[1].Writable = false
+			}), "user", "/home/u/.config/late/config.json", "read-only", false},
+			// The case only a per-layer question gets right: in a throwaway run
+			// the loaded path evaporates (writable, and lost on exit) while the
+			// workspace file in the same run is perfectly durable.
+			{"container-copy, project destination", assessJSONEnv(func(e *configenv.Environment) {
+				e.Durability = configenv.EphemeralCopy
+				e.InContainer = true
+			}), "project", "/repo/.late/podman-config.json", "durable", true},
+			{"container-copy, loaded destination", assessJSONEnv(func(e *configenv.Environment) {
+				e.Durability = configenv.EphemeralCopy
+				e.InContainer = true
+			}), "user", "/root/.config/late/config.json", "container-copy", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rendered := assessJSONRender(t, buildAssessJSON(a, assessJSONPlanFixture(), tc.env, tc.layer, tc.dest, false))
+				targetRaw := assessJSONObj(t, assessJSONTop(t, rendered)["target"], "target")
+				for _, key := range []string{"path", "layer", "durability", "writable"} {
+					if _, ok := targetRaw[key]; !ok {
+						t.Errorf("target must always carry %q (a false writable is an answer, not an absence): %s", key, rendered)
+					}
+				}
+				var doc struct {
+					Target assessJSONTarget `json:"target"`
+				}
+				if err := json.Unmarshal([]byte(rendered), &doc); err != nil {
+					t.Fatalf("target does not decode: %v", err)
+				}
+				got := doc.Target
+				if got.Path != tc.dest {
+					t.Errorf("path = %q, want %q", got.Path, tc.dest)
+				}
+				if got.Layer != tc.layer {
+					t.Errorf("layer = %q, want %q", got.Layer, tc.layer)
+				}
+				if got.Durability != tc.wantDur {
+					t.Errorf("durability = %q, want %q", got.Durability, tc.wantDur)
+				}
+				if got.Writable != tc.wantWrit {
+					t.Errorf("writable = %v, want %v", got.Writable, tc.wantWrit)
+				}
+			})
+		}
+	})
+}
+
+// assertNoCredentialConfigKey checks the precondition that lets this document
+// emit raw, unmasked JSON at all: every key a plan proposes is a compaction
+// knob, and no raw value hides a credential-shaped name anywhere inside it.
+func assertNoCredentialConfigKey(t *testing.T, p setupPlan) {
+	t.Helper()
+	if len(p.Changes) == 0 {
+		t.Fatal("an empty plan says nothing about the keys a plan can propose")
+	}
+	var walk func(node any, where string)
+	walk = func(node any, where string) {
+		switch n := node.(type) {
+		case map[string]any:
+			for name, child := range n {
+				if configIsSecretName(name) {
+					t.Errorf("%s carries credential-shaped key %q: new_value is unmasked, so only planner-owned keys may appear", where, name)
+				}
+				walk(child, where+"."+name)
+			}
+		case []any:
+			for i, child := range n {
+				walk(child, where+"["+strconv.Itoa(i)+"]")
+			}
+		}
+	}
+	for _, c := range p.Changes {
+		if configIsSecretName(c.Key) {
+			t.Errorf("the plan proposes credential-shaped config key %q, which this document must not publish raw", c.Key)
+		}
+		if len(c.NewRaw) == 0 {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(c.NewRaw, &value); err != nil {
+			t.Fatalf("%s: new_value is not valid JSON: %v (%s)", c.Key, err, c.NewRaw)
+		}
+		walk(value, c.Key+" new_value")
+	}
+}
+
+// TestRenderAssessJSONEncoding pins HOW the document is written rather than
+// what it holds: no HTML escaping of the characters the threshold rules are
+// spelled with, two-space indent, a trailing newline, and byte-identical output
+// for identical input.
+func TestRenderAssessJSONEncoding(t *testing.T) {
+	env := assessJSONEnvFixture()
+	const dest = "/home/u/.config/late/config.json"
+	a := assessFullReportFixture()
+	// The calibrator's overrides are the one MAP inside the document; several
+	// keys make "encoding/json sorts map keys" an assertion rather than luck.
+	a.Recommendation.Overrides = map[string]float64{
+		"tool:bash": 0.2, "tools:read": 0.55, "zeta": 0.1, "alpha": 0.9, "mcp:late": 0.3,
+	}
+
+	// The awkward characters are the ones the rollout docs write thresholds
+	// with — an escaped report would turn them into \u003c noise, in a document
+	// a human also greps.
+	plan := assessJSONPlanFixture()
+	plan.Changes[0].Rationale = "keep <0.42 & >0.35 — the band is (0.25, 0.45)"
+	plan.Advisories = []string{`the docs write "do not elide < 0.05" & call it the protected floor`}
+	plan.Summary = "1 change(s): compaction-mode <beta> & tagged"
+
+	first := assessJSONRender(t, buildAssessJSON(a, plan, env, "user", "/home/u/.config/late/config.json", false))
+
+	t.Run("< > & are not html-escaped", func(t *testing.T) {
+		// The last one is the tell: JSON still escapes the QUOTE, but the `<`
+		// and `&` next to it stay themselves.
+		for _, want := range []string{"keep <0.42 & >0.35", "& >0.35", "<beta>", "& tagged", `do not elide < 0.05\" & call it`} {
+			if !strings.Contains(first, want) {
+				t.Errorf("the document must carry %q literally, got:\n%s", want, first)
+			}
+		}
+		for _, forbidden := range []string{`\u003c`, `\u003e`, `\u0026`} {
+			if strings.Contains(first, forbidden) {
+				t.Errorf("the document must not html-escape (%s found):\n%s", forbidden, first)
+			}
+		}
+	})
+
+	t.Run("two-space indent, one trailing newline", func(t *testing.T) {
+		if !strings.HasPrefix(first, "{\n") {
+			t.Errorf("the document must open with an object on its own line, got %q", first[:min(8, len(first))])
+		}
+		if !strings.Contains(first, "\n  \"schema_version\": 1,") {
+			t.Errorf("top-level keys must be indented two spaces, got:\n%s", first)
+		}
+		if !strings.Contains(first, "\n    \"shadow_path\":") {
+			t.Errorf("assessment fields must be indented four spaces, got:\n%s", first)
+		}
+		if !strings.HasSuffix(first, "\n") {
+			t.Error("the document must end with a newline so it does not glue onto the next shell prompt")
+		}
+		if strings.HasSuffix(first, "\n\n") {
+			t.Errorf("the document must end with exactly one newline, got %q", first[len(first)-4:])
+		}
+	})
+
+	t.Run("the same envelope encodes to the same bytes every time", func(t *testing.T) {
+		// A nightly job diffs artefacts: a re-ordered map or a per-run field
+		// would show up as a change that never happened.
+		for i := 0; i < 8; i++ {
+			if got := assessJSONRender(t, buildAssessJSON(a, plan, env, "user", dest, false)); got != first {
+				t.Fatalf("render %d differs from the first render:\n--- want ---\n%s\n--- got ---\n%s", i, first, got)
+			}
+		}
+		// Same facts, fresh values — a fresh Environment, none of them the ones
+		// `first` came from: still identical, because nothing outside the
+		// arguments reaches the encoder.
+		if got := assessJSONRender(t, buildAssessJSON(a, plan, assessJSONEnvFixture(), "user", dest, false)); got != first {
+			t.Errorf("an envelope rebuilt from equal values must encode identically:\n--- want ---\n%s\n--- got ---\n%s", first, got)
+		}
+	})
 }
