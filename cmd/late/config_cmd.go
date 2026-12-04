@@ -97,9 +97,19 @@ const configValueUnset = "-"
 // so failures travel back as an exit code and main() exits.
 func handleConfigCommand(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		// No verb: lead with the one answer people are actually after, then the
-		// verb list. A later step replaces this with the interactive menu; the
-		// verbs stay callable from scripts either way.
+		// No verb is the interactive menu's own invocation: `late config` with a
+		// terminal on both ends opens config_menu.go, which is the one surface
+		// that asks the user what to look at.
+		//
+		// Without a terminal NOTHING changes for a caller: the where report and
+		// the verb list, on stdout, exit 0. A script that runs `late config` to
+		// ask which file is in force must keep getting that answer, and must
+		// never be answered with "this needs a terminal" — the menu is an extra
+		// for humans, not a replacement for the text this path has always
+		// printed. The verbs below stay callable either way.
+		if interactiveTerminalAvailable() {
+			return runConfigMenu(out, errOut, configenv.Detect())
+		}
 		writeConfigWhere(out, configenv.Detect())
 		fmt.Fprintln(out)
 		writeConfigVerbList(out)
@@ -667,14 +677,7 @@ func runConfigShow(out, errOut io.Writer, keys []string, asJSON bool) int {
 		return 1
 	}
 
-	reported := keys
-	if len(reported) == 0 {
-		reported = append([]string(nil), configResolvedKeys...)
-	}
-	entries := make([]configShowEntry, 0, len(reported))
-	for _, key := range reported {
-		entries = append(entries, view.entryForKey(key))
-	}
+	entries := configShowEntries(view, keys)
 
 	if asJSON {
 		payload := configShowJSON{SchemaVersion: 1, ConfigPath: view.path, ConfigExists: view.exists, Keys: make([]configShowEntryJSON, 0, len(entries))}
@@ -700,6 +703,29 @@ func runConfigShow(out, errOut io.Writer, keys []string, asJSON bool) int {
 	}
 	tw.Flush()
 	return 0
+}
+
+// configShowEntries resolves the effective value and the source layer for the
+// keys a surface reports: an empty key list means the resolved compaction keys
+// in configResolvedKeys order, anything else is reported verbatim (the caller
+// has already put unknown names through configKnownKeyGate). One function
+// because two surfaces — `late config show` and the interactive menu's Keys
+// step (config_menu.go) — must answer "what is this key's value and where does
+// it come from" with the same bytes, and a second copy of this three-line loop
+// is exactly how a masked value in one view and an unmasked one in another get
+// written.
+//
+// It reads only the view it is handed: no disk, no Detect, no config load.
+func configShowEntries(view configUserView, keys []string) []configShowEntry {
+	reported := keys
+	if len(reported) == 0 {
+		reported = append([]string(nil), configResolvedKeys...)
+	}
+	entries := make([]configShowEntry, 0, len(reported))
+	for _, key := range reported {
+		entries = append(entries, view.entryForKey(key))
+	}
+	return entries
 }
 
 // configKnownKeyGate rejects key names the Config struct does not declare,

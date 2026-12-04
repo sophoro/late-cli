@@ -56,8 +56,6 @@ import (
 	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
-
-	"golang.org/x/term"
 )
 
 // compactionSetupFlags is the five setup/assess booleans exactly as parsed —
@@ -971,13 +969,20 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 // branch in main(): that an invalid combination is answered WITHOUT reading the
 // shadow log, and that a valid one reads it exactly once.
 //
-// Two seams make that testable, and both are package vars for no other reason:
+// Two seams make that testable:
 //
-//   - compactionAssess is the single call site of compaction.Assess, swappable
-//     for a counting wrapper (internal/compaction/assess.go uses the same trick
-//     for its own single-read rule).
-//   - compactionSetupTTY is the terminal probe, so a test can drive both the
-//     piped run and the interactive one without inventing a pty.
+//   - compactionAssess is a package var holding the single call site of
+//     compaction.Assess, swappable for a counting wrapper
+//     (internal/compaction/assess.go uses the same trick for its own
+//     single-read rule).
+//   - the terminal probe is the shared interactiveTerminalAvailable
+//     (config_menu.go), overridable by a test so both the piped run and the
+//     interactive one are reachable without inventing a pty. It is shared
+//     rather than a second private copy of `term.IsTerminal(stdin) &&
+//     term.IsTerminal(stdout)`: `late config` and `-compaction-setup` ask the
+//     same question about the same two file descriptors, and two definitions is
+//     two answers — the drift between them would be invisible to any test that
+//     overrode only one.
 
 // compactionAssess is compaction.Assess itself, held in a variable so the
 // "one assessment per run" claim is countable rather than argued. Nothing here
@@ -987,16 +992,6 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 // the ones main.go already resolved — the engine reads no config, so passing
 // anything else would have the report disagree with the session it describes.
 var compactionAssess = compaction.Assess
-
-// compactionSetupTTY reports whether this run can actually ask a question: both
-// ends have to be a terminal, because the menu reads an answer AND draws a
-// table, and a pipe on either side means one half of the conversation is
-// somewhere nobody is looking. It is a package var so tests can force either
-// state; nothing else may call it at render time (the answer cannot change
-// during a run, and term.IsTerminal is a syscall).
-var compactionSetupTTY = func() bool {
-	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
-}
 
 // runCompactionSetup is `-compaction-setup`.
 //
@@ -1016,7 +1011,7 @@ var compactionSetupTTY = func() bool {
 // what this run actually did, and a run that could not read the file it came to
 // describe is not a success just because the menu was missing anyway.
 func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment) int {
-	if compactionSetupTTY() {
+	if interactiveTerminalAvailable() {
 		fmt.Fprintln(out, "COMPACTION SETUP")
 		fmt.Fprintln(out, "the interactive compaction setup menu is not wired up yet, so this run asks no questions and writes nothing.")
 		fmt.Fprintln(out, "the two setup commands that work today are -compaction-assess (the read-only report, printed below) and -compaction-setup-apply (the plan, written).")

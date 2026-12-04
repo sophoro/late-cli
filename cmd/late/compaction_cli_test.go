@@ -1716,13 +1716,16 @@ func stubCompactionAssess(t *testing.T, a compaction.Assessment, err error) *str
 	return counter
 }
 
-// forceCompactionSetupTTY pins the terminal probe for one test, since `go test`
-// runs with pipes on both ends and the suite must cover both answers.
+// forceCompactionSetupTTY pins the ONE terminal probe (interactiveTerminal-
+// Available, config_menu.go) for one test, since `go test` runs with pipes on
+// both ends and the suite must cover both answers. It overrides the shared
+// predicate rather than a compaction-local copy — the whole point of sharing it
+// is that a test of the menu and a test of -compaction-setup cannot then
+// disagree about whether a run can be asked a question. The seam lives in
+// config_menu_test.go, next to the predicate itself.
 func forceCompactionSetupTTY(t *testing.T, tty bool) {
 	t.Helper()
-	original := compactionSetupTTY
-	compactionSetupTTY = func() bool { return tty }
-	t.Cleanup(func() { compactionSetupTTY = original })
+	forceInteractiveTerminal(t, tty)
 }
 
 // setupProblemLines returns the "Error: " lines a usage refusal printed.
