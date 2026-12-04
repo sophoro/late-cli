@@ -1389,6 +1389,13 @@ func main() {
 	} else {
 		model.BootstrapStatus = "Starting..."
 	}
+	// Hand the provenance value main() measured once above to the TUI. /config
+	// renders from it and from nothing else — it must not call configenv.Detect
+	// itself, because Detect measures writability by creating and unlinking a
+	// probe file, and a slash command the user can press at any time is the
+	// last place that belongs. Assigned before tea.NewProgram takes model by
+	// value, exactly like model.Compaction above.
+	model.ConfigEnvironment = configEnv
 	p := tea.NewProgram(model, pOpts...)
 
 	// diag is the mid-session diagnostics sink: hook timeouts/errors, hook

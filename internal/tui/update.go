@@ -666,7 +666,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp {
+	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig {
 		forwardToInput = false
 	}
 
@@ -1143,6 +1143,24 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Config provenance view key handling (/config). The view is a report,
+		// so it owns exactly two keys — the esc/q pair the /themes picker uses
+		// — and swallows every other one instead of letting it type into the
+		// prompt or reach the conversation (forwardToInput is already off for
+		// this mode). Dismissing restores ViewChat and drops the transcript
+		// cache, like every other full-screen view, so normal input works
+		// again from the next keystroke.
+		if m.Mode == ViewConfig {
+			switch msg.String() {
+			case "esc", "q":
+				m.Mode = ViewChat
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
+				return m, nil
+			}
+			return m, nil
+		}
+
 		// Esc confirmation handling
 		if m.EscConfirmPending {
 			switch msg.String() {
@@ -1306,6 +1324,22 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.Mode = ViewHelp
 				focusedState.RenderedHistory = nil
 				m.updateLayout()
+				return m, nil
+			}
+			// /config — the read-only provenance report. It opens a view and
+			// reads NOTHING: every fact comes from m.ConfigEnvironment, the
+			// value main.go detected once at startup (configenv.Detect probes
+			// a directory with a real file, so calling it here would make a
+			// keypress write to the user's config directory).
+			if cmd == "/config" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowAutocomplete = false
+				m.AutocompleteItems = nil
+				m.AutocompleteIndex = 0
+				m.Mode = ViewConfig
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
 				return m, nil
 			}
 			if cmd == "/todos" {

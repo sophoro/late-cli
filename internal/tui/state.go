@@ -5,6 +5,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/config"
+	"late/internal/configenv"
 	"late/internal/git"
 	"late/internal/session"
 	"strings"
@@ -43,6 +44,10 @@ const (
 	ViewRewind
 	ViewThemes
 	ViewModelPicker
+	// ViewConfig is the read-only /config report: which config file is in
+	// force, which layer won, and what a write there would be worth. Appended
+	// last so no existing ViewState value moves.
+	ViewConfig
 )
 
 // Fixed layout heights
@@ -64,6 +69,7 @@ type CommandDef struct {
 // AvailableCommands lists all slash commands available in the TUI.
 var AvailableCommands = []CommandDef{
 	{Name: "/compose", Description: "Compose a message with an editor"},
+	{Name: "/config", Description: "Show which config file is in force"},
 	{Name: "/help", Description: "Show help and shortcuts"},
 	{Name: "/infobar", Description: "Toggle the info bar"},
 	{Name: "/jev-compact-context", Description: "Compact the conversation context with Jev"},
@@ -297,6 +303,15 @@ type Model struct {
 	CWD          string // Current working directory, shown in status bar
 	ShowCWD      bool   // Whether to show current working directory in status bar
 	GitBranch    string // Current git branch name, if in a git repo
+
+	// ConfigEnvironment is this run's config provenance, assigned by
+	// cmd/late/main.go from its ONE configenv.Detect() call before the program
+	// starts. /config renders from this value and nothing else: Detect
+	// measures writability by creating and unlinking a probe file, so it must
+	// never run inside Update/View (the rule CompactionFacts documents). A
+	// fact this value does not carry is reported as "not probed", never
+	// measured on the spot.
+	ConfigEnvironment configenv.Environment
 
 	// ShowToolOutput expands the detail of every finished tool call (ctrl+r).
 	ShowToolOutput bool

@@ -914,6 +914,11 @@ func (m *Model) updateViewport() {
 		return
 	}
 
+	if m.Mode == ViewConfig {
+		m.renderConfigView()
+		return
+	}
+
 	if m.Mode == ViewRewind {
 		m.renderRewindView()
 		return
@@ -977,6 +982,7 @@ func (m *Model) updateViewport() {
   **ctrl+g** / **esc** Interrupt / stop active agent
 
 ### Slash Commands
+  **/config**         Show which config file is in force (read-only)
   **/help**           Show help and shortcuts
   **/log**            Browse git commit history & diffs
   **/model**          Configure AI models for agents
