@@ -949,7 +949,9 @@ const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 // error alone. The destination is chosen by useProject — the project layer
 // for `-compaction-setup-project-config`, the user layer otherwise — because
 // "which file does the setup change?" is the one question a caller cannot
-// recover from the plan: buildPlan is pure and never chose a file.
+// recover from the plan: buildPlan is pure and never chose a file. It is
+// resolved through compactionDestination, the helper every other surface uses,
+// so the file the preview named is by construction the file this writes.
 //
 // THE REFUSAL MATRIX, in this order, all of it before any filesystem access.
 // The first one to fire is the returned error; ordering is the safety argument,
@@ -1001,15 +1003,14 @@ const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 //     then return (dest, backupPath, nil).
 func applySetupPlan(cfg *appconfig.Config, p setupPlan, loadErr error, env configenv.Environment, useProject bool) (writtenPath, backupPath string, err error) {
 	// --- destination: layer first, then its path, and nothing else -----------
+	// Resolved by compactionDestination, the same helper the assess report, the
+	// apply runner and the menu use: the plan this function writes was built
+	// and printed against the pair that helper returned, so a planner and its
+	// writer cannot disagree about which file they mean.
 	// No probe here. The refusal messages this function can produce must be
 	// producible about a path that cannot be stat'ed, which is why syncRefusal
 	// takes its path out of env too.
-	layer := string(configenv.LayerUser)
-	dest := env.LoadedPath
-	if useProject {
-		layer = string(configenv.LayerProject)
-		dest = env.ProjectPath
-	}
+	layer, dest := compactionDestination(env, useProject)
 
 	// --- 0. no destination at all --------------------------------------------
 	// env.LoadedPath is "" when the process has neither XDG_CONFIG_HOME nor

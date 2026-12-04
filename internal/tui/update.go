@@ -56,8 +56,12 @@ type pluginCommandResultMsg struct {
 
 // compactionUnavailableStatus is the status shown when /jev-compact-context
 // fires with no compaction pipeline wired (compaction-mode off, or the
-// System One backend never resolved, so there is no scorer to run).
-const compactionUnavailableStatus = "compaction unavailable — enable compaction-mode first"
+// System One backend never resolved, so there is no scorer to run). The
+// second sentence is the next action rather than a restatement:
+// `-compaction-assess` reads the shadow log and the resolved backend, says
+// which knob is missing, and prints the plan that would fix it — so a user
+// whose scorer never resolved gets a command to run, not a dead end.
+const compactionUnavailableStatus = "compaction unavailable — enable compaction-mode first. Run `late -compaction-assess` to see what is missing"
 
 // compactionResultMsg carries the outcome of one full-history context
 // compaction run (/jev-compact-context or the auto-trigger). The run
