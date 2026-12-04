@@ -181,12 +181,196 @@ func TestConfigWhereOnFreshHome(t *testing.T) {
 	if !strings.Contains(out, "edit:") || !strings.Contains(out, "note:") {
 		t.Errorf("`where` must print the edit and note lines:\n%s", out)
 	}
-	// Five lines, no more: the where block is a screen, not a report.
-	if got := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1; got != 5 {
-		t.Errorf("`where` printed %d lines, want 5:\n%s", got, out)
+	// Fresh home: the path resolves and NOTHING lives there, so the report must
+	// say so rather than let `loaded: <path>` read as "this file is in force".
+	assertWhereAbsenceStated(t, out)
+	// Six lines, no more: the five facts the report has always carried, plus the
+	// one that says the file is missing. The where block is a screen, not a
+	// report — and the missing file is the fact this screen most often gets
+	// wrong.
+	if got := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1; got != 6 {
+		t.Errorf("`where` printed %d lines on a fresh home, want 6:\n%s", got, out)
 	}
 	assertNoConfigWritten(t, root)
 }
+
+// whereAbsenceLine is the prefix of the line that states the loaded file is
+// missing. It is a prefix rather than a full sentence so the wording can be
+// improved without editing tests, while "one line, one fact" stays pinned.
+const whereAbsenceLine = "exists:"
+
+// assertWhereAbsenceStated asserts the absence is stated exactly once, that it
+// says what is true about the values (defaults), and that it names the command
+// that would create the file.
+func assertWhereAbsenceStated(t *testing.T, out string) {
+	t.Helper()
+
+	line := ""
+	if n := countPrefixLines(out, whereAbsenceLine); n != 1 {
+		t.Errorf("the absence must be stated on exactly one line, found %d:\n%s", n, out)
+	} else {
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, whereAbsenceLine) {
+				line = l
+			}
+		}
+	}
+	if !strings.Contains(line, "no") {
+		t.Errorf("the absence line must say the file is absent:\n%s", line)
+	}
+	if !strings.Contains(line, "default") {
+		t.Errorf("the absence line must say what late runs on instead:\n%s", line)
+	}
+	if !strings.Contains(line, "late config edit") {
+		t.Errorf("the absence line must name the command that would create a file:\n%s", line)
+	}
+}
+
+// TestConfigWhereExistingFileUnchanged is the half the fix must not disturb: a
+// file that IS there is still reported in the same five lines, with no
+// absence sentence and no second reading of `loaded:`.
+func TestConfigWhereExistingFileUnchanged(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+	writeConfigFile(t, loadedPath, `{"theme":"gruvbox"}`)
+
+	out := runConfigOK(t, "where").stdout
+
+	if n := countPrefixLines(out, whereAbsenceLine); n != 0 {
+		t.Errorf("a file that exists must not be reported as missing:\n%s", out)
+	}
+	if !strings.Contains(out, "loaded:  "+loadedPath) {
+		t.Errorf("`where` must still name the loaded path:\n%s", out)
+	}
+	if got := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1; got != 5 {
+		t.Errorf("`where` printed %d lines for an existing file, want the original 5:\n%s", got, out)
+	}
+}
+
+// TestConfigWhereJSONLoadedExists pins the machine-readable answer on both
+// sides of the same path: a resolvable path is not a loaded file.
+func TestConfigWhereJSONLoadedExists(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+
+	fresh := decodeConfigJSON(t, runConfigOK(t, "where", "--json").stdout)
+	if got, ok := fresh["loaded_exists"].(bool); !ok || got {
+		t.Errorf("loaded_exists = %v on a fresh home, want false", fresh["loaded_exists"])
+	}
+	// The path is still reported: it is where a file WOULD be loaded from, and
+	// dropping it would break every consumer that already reads it.
+	if got, _ := fresh["loaded_path"].(string); got != loadedPath {
+		t.Errorf("loaded_path = %q, want %q even when the file is absent", got, loadedPath)
+	}
+
+	writeConfigFile(t, loadedPath, `{"theme":"gruvbox"}`)
+	written := decodeConfigJSON(t, runConfigOK(t, "where", "--json").stdout)
+	if got, ok := written["loaded_exists"].(bool); !ok || !got {
+		t.Errorf("loaded_exists = %v with a file present, want true", written["loaded_exists"])
+	}
+}
+
+// TestConfigWhereAndLayersAgreeOnExistence keeps the two verbs that answer "is
+// there a config?" telling one story about ONE fixture. `layers` has always
+// said `exists: no`; `where` used to print only the path. Both are read here
+// from the same sandbox rather than restating an expectation, so the pair
+// cannot drift into two answers again.
+func TestConfigWhereAndLayersAgreeOnExistence(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+
+	for _, state := range []struct {
+		name  string
+		write bool
+	}{
+		{"absent", false},
+		{"present", true},
+	} {
+		if state.write {
+			writeConfigFile(t, loadedPath, `{"theme":"gruvbox"}`)
+		}
+		t.Run(state.name, func(t *testing.T) {
+			where := decodeConfigJSON(t, runConfigOK(t, "where", "--json").stdout)
+			layers := decodeConfigJSON(t, runConfigOK(t, "layers", "--json").stdout)
+
+			user := layersRow(t, layers, "user")
+			loadedExists, _ := where["loaded_exists"].(bool)
+			rowExists, _ := user["exists"].(bool)
+			if loadedExists != rowExists {
+				t.Errorf("where says loaded_exists=%v while layers says user exists=%v", loadedExists, rowExists)
+			}
+
+			// And the TEXT of the two verbs agrees with their JSON: the absence
+			// line is present exactly when the layers table's EXISTS cell for
+			// the user row reads "no".
+			text := runConfigOK(t, "where").stdout
+			cell := layersTextCell(t, runConfigOK(t, "layers").stdout, "user", "EXISTS")
+			if got := countPrefixLines(text, whereAbsenceLine) > 0; got != (cell == "no") {
+				t.Errorf("where absence line present = %v, but the layers EXISTS cell reads %q:\n%s", got, cell, text)
+			}
+		})
+	}
+}
+
+// decodeConfigJSON decodes one --json payload into a generic map, failing the
+// test on anything a consumer could not read.
+func decodeConfigJSON(t *testing.T, out string) map[string]any {
+	t.Helper()
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("--json output is not valid JSON (%v):\n%s", err, out)
+	}
+	return payload
+}
+
+// layersRow returns one layer's row of a `layers --json` payload.
+func layersRow(t *testing.T, payload map[string]any, layer string) map[string]any {
+	t.Helper()
+	rows, _ := payload["layers"].([]any)
+	for _, entry := range rows {
+		row, _ := entry.(map[string]any)
+		if name, _ := row["layer"].(string); name == layer {
+			return row
+		}
+	}
+	t.Fatalf("the layers payload has no %q row:\n%v", layer, payload)
+	return nil
+}
+
+// layersTextCell returns one cell of one row of the text table, named by its
+// header.
+//
+// The split is on runs of TWO OR MORE spaces rather than on whitespace: the
+// table is drawn by text/tabwriter with padding 2, so a column separator is
+// always at least two spaces while a value's own single spaces (a PATH under
+// `Program Files`) survive — and splitting on whitespace alone would also break
+// the header, whose "IN FORCE" is two words in one column.
+func layersTextCell(t *testing.T, out, layer, column string) string {
+	t.Helper()
+	var headers []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "LAYER") {
+			headers = layersCellSplit(line)
+			continue
+		}
+		if headers == nil || !strings.HasPrefix(line, layer+" ") {
+			continue
+		}
+		cells := layersCellSplit(line)
+		for i, header := range headers {
+			if header == column && i < len(cells) {
+				return cells[i]
+			}
+		}
+		t.Fatalf("the layers table has no %q column:\n%s", column, out)
+	}
+	t.Fatalf("the layers table has no %q row:\n%s", layer, out)
+	return ""
+}
+
+// layersCellSep is the column separator of a rendered table row: tabwriter
+// pads every column by at least two spaces.
+var layersCellSep = regexp.MustCompile(` {2,}`)
+
+// layersCellSplit splits one rendered table row into its cells.
+func layersCellSplit(line string) []string { return layersCellSep.Split(line, -1) }
 
 func TestConfigWhereJSON(t *testing.T) {
 	root, loadedPath := configSandbox(t)

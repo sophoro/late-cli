@@ -318,6 +318,270 @@ func TestBuildPlanNeverWritesAnUnusableThreshold(t *testing.T) {
 	})
 }
 
+// --- the EVIDENCE refusals: rule (f) ---------------------------------------
+//
+// The tests above prove the planner refuses a VALUE config.json cannot hold.
+// These prove it refuses a VALUE the assessment's own report disowns, which is
+// defect #F1: an assessment saying `calibratability: thin, sufficiency: blocked`
+// and `-compaction-setup-apply` still exiting 0 after writing
+// `compaction-threshold: 0.2`. Each case is checked TWICE — on the plan (the
+// refusal exists and says why) and on applySetupPlan (it reaches the disk as
+// nothing written) — because a message that refuses while a rename applies is the
+// failure none of this would catch.
+
+// evidenceGateAssessment is the shape both findings need: enough log to be taken
+// seriously (a ready verdict, a real spread, a calibrated-looking 0.42 against a
+// resolved 0.35, so one evidence-derived row is definitely due), and then exactly
+// ONE reason not to trust it added by the case. Starting from a plan that would
+// otherwise write is what makes the refusal an observation rather than an
+// accident of an empty plan.
+func evidenceGateAssessment() compaction.Assessment {
+	return compaction.Assessment{
+		ShadowPath:       "/home/u/.config/late/compaction-shadow.jsonl",
+		LogPresent:       true,
+		Decisions:        140,
+		DistinctSegments: 52,
+		Backend:          "gateway",
+		CurrentMode:      appconfig.CompactionModeShadow,
+		Sufficiency:      compaction.VerdictReady,
+		Recommendation: compaction.Recommendation{
+			Threshold: 0.42,
+			Source:    "relocated-share",
+			Rationale: "0.42 is the highest candidate whose relocated share stays in band (Step 3.4)",
+		},
+	}
+}
+
+// evidenceGateKnobs is the matching resolved snapshot: shadow mode, the reference
+// threshold, and a REAL backend — so a refusal in these cases can only have come
+// from the evidence, never from a scripted scorer or an unset knob.
+func evidenceGateKnobs() resolvedCompactionKnobs {
+	return resolvedCompactionKnobs{mode: appconfig.CompactionModeShadow, threshold: 0.35, backend: "gateway"}
+}
+
+// TestBuildPlanRefusesEveryScorerSignature is rule (f) case 1: the three Step 3.3
+// signatures each refuse, each BY NAME, each with the fix that belongs to it (a
+// gateway mode, logprobs, or a scorer that measures at all), and each says the
+// thing the assess report already said — that this is also why no mode change is
+// proposed. The refusal then has to survive the trip to applySetupPlan: exit-with
+// -a-message-but-a-written-file is the failure the whole feature exists to avoid.
+func TestBuildPlanRefusesEveryScorerSignature(t *testing.T) {
+	const sentinel = `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`
+
+	tests := []struct {
+		name    string
+		spread  compaction.ScoreSpread
+		mustSay []string
+	}{
+		{
+			name:    "flat-half",
+			spread:  compaction.ScoreSpread{Samples: 140, Min: 0.5, Max: 0.5, Mean: 0.5, FlatHalf: true},
+			mustSay: []string{"flat-half", "--mode static", planKeyThreshold},
+		},
+		{
+			name:    "clamped",
+			spread:  compaction.ScoreSpread{Samples: 140, Min: 0.05, Max: 0.95, Mean: 0.5, Clamped: true},
+			mustSay: []string{"clamped", "top_logprobs", "--mode json", planKeyThreshold},
+		},
+		{
+			name:    "degenerate",
+			spread:  compaction.ScoreSpread{Samples: 140, Min: 0.44, Max: 0.445, Mean: 0.44, Degenerate: true},
+			mustSay: []string{"degenerate", "max-min", planKeyThreshold},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanWriteFixture(t, sentinel)
+			a := evidenceGateAssessment()
+			a.Spread = tc.spread
+			plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, sentinel), a, evidenceGateKnobs())
+
+			// THE PREVIEW SURVIVES: the rows are still there to be printed, so the
+			// reader sees what WOULD have been written above the refusal. Gating by
+			// deleting the rows would hide the thing the refusal is about.
+			if !hasChangeKey(plan.Changes, planKeyThreshold) {
+				t.Fatalf("the signature gate dropped the row it refused (%v); the plan must still preview it", changeActions(plan.Changes))
+			}
+			if len(plan.Refusals) == 0 {
+				t.Fatalf("a %s spread produced no refusal; the plan would have written %v", tc.name, changeActions(plan.Changes))
+			}
+			joined := strings.Join(plan.Refusals, "\n")
+			for _, want := range append(tc.mustSay, "cannot support a threshold choice", "no compaction-mode change") {
+				if !strings.Contains(joined, want) {
+					t.Errorf("refusals %q must say %q", joined, want)
+				}
+			}
+			for i, line := range plan.Refusals {
+				if strings.ContainsAny(line, "\n") {
+					t.Errorf("refusal %d is not a single line: %q", i, line)
+				}
+			}
+
+			// And the refusal is the write's last word, decided before the disk.
+			written, backup, err := applySetupPlan(&appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
+			message := assertPlanRefused(t, written, backup, err)
+			if !strings.Contains(message, tc.mustSay[0]) {
+				t.Errorf("apply's refusal must quote the planner's %s line, got:\n%s", tc.name, message)
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+}
+
+// TestBuildPlanRefusesABlockedSufficiencyVerdict is rule (f) case 2: the engine
+// said it will not judge this log at all, so the plan may not act as though it
+// did. Same shape as the signature cases — that symmetry is the point: whatever
+// the reason the evidence gives, the plan's answer is one refusal line and no
+// write.
+func TestBuildPlanRefusesABlockedSufficiencyVerdict(t *testing.T) {
+	const sentinel = `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`
+	f := newPlanWriteFixture(t, sentinel)
+
+	a := evidenceGateAssessment()
+	a.Sufficiency = compaction.VerdictBlocked
+	plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, sentinel), a, evidenceGateKnobs())
+
+	if len(plan.Refusals) == 0 {
+		t.Fatalf("a blocked assessment produced no refusal; the plan would have written %v", changeActions(plan.Changes))
+	}
+	joined := strings.Join(plan.Refusals, "\n")
+	for _, want := range []string{"blocked", planKeyThreshold, "cannot support a threshold choice"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("refusals %q must say %q", joined, want)
+		}
+	}
+
+	written, backup, err := applySetupPlan(&appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
+	if msg := assertPlanRefused(t, written, backup, err); !strings.Contains(msg, "blocked") {
+		t.Errorf("apply's refusal must carry the verdict it refused on, got:\n%s", msg)
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestBuildPlanRefusesAPlanBuiltByTheOfflineScorer is rule (f) case 3, defect
+// #F2: compaction-backend "offline" produced the scores, the plan contains
+// evidence-derived keys, and the write is refused instead of flagged. The message
+// must name BOTH the scorer it refused and the path it is sending the user to
+// (Step 4.1), because "no" without a next step is a dead end — and the docs'
+// manual route is the one route that is always available.
+func TestBuildPlanRefusesAPlanBuiltByTheOfflineScorer(t *testing.T) {
+	const sentinel = `{"compaction-mode":"shadow","compaction-threshold":0.35}`
+
+	a := evidenceGateAssessment()
+	a.SuggestedMode = appconfig.CompactionModeEnabled
+	a.Recommendation.Overrides = map[string]float64{"tool:read": 0.2}
+	// A healthy spread and a ready verdict ON PURPOSE: the offline gate stands on
+	// its own. Scripted scores can be perfectly varied and still be scripted.
+	plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, sentinel), a, resolvedCompactionKnobs{
+		mode:      appconfig.CompactionModeShadow,
+		threshold: 0.35,
+		backend:   appconfig.CompactionBackendOffline,
+	})
+
+	if len(plan.Refusals) == 0 {
+		t.Fatalf("the scripted scorer wrote %v with no refusal", changeActions(plan.Changes))
+	}
+	joined := strings.Join(plan.Refusals, "\n")
+	for _, want := range []string{"offline", "scripted", "Step 4.1", planKeyMode, planKeyThreshold, planKeyThresholds} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("refusals %q must say %q", joined, want)
+		}
+	}
+
+	f := newPlanWriteFixture(t, sentinel)
+	written, backup, err := applySetupPlan(&appconfig.Config{CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
+	if msg := assertPlanRefused(t, written, backup, err); !strings.Contains(msg, "offline") {
+		t.Errorf("apply's refusal must name the scripted scorer, got:\n%s", msg)
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestBuildPlanThinEvidenceStillAppliesItsFallback is the anti-over-gate
+// regression, and it is as load-bearing as the refusals above: `thin` and `empty`
+// are NOT reasons to refuse. A fresh install has no ledger, its recommendation is
+// the documented reference default, and `-compaction-setup-apply` is the command
+// meant to bootstrap its config — refusing that would lock the rollout's front
+// door. The two cases are the healthy run that must still write and the thin run
+// that must still write its fallback.
+func TestBuildPlanThinEvidenceStillAppliesItsFallback(t *testing.T) {
+	t.Run("a healthy assessment writes", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`)
+		a := evidenceGateAssessment()
+		a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.02, Max: 0.97, Mean: 0.41}
+		plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`), a, evidenceGateKnobs())
+
+		if len(plan.Refusals) != 0 {
+			t.Fatalf("a healthy assessment was refused: %v", plan.Refusals)
+		}
+		written, backup, err := applySetupPlan(&appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
+		if err != nil {
+			t.Fatalf("applySetupPlan: %v (stdout plan %v)", err, changeActions(plan.Changes))
+		}
+		if written != f.configPath || backup == "" {
+			t.Errorf("written=%q backup=%q, want the config file and a backup", written, backup)
+		}
+		reloaded := readWrittenPlanConfig(t, f.configPath)
+		if reloaded.CompactionThreshold != 0.42 {
+			t.Errorf("compaction-threshold = %v, want the assessed 0.42", reloaded.CompactionThreshold)
+		}
+	})
+
+	t.Run("a thin but signature-free assessment writes its fallback", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{"compaction-mode":"off"}`)
+		// The fresh install: no log to speak of, so the engine's answer is the
+		// reference default and the only row is the mode the rollout starts at.
+		// Sufficiency THIN, no signature, a real backend — the exact state an
+		// over-wide gate would refuse, locking out the one command meant to
+		// bootstrap the config.
+		a := compaction.Assessment{
+			ShadowPath:  "/home/u/.config/late/compaction-shadow.jsonl",
+			LogPresent:  true,
+			Decisions:   3,
+			Backend:     "gateway",
+			CurrentMode: appconfig.CompactionModeOff,
+			Sufficiency: compaction.VerdictThin,
+			Recommendation: compaction.Recommendation{
+				Threshold: 0.35,
+				Source:    "reference-default",
+				Rationale: "nothing to judge yet, so the documented default stands",
+			},
+			SuggestedMode: appconfig.CompactionModeShadow,
+		}
+		plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, `{"compaction-mode":"off"}`), a,
+			resolvedCompactionKnobs{mode: appconfig.CompactionModeOff, threshold: 0.35, backend: "gateway"})
+
+		if len(plan.Refusals) != 0 {
+			t.Fatalf("a thin assessment was refused: %v", plan.Refusals)
+		}
+		if !hasChangeKey(plan.Changes, planKeyMode) {
+			t.Fatalf("the bootstrap plan wrote no mode row: %v", changeActions(plan.Changes))
+		}
+		written, _, err := applySetupPlan(&appconfig.Config{CompactionMode: appconfig.CompactionModeOff}, plan, nil, f.durableHost(), false)
+		if err != nil {
+			t.Fatalf("applySetupPlan refused the bootstrap command: %v", err)
+		}
+		if written != f.configPath {
+			t.Errorf("written = %q, want %q", written, f.configPath)
+		}
+		if got := readWrittenPlanConfig(t, f.configPath).CompactionMode; got != appconfig.CompactionModeShadow {
+			t.Errorf("compaction-mode = %q, want shadow", got)
+		}
+	})
+}
+
+// hasChangeKey reports whether one plan row is for `key` — the assertion the
+// evidence-gate tests need ("the row is still proposed, the refusal stopped it")
+// that changeActions alone makes awkward to read.
+func hasChangeKey(changes []configChange, key string) bool {
+	for _, change := range changes {
+		if change.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // starterKeysInOrder is the Step 4.1 key list spelled out by the test rather than
 // read back from planStarterSet: a test that derived its expectation from the
 // data it was checking would pass whatever order — or set — the plan emitted.
@@ -958,9 +1222,24 @@ func TestBuildPlanWarnsAboutKeysASaveWouldDrop(t *testing.T) {
 		// real scorer would agree. A threshold "fitted" from them is not a
 		// calibration, and this is the one advisory that exists to talk the user out
 		// of trusting the plan's own evidence.
+		//
+		// WHAT IT MAY NOT SAY is the other half of the assertion (finding #F2): the
+		// line used to claim the log "was produced by the scripted offline scorer",
+		// which is a story about the file's history that this run cannot observe —
+		// the log outlives the backend that wrote it. It may only say what the
+		// scorer in force NOW implies about any threshold derived from the log.
 		assertAdvisories(t, plan.Advisories, 1, []string{
-			"offline", "scripted", "plumbing", "not evidence about a real scorer",
-		}, nil)
+			"in force", "scripted", "offline", "plumbing", "cannot be treated as evidence about a real scorer",
+		}, []string{"was produced by", "produced by the scripted"})
+
+		// And this plan has NOTHING evidence-derived to write (the recommendation
+		// equals the resolved threshold, the mode does not change), so the evidence
+		// gate has no key to refuse: the advisory is the whole answer. Refusing a
+		// plan that persists no log-derived value is the over-gate this file keeps
+		// declining — see the comment on rule (f).
+		if len(plan.Refusals) != 0 {
+			t.Errorf("Refusals = %v, want none: nothing evidence-derived is being written", plan.Refusals)
+		}
 	})
 }
 

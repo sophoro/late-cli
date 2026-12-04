@@ -125,7 +125,15 @@ workspace: /home/you/repos/app   project config: /home/you/repos/app/.late/podma
 note:    late reads only the loaded file; /home/you/repos/app/.late/podman-config.json takes effect only when late-podman stages it into a container
 ```
 
-The `note:` line is chosen for the situation and is the whole point of the verb: a throwaway run gets *"the config here is a copy late-podman re-stages each run; write the workspace file instead"*, a read-only mount gets *"this config rejects writes, so saving from late or by hand fails until the mount or its permissions change"*, and a container whose project file won gets the explanation that the loaded path is the *project* file wearing the user file's name. `late config where --json` emits the same facts as a `schema_version: 1` document (`loaded_path`, `layer`, `durability`, `edit_path`, `project_path`, `launcher_origin`, `launcher_source`, `data_shared`, …).
+The `note:` line is chosen for the situation and is the whole point of the verb: a throwaway run gets *"the config here is a copy late-podman re-stages each run; write the workspace file instead"*, a read-only mount gets *"this config rejects writes, so saving from late or by hand fails until the mount or its permissions change"*, and a container whose project file won gets the explanation that the loaded path is the *project* file wearing the user file's name.
+
+When the loaded path does not exist yet — a fresh home — one more line appears, because a path on its own reads as "this file is in force":
+
+```text
+exists:  no — nothing at that path yet, so late runs on its built-in defaults; create one with: late config edit
+```
+
+It is printed only when the file is missing, and it is the same measurement `layers` reports in that row's `EXISTS` column. `late config where --json` emits the same facts as a `schema_version: 1` document (`loaded_path`, `layer`, `durability`, `edit_path`, `project_path`, `launcher_origin`, `launcher_source`, `data_shared`, `loaded_exists`, …).
 
 ### `late config path` — the path, and nothing else
 
@@ -215,7 +223,7 @@ re-run with --apply to write
 late config edit
 ```
 
-Opens `Environment.EditThis()`: the loaded file on a durable host, and the **workspace project file** whenever the loaded file cannot keep what it is given — because editing the throwaway copy is the exact mistake this verb exists to prevent. The editor is `$VISUAL`, then `$EDITOR`, then `vi`. On exit the file is re-parsed and late's own resolvers run over it:
+Opens `Environment.EditThis()`: the loaded file on a durable host, and the **workspace project file** whenever the loaded file cannot keep what it is given — because editing the throwaway copy is the exact mistake this verb exists to prevent. The editor is `$VISUAL`, then `$EDITOR`, then `vi`, and the value is split into a program and its flags the way a shell splits a command line — so `EDITOR="code -w"` runs `code` with `-w` (the flag that makes a VS Code-family editor *wait*), while a quoted `EDITOR="'/Applications/My Editor.app/Contents/MacOS/code' -w"` stays one program. Command substitution is not run, and a `*` is not expanded. On exit the file is re-parsed and late's own resolvers run over it:
 
 ```text
 compaction-mode  shadow

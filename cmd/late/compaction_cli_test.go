@@ -3153,18 +3153,260 @@ func planBlockOfAssess(t *testing.T, out string) string {
 	return out[start:end]
 }
 
-// planBlockOfApply cuts the same block out of an apply run: everything up to the
-// first sentence about the write, which by rule comes after the plan.
+// planBlockOfApply cuts the same block out of an apply run. The block ENDS where
+// the assessment's WARNINGS block begins: apply repeats the warnings under the
+// plan (assess prints them inside its report), so the two surfaces are only
+// comparable up to the plan's own last line — advisories and refusals included.
+// Cutting on the blank line that introduces WARNINGS rather than on the "wrote"
+// sentence is what keeps this test about the PLAN; the warnings have their own
+// byte-identity assertion in
+// TestRunCompactionSetupApplyEchoesTheAssessmentWarnings.
 func planBlockOfApply(t *testing.T, out string) string {
 	t.Helper()
 	if !strings.HasPrefix(out, "writes to: ") {
 		t.Fatalf("an apply must open with the destination line:\n%s", out)
 	}
-	end := strings.Index(out, "wrote 13 change(s) to ")
+	end := strings.Index(out, "\nWARNINGS\n")
 	if end < 0 {
-		t.Fatalf("no write line in:\n%s", out)
+		t.Fatalf("an apply must echo the assessment's WARNINGS block after the plan:\n%s", out)
 	}
 	return out[:end]
+}
+
+// TestRunCompactionSetupApplyRefusesEvidenceItCannotCarry is defect #F1 and
+// defect #F2 at the runner: the plan preview prints, and the write does not
+// happen — exit 1, the destination byte-identical, no `.bak`, and (in JSON) the
+// `refused`/`applied` pair a CI job branches on. Before this gate all three
+// assessments below exited 0 with keys on disk, because every refusal the matrix
+// knew about was about the DESTINATION and none about the evidence.
+func TestRunCompactionSetupApplyRefusesEvidenceItCannotCarry(t *testing.T) {
+	tests := []struct {
+		name string
+		// mutate is the ONE thing that makes this run's evidence unusable.
+		mutate func(*compaction.Assessment)
+		// knobs defaults to shadowResolved(); offline overrides the backend.
+		knobs func() resolvedCompactionKnobs
+		// want is a phrase the refusal must carry, on both stdout (as the
+		// planner's line) and stderr (as the sentence that stopped the write).
+		want string
+	}{
+		{
+			name: "flat-half scorer",
+			mutate: func(a *compaction.Assessment) {
+				a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.5, Max: 0.5, Mean: 0.5, FlatHalf: true}
+			},
+			knobs: shadowResolved,
+			want:  "--mode static",
+		},
+		{
+			name: "clamped scorer",
+			mutate: func(a *compaction.Assessment) {
+				a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.05, Max: 0.95, Mean: 0.5, Clamped: true}
+			},
+			knobs: shadowResolved,
+			want:  "top_logprobs",
+		},
+		{
+			name: "degenerate scorer",
+			mutate: func(a *compaction.Assessment) {
+				a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.44, Max: 0.445, Mean: 0.44, Degenerate: true}
+			},
+			knobs: shadowResolved,
+			want:  "degenerate",
+		},
+		{
+			name:   "sufficiency blocked",
+			mutate: func(a *compaction.Assessment) { a.Sufficiency = compaction.VerdictBlocked },
+			knobs:  shadowResolved,
+			want:   "blocked",
+		},
+		{
+			name:   "the scripted offline scorer",
+			mutate: func(*compaction.Assessment) {},
+			knobs: func() resolvedCompactionKnobs {
+				k := shadowResolved()
+				k.backend = appconfig.CompactionBackendOffline
+				return k
+			},
+			want: "offline",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := setupApplyAssessment()
+			tc.mutate(&a)
+			// The engine's own caveats, so this is the shape a real refusing run
+			// has: verdict, warnings, and a threshold the warnings undercut.
+			a.Warnings = []string{
+				"score spread is flat at 0.5 — the gateway is running --mode static, which answers with a constant: this is a wiring check only and says nothing about relevance (Step 3.3)",
+				"calibration needs expand/hit outcomes, which only exist in enabled mode (or in a -calibrate-samples file): a shadow-only log can never calibrate (Step 4.4)",
+			}
+
+			t.Run("text mode exits 1 and leaves the tree alone", func(t *testing.T) {
+				f := newPlanWriteFixture(t, setupApplyOriginal)
+				var out, errOut bytes.Buffer
+
+				if code := runCompactionSetupApply(&out, &errOut, f.durableHost(), tc.knobs(), a, false, false); code != 1 {
+					t.Fatalf("exit code = %d, want 1: an assessment that disowns its own numbers must not be able to exit 0\nstdout:\n%s\nstderr:\n%s",
+						code, out.String(), errOut.String())
+				}
+				stdout, stderr := out.String(), errOut.String()
+
+				// THE PREVIEW IS NOT SUPPRESSED. What WOULD have been written is on
+				// screen above the refusal — the reader has to see the 13 rows to
+				// understand what was stopped.
+				if !strings.Contains(stdout, "13 change(s)") {
+					t.Errorf("the plan must still be printed before the refusal, got:\n%s", stdout)
+				}
+				if !strings.Contains(stdout, "refusal: refusing to write ") || !strings.Contains(stdout, planKeyThreshold) {
+					t.Errorf("stdout must carry the planner's own refusal line naming %s, got:\n%s", planKeyThreshold, stdout)
+				}
+				// And the refusal is what the run reports, with the planner's reason
+				// quoted rather than a generic "refused".
+				if !strings.Contains(stderr, "refused:") || !strings.Contains(stderr, tc.want) {
+					t.Errorf("stderr must say refused: and carry %q, got:\n%s", tc.want, stderr)
+				}
+				// Nothing was written, nothing was backed up, nothing appeared.
+				f.assertNothingTouchedDisk(t)
+			})
+
+			t.Run("json mode says refused and not applied", func(t *testing.T) {
+				f := newPlanWriteFixture(t, setupApplyOriginal)
+				var out, errOut bytes.Buffer
+
+				if code := runCompactionSetupApply(&out, &errOut, f.durableHost(), tc.knobs(), a, false, true); code != 1 {
+					t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+				}
+				top := assessJSONSoleDocument(t, out.String())
+				facts := assessJSONReadApply(t, top)
+				if !facts.Refused {
+					t.Errorf("refused = false; a CI job reading this document sees a run that wrote nothing as one that merely had nothing to write: %+v", facts)
+				}
+				if facts.Applied {
+					t.Errorf("applied = true while nothing was written: %+v", facts)
+				}
+				if facts.Backup != "" {
+					t.Errorf("apply.backup = %q, want \"\" (a refusal takes no backup)", facts.Backup)
+				}
+				// The refusal sentence is in the document, not just on stderr: the
+				// job that gets exit 1 needs to log WHY without scraping a pipe.
+				applyObj := assessJSONObj(t, top["apply"], "apply")
+				var lines []string
+				if err := json.Unmarshal(applyObj["refusals"], &lines); err != nil || len(lines) == 0 {
+					t.Errorf("apply.refusals must carry the planner's evidence refusal, got %s (err %v)", applyObj["refusals"], err)
+				}
+				// `assessment.warnings` is the SAME evidence in the engine's own
+				// words — it is part of compaction.Assessment verbatim, which is why
+				// the text path prints it instead of re-stating it, and why the JSON
+				// path needs no new key.
+				assessmentObj := assessJSONObj(t, top["assessment"], "assessment")
+				if _, ok := assessmentObj["warnings"]; !ok {
+					t.Errorf("assessment.warnings must be in the document (the engine's caveats are the other half of this refusal): %s", top["assessment"])
+				}
+				f.assertNothingTouchedDisk(t)
+			})
+		})
+	}
+}
+
+// TestRunCompactionSetupApplyEchoesTheAssessmentWarnings is the second half of
+// defect #F1's fix: the caveats used to live only in the assess report, so the
+// run that actually committed a threshold printed a plan, a success line and no
+// warning — the one moment the warnings were load-bearing was the one moment
+// nothing said them. The block must be the SAME bytes the assess path prints
+// (single-sourced renderer, not a paraphrase), and the reworded offline advisory
+// must claim only what this run can know.
+func TestRunCompactionSetupApplyEchoesTheAssessmentWarnings(t *testing.T) {
+	// Warnings an assessment carries while still being perfectly writable: a thin
+	// ledger and a shadow-mode honesty note. Neither is a refusal (see
+	// TestBuildPlanThinEvidenceStillAppliesItsFallback), which is exactly why they
+	// have to reach the applying run's output.
+	warnings := []string{
+		"shadow log has only 14 admit decisions — below the 25 needed to pick a threshold (Step 3.4 asks for at least a few dozen admit lines, ideally across multiple tools): keep working in shadow mode and re-assess",
+		"in shadow mode `still missed` and `false-negative rate` are always 0 because NOTHING was relocated — 0.0% is not evidence that a high threshold like 0.65 is lossless (Step 3.4)",
+	}
+	warned := func() compaction.Assessment {
+		a := setupApplyAssessment()
+		a.Warnings = warnings
+		return a
+	}
+
+	t.Run("apply prints the warnings and still writes", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		var out, errOut bytes.Buffer
+
+		if code := runCompactionSetupApply(&out, &errOut, f.durableHost(), shadowResolved(), warned(), false, false); code != 0 {
+			t.Fatalf("exit code = %d, want 0 (a warning is not a refusal)\nstdout:\n%s\nstderr:\n%s",
+				code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		body := assessSection(t, stdout, "WARNINGS")
+		for i, want := range warnings {
+			if !strings.Contains(body, want) {
+				t.Errorf("warning %d must be printed verbatim on the apply path:\n%s\nin:\n%s", i, want, stdout)
+			}
+		}
+		// Ordering: the warnings belong to the plan, so they land between the plan
+		// and the receipt — visible before the write and in the log afterwards.
+		if strings.Index(stdout, "13 change(s)") > strings.Index(stdout, "WARNINGS\n") {
+			t.Errorf("WARNINGS must come after the plan table:\n%s", stdout)
+		}
+		if strings.Index(stdout, "WARNINGS\n") > strings.Index(stdout, "wrote 13 change(s) to ") {
+			t.Errorf("WARNINGS must come BEFORE the write line, not buried under the footer:\n%s", stdout)
+		}
+	})
+
+	t.Run("assess and apply print byte-identical warning blocks", func(t *testing.T) {
+		var assessOut, applyOut, errOut bytes.Buffer
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		if code := runCompactionAssess(&assessOut, &errOut, f.durableHost(), warned(), shadowResolved(), false, false); code != 0 {
+			t.Fatalf("assess exit code = %d:\n%s", code, errOut.String())
+		}
+		if code := runCompactionSetupApply(&applyOut, &errOut, f.durableHost(), shadowResolved(), warned(), false, false); code != 0 {
+			t.Fatalf("apply exit code = %d:\n%s", code, errOut.String())
+		}
+		assessBlock := assessSection(t, assessOut.String(), "WARNINGS")
+		applyBlock := assessSection(t, applyOut.String(), "WARNINGS")
+		if assessBlock != applyBlock {
+			t.Errorf("the two surfaces word the same warnings differently — one renderer, not two.\nassess:\n%q\napply:\n%q", assessBlock, applyBlock)
+		}
+
+		// "none" is a block too: an assessment with nothing to warn about must not
+		// make the applying run look like it skipped a section.
+		var quiet, quietErr bytes.Buffer
+		if code := runCompactionSetupApply(&quiet, &quietErr, f.durableHost(), shadowResolved(), setupApplyAssessment(), false, false); code != 0 {
+			t.Fatalf("apply exit code = %d:\n%s", code, quietErr.String())
+		}
+		if body := assessSection(t, quiet.String(), "WARNINGS"); body != "none" {
+			t.Errorf("an assessment with no warnings must print %q, got %q", "none", body)
+		}
+	})
+
+	t.Run("the offline advisory says what is known, not who wrote the log", func(t *testing.T) {
+		knobs := shadowResolved()
+		knobs.backend = appconfig.CompactionBackendOffline
+
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		var out, errOut bytes.Buffer
+		// Refused (the gate), and the advisories print anyway: this is the run
+		// whose output has to explain the refusal in the plan's own notes.
+		if code := runCompactionSetupApply(&out, &errOut, f.durableHost(), knobs, setupApplyAssessment(), false, false); code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, "advisory: the scorer in force for THIS run is the scripted offline scorer") {
+			t.Errorf("the offline advisory must name the scorer IN FORCE, got:\n%s", stdout)
+		}
+		// FINDING #F2's over-claim, verbatim from the wording this replaced: the
+		// log may predate the config that selects the scripted scorer, so no run
+		// may assert whose scores are in the file.
+		for _, banned := range []string{"was produced by the scripted", "the shadow log was produced by"} {
+			if strings.Contains(stdout, banned) {
+				t.Errorf("the advisory must not claim the LOG was written by the scripted scorer (%q found):\n%s", banned, stdout)
+			}
+		}
+	})
 }
 
 // --- the dispatch: runCompactionSetupCLI + runCompactionSetup ---------------

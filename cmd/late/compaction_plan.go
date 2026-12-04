@@ -230,6 +230,54 @@ const (
 	planZeroOverrideRefusal  = "refusing to write %s[%q]=%s: config reads 0 as UNSET and valid thresholds are (0,1] (Step 5 rule 2), so that key is dropped from the change"
 )
 
+// THE EVIDENCE REFUSALS — the second refusal class, and the one that exists
+// because the first class only ever asked questions about the DESTINATION
+// (which file, is it readable, can it persist the bytes) and never about the
+// EVIDENCE the plan is built from. That asymmetry was defect #F1: with the
+// outcome ledger removed, an assessment reported calibratability `thin` and
+// sufficiency `blocked`, and `-compaction-setup-apply` still exited 0 after
+// writing `compaction-threshold: 0.2` — a CI job saw success and a number the
+// run's own report had just disowned.
+//
+// These are PLANNER refusals, not apply-time checks, on purpose: applySetupPlan
+// already stops on a non-empty setupPlan.Refusals before any filesystem access
+// (rule 2 of its matrix), so the menu, `-compaction-setup-apply` and the JSON
+// envelope all inherit this gate from one place and cannot disagree about
+// whether a write was blocked. Adding it to applySetupPlan instead would have
+// meant three write paths re-deciding it, and `refusals` in the document —
+// which is defined as "the planner's own lines" — would have stopped being the
+// planner's own lines.
+//
+// Same single-line discipline as the threshold-rule refusals above: a refusal is
+// printed as `refusal: <line>` beside the change table and is joined into
+// applySetupPlan's multi-line sentence, so it must never wrap.
+const (
+	// planSignatureRefusal is the Step 3.3 gate: a scorer signature means the
+	// scores were never a measurement, so no threshold derived from them is one
+	// either. %s = the evidence-derived keys this plan would have written,
+	// %s = the signature(s), each named with its own remedy (planScorerSignature).
+	// The tail is the part the assess report already says (NEXT MODE proposes no
+	// change for exactly this reason) and is repeated here because a reader who
+	// came straight to the plan would otherwise wonder why no mode row is there.
+	planSignatureRefusal = "refusing to write %s: the score data cannot support a threshold choice — the spread carries a scorer signature: %s — and that same scorer health is why no compaction-mode change is proposed either"
+
+	// planSufficiencyRefusal is the Step 3.2/3.4 gate: the engine set the verdict
+	// to blocked, which it does for exactly two reasons — no scoring backend
+	// resolved, or a spread with no information in it — and both are answerable.
+	// %s = the keys, %s = the verdict word, so the refusal quotes the report
+	// rather than paraphrasing it, and the reader can match the two.
+	planSufficiencyRefusal = "refusing to write %s: the assessment's sufficiency verdict is %s, so this shadow log cannot support a threshold choice at all; what would change that is a scorer that resolved (Step 1/Step 2) producing admit decisions whose spread is not a constant (Step 3.3/3.4), then -compaction-assess again"
+
+	// planOfflineBackendRefusal is defect #F2: a scripted log is a wiring check,
+	// and an advisory beside a successful write was not a strong enough answer —
+	// apply wrote 12 keys including compaction-mode while the plan's own note
+	// called the data a plumbing check. %s = the keys. The manual path is named
+	// because refusing without a next step would be a dead end: Step 4.1 is how
+	// compaction gets configured when the scorer in force cannot be trusted to
+	// have configured it.
+	planOfflineBackendRefusal = "refusing to write %s: the scorer in force for this run is the scripted offline scorer (compaction-backend \"offline\"), whose scores are a wiring check rather than evidence about a real scorer, so nothing derived from this log may be persisted — configure compaction by hand as Step 4.1 documents, or point late at a real scorer and re-run"
+)
+
 // planStarterKey is one key of the docs' Step 4.1 starter set: the config the
 // rollout tells a human to merge in when compaction switches on.
 type planStarterKey struct {
@@ -340,7 +388,12 @@ var planStarterSet = []planStarterKey{
 //     to skim the rest.
 //   - Refusals is a rule that BLOCKED a write. A non-empty Refusals is a hard
 //     stop for applySetupPlan: applying a plan that knowingly dropped part of
-//     the recommendation would be an edit the user never saw proposed.
+//     the recommendation would be an edit the user never saw proposed. Two
+//     classes live here and both are single lines: a VALUE config.json cannot
+//     hold (rule (d), e.g. a threshold of 0) and EVIDENCE that cannot support the
+//     write at all (rule (f), e.g. a scorer signature or the scripted offline
+//     scorer) — the first is about the file, the second about the log, and a
+//     refusal that mixed them would send the reader to fix the wrong one.
 //
 // An empty list stays nil rather than an empty slice: "there was nothing to
 // report" and "there was something to report and it was empty" must not be two
@@ -396,6 +449,14 @@ type setupPlan struct {
 // overrides itself, but a promise checked once at the producer is a promise
 // broken by the next producer, so the plan re-checks at the boundary where the
 // value would become a file.
+//
+// and the EVIDENCE gate, rule (f), which runs after (a)–(e) because it reads
+// their output: a scorer signature, a blocked sufficiency verdict, or the scripted
+// offline scorer behind any log-derived key turns the plan into a REFUSAL rather
+// than a write — without deleting the rows, so the preview still shows what would
+// have landed. See planEvidenceRefusals for why that belongs to the planner and
+// not to the writer, and for the `thin`/`empty` case it deliberately does not
+// cover.
 //
 // (e) runs last of the WRITE rules because setupPlan documents Changes as (mode,
 // global threshold, per-group overrides, then the starter set): the rollout
@@ -523,6 +584,42 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 		}
 	}
 
+	// --- (f) THE EVIDENCE GATE: is what this plan rests on able to carry it? ---
+	//
+	// Every rule above asks "does the recommendation differ from what is already
+	// resolved?"; none of them asks whether the recommendation is an
+	// observation at all. This gate does, and it is the second half of the
+	// write-boundary discipline: rule (d) refuses a VALUE config.json cannot hold,
+	// rule (f) refuses a VALUE whose own evidence report disowns it. Without it
+	// the plan could — and did — write `compaction-threshold: 0.2` above an
+	// assessment whose VERDICTS block said `blocked`, exit 0, and leave a CI job
+	// reading success.
+	//
+	// It sits here, AFTER the write rules and BEFORE the advisories, for two
+	// reasons that are both load-bearing:
+	//
+	//   - it needs plan.Changes to exist, because its third case is defined on
+	//     the plan ("does this plan persist anything derived from the log?"), not
+	//     on the assessment; and
+	//   - it must NOT suppress the preview. The rows stay in plan.Changes and are
+	//     printed first by every surface, so the user still sees exactly what
+	//     WOULD have been written, then the refusal that stopped it. applySetupPlan
+	//     rule 2 is what keeps those rows off the disk, before a directory is
+	//     made or a backup is taken.
+	//
+	// DELIBERATELY NOT GATED ON: sufficiency `thin` or `empty`, or
+	// calibratability `thin`/`empty`. A fresh install legitimately falls back to
+	// the documented reference default (0.35) with nothing in the ledger, and it
+	// is precisely `-compaction-setup-apply` that bootstraps its config; refusing
+	// that would lock the one command meant to start the rollout out of the
+	// rollout. `blocked` is different in kind — the engine sets it only for a
+	// scorer that measured nothing (no backend) or one number (a degenerate
+	// spread), never for a small sample — and that is the line this gate walks.
+	// The next reader will be tempted to widen it to `thin`; the answer is above,
+	// and TestBuildPlanThinEvidenceStillAppliesItsFallback is the regression that
+	// keeps the gate from creeping.
+	plan.Refusals = append(plan.Refusals, planEvidenceRefusals(a, resolved, plan.Changes)...)
+
 	// --- advisories: the five things this plan knows but will NOT write ---
 	//
 	// Every one of these is INFORMATION, never a configChange and never a
@@ -616,12 +713,123 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 	// proof the plumbing works and nothing else, so a threshold fitted from it must
 	// not be read as a calibration — the one sentence here that exists to talk a
 	// user OUT of trusting the plan's own evidence.
+	//
+	// WHAT THIS LINE MAY CLAIM, and the reword that finding #F2 forced on it. The
+	// first version said "the shadow log WAS PRODUCED BY the scripted offline
+	// scorer" — a claim about the LOG's history, inferred from the config THIS run
+	// read. The inference is not sound: the log is append-only across runs and
+	// backends, so a file written while a real scorer was wired is still sitting
+	// there after somebody adds `compaction-backend: "offline"`, and the sentence
+	// then asserted something nobody had measured. So it claims only what is
+	// known: the scorer IN FORCE for this run is the scripted one, and therefore a
+	// threshold derived from the log cannot be treated as evidence about a real
+	// scorer. (The gate in planEvidenceRefusals is the half that stops the write;
+	// this line is the half that explains the gate to a reader who is not
+	// refusing anything, e.g. an assess run whose plan is empty.)
 	if resolved.backend == appconfig.CompactionBackendOffline {
-		planAddAdvisory(&plan, "the shadow log was produced by the scripted offline scorer, so any threshold fitted from it is a plumbing check, not evidence about a real scorer")
+		planAddAdvisory(&plan, "the scorer in force for THIS run is the scripted offline scorer, so any threshold derived from the shadow log is a plumbing check and cannot be treated as evidence about a real scorer")
 	}
 
 	plan.Summary = planSummary(plan.Changes)
 	return plan
+}
+
+// planEvidenceRefusals is the evidence half of the refusal list (rule (f)): the
+// single place that decides whether THIS assessment can carry THESE writes.
+// buildPlan appends its answer to plan.Refusals, which is the only mechanism any
+// surface has for saying "this write does not happen" — applySetupPlan stops on a
+// non-empty list before touching the disk, renderSetupPlanBlock prints each line
+// beside the change table, and buildAssessJSON reports the same lines under
+// `apply.refusals` with `refused` true. So the three surfaces cannot disagree
+// about a blocked write, which is the property the destination refusals already
+// had and the evidence never did.
+//
+// THREE CASES, all of them about the evidence rather than the destination, and
+// each one fires only when the plan would persist something derived from the log
+// (see planEvidenceKeys): refusing a plan that writes no evidence-derived value
+// would report a failure nobody is being asked to act on.
+//
+//   - a scorer signature — the scores were never a measurement (Step 3.3);
+//   - sufficiency blocked — the engine refused to judge the log at all;
+//   - the offline scripted scorer in force — the scores are a wiring check.
+//
+// It is a PURE function of (assessment, resolved knobs, changes) so a test can
+// hand it a fixture rather than a home directory, exactly like buildPlan itself.
+func planEvidenceRefusals(a compaction.Assessment, resolved resolvedCompactionKnobs, changes []configChange) []string {
+	// The keys a refusal can name, which is also the whole test for "is there
+	// anything here worth refusing?". Empty means the plan proposes only the
+	// Step 4.1 starter set — docs-derived safety defaults, unchanged by anything
+	// the log said — and no verdict about the log can make writing those wrong.
+	// Computed once and reused: three rules naming the keys three different ways
+	// would be three sentences about one plan.
+	keys := strings.Join(planEvidenceKeys(changes), ", ")
+	if keys == "" {
+		return nil
+	}
+
+	var refusals []string
+	// The signature case FIRST: it is the one whose remedy is in the gateway, and
+	// a log that trips it usually trips sufficiency too (a degenerate spread sets
+	// VerdictBlocked in the engine), so the scorer sentence leads and the
+	// sufficiency sentence below says what the log would have to gain.
+	if signature := planScorerSignature(a.Spread); signature != "" {
+		refusals = append(refusals, fmt.Sprintf(planSignatureRefusal, keys, signature))
+	}
+	if a.Sufficiency == compaction.VerdictBlocked {
+		refusals = append(refusals, fmt.Sprintf(planSufficiencyRefusal, keys, string(a.Sufficiency)))
+	}
+	if resolved.backend == appconfig.CompactionBackendOffline {
+		refusals = append(refusals, fmt.Sprintf(planOfflineBackendRefusal, keys))
+	}
+	return refusals
+}
+
+// planEvidenceKeys returns the keys of `changes` whose VALUE came from the
+// shadow-log assessment rather than from the docs: the mode rule (a) and the two
+// threshold rules (b)/(c). The Step 4.1 starter set is deliberately NOT one of
+// them — its values are the ten constants in planStarterSet, they are the same
+// whether the log scored 1000 segments or none, and rule (e) is exactly the
+// bootstrap an assessment with nothing to say still owes a fresh install.
+//
+// Emission order is kept (mode, threshold, thresholds) because a refusal naming
+// "compaction-mode, compaction-threshold" must read in the order the table above
+// it printed, and because a map iteration here would make the same run print two
+// different sentences.
+func planEvidenceKeys(changes []configChange) []string {
+	var keys []string
+	for _, change := range changes {
+		switch change.Key {
+		case planKeyMode, planKeyThreshold, planKeyThresholds:
+			keys = append(keys, change.Key)
+		}
+	}
+	return keys
+}
+
+// planScorerSignature names the Step 3.3 scorer signatures this spread carries,
+// each with the remedy the docs give for THAT failure, and "" when the spread is
+// a spread. One sentence rather than three: a refusal line is printed as one row
+// beside the change table, and a reader who has to assemble a diagnosis out of
+// three rows reads none of them.
+//
+// The wording is the assess report's, condensed: what the signature is, what it
+// says about the scorer, and the fix. Flat-half and clamped are gateway
+// configuration — a mode and logprobs — which is why both name the gateway
+// explicitly; degenerate has no config fix, only a scorer that measures, and the
+// sentence says so instead of inventing a flag.
+func planScorerSignature(spread compaction.ScoreSpread) string {
+	var parts []string
+	if spread.FlatHalf {
+		parts = append(parts, "flat-half (the gateway answers with a constant 0.5 — restart jev-gateway without --mode static, on a real model: Step 3.3)")
+	}
+	if spread.Clamped {
+		parts = append(parts, "clamped to 0.05/0.95 (the server returns no usable top_logprobs — enable logprobs on the chat server or restart jev-gateway with --mode json: Step 3.3)")
+	}
+	if spread.Degenerate {
+		parts = append(parts, fmt.Sprintf("degenerate (max-min %s over %d samples separates nothing — the scorer itself has to change, not the threshold: Step 3.3)",
+			planFormatFloat(spread.Max-spread.Min), spread.Samples))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // planAddAdvisory appends ONE advisory to the plan, and is the only place
@@ -1010,8 +1218,12 @@ const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 //  1. loadErr — the config could not be read. Writing it back would overwrite
 //     a file we never understood; this outranks everything the plan can say,
 //     because a plan built on a half-read config is not a plan.
-//  2. p.Refusals — the planner already blocked part of the recommendation.
-//     Applying the rest would be an edit the user never saw proposed.
+//  2. p.Refusals — the planner already blocked part of the recommendation, or
+//     all of it: this is the class that catches an evidence refusal (a scorer
+//     signature, blocked sufficiency, the scripted offline backend) as well as a
+//     single un-writable value. Applying the rest would be an edit the user never
+//     saw proposed, and applying any of it would persist numbers the assessment's
+//     own report disowned.
 //  3. an empty plan — nothing to do. This is the refusal that must be proven
 //     with the strongest claim: no file, no directory, no backup, not even for
 //     a first-time user whose config.json does not exist yet.

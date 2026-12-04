@@ -31,9 +31,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
+
+	"mvdan.cc/sh/v3/shell"
 
 	appconfig "late/internal/config"
 	"late/internal/configenv"
@@ -44,28 +47,93 @@ import (
 // and this command is only useful on one.
 const configEditorDefault = "vi"
 
+// configEditor is a resolved editor: the program to run and the flags to run it
+// with. The file to edit is deliberately NOT one of the args —
+// runEditorCommand appends it last — which is what lets `EDITOR=vi` and
+// `EDITOR="code -w"` reach the same call shape, and what lets the "not on
+// PATH" failure name the program alone instead of the whole setting.
+type configEditor struct {
+	program string
+	args    []string
+	// source names the variable the value came from — "VISUAL", "EDITOR", or ""
+	// for the built-in default — so a missing editor can be blamed on the right
+	// thing: "$VISUAL and $EDITOR are unset" is a fib when one of them is set
+	// and points at a program that is not installed.
+	source string
+}
+
 // configEditorCommand resolves the editor: $VISUAL then $EDITOR, then vi. VISUAL
 // first is the conventional order (it is what git, sudo and cron do), and
 // set-but-blank counts as unset — `export VISUAL=` means "I did not set it",
 // not "run a program named empty string".
-func configEditorCommand() string {
+//
+// The value is split into program and flags the way a shell splits a command
+// line (see configEditorWords), because an editor that needs a flag is the
+// normal case, not the exotic one: `EDITOR="code -w"` means `code` with `-w`,
+// and `-w` is what makes a VS Code-family editor WAIT for the file instead of
+// returning while the user is still typing. Splitting on spaces alone would
+// have broken the other half of the population, whose editor path contains a
+// space; it survives here because it is quoted, exactly as it would be in a
+// shell.
+func configEditorCommand() configEditor {
 	for _, name := range []string{"VISUAL", "EDITOR"} {
-		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
-			return value
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			continue
 		}
+		words, err := configEditorWords(value)
+		if err == nil && len(words) == 0 {
+			// The value expanded to NOTHING (`EDITOR="$unset"`), which is the
+			// same statement as `export EDITOR=`: keep looking, and land on the
+			// default. Falling back here rather than looking up "" is also what
+			// stops late from exec'ing the current directory.
+			continue
+		}
+		if err != nil || words[0] == "" {
+			// Either no shell can parse the value (`EDITOR="vi '"`, or one
+			// carrying a command substitution late must not run on its own
+			// behalf while asking to open a file), or the flags came first and
+			// the program half is empty. Use the value VERBATIM as one program
+			// name, which is what this command always did: nothing is guessed,
+			// and the LookPath failure below then names exactly what it
+			// searched for.
+			return configEditor{program: value, source: name}
+		}
+		return configEditor{program: words[0], args: words[1:], source: name}
 	}
-	return configEditorDefault
+	return configEditor{program: configEditorDefault}
+}
+
+// configEditorWords splits one editor setting into the words of a command line
+// with mvdan.cc/sh/v3 — the shell parser late already depends on and already
+// uses to read a command line in internal/tool. Reusing it is the reason a
+// quoted path with spaces survives as ONE program: quote removal, single and
+// double quotes and backslash escapes all behave as they do in a shell, so
+// `EDITOR="'/Applications/My Editor.app/Contents/MacOS/code' -w"` is two words
+// and not five.
+//
+// Two shell behaviours are deliberately absent, and not only because this
+// package's simple API leaves them out: command substitution (`$(…)` comes
+// back as an error rather than as a command late runs while opening a config
+// file), and pathname expansion (a stray `*` stays a `*` instead of quietly
+// becoming the files of whatever directory the user was standing in).
+func configEditorWords(value string) ([]string, error) {
+	return shell.Fields(value, os.Getenv)
 }
 
 // runEditorCommand hands the terminal to the editor for one file and waits.
 //
-// It is a function taking the command name for one reason: everything else in
-// this verb is untestable without a terminal, and a test needs to substitute a
-// fake editor (a shell script that writes a document and exits) by pointing
-// $EDITOR at it. Stdin/stdout/stderr are inherited so the editor gets the real
-// screen; nothing of late's is written while it has it.
-func runEditorCommand(command, path string) error {
-	cmd := exec.Command(command, path)
+// It is a package var for two reasons, both about tests: everything else in
+// this verb is untestable without a terminal, so a test substitutes a fake
+// editor (a shell script that writes a document and exits) by pointing $EDITOR
+// at it; and the program-plus-flags that splitting produced is only observable
+// from this side of the call, so config_edit_test.go records the invocation
+// rather than trying to run a real editor. Stdin/stdout/stderr are inherited so
+// the editor gets the real screen; nothing of late's is written while it has
+// it. The file to edit goes LAST, after any flags — which is the argument order
+// every editor expects, and the reason `EDITOR="code -w"` works.
+var runEditorCommand = func(program string, args []string, path string) error {
+	cmd := exec.Command(program, append(slices.Clone(args), path)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -99,13 +167,23 @@ func runConfigEdit(out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "warning: %s does not persist writes in this run (%s); what you save here may be lost\n", path, durability)
 	}
 
-	command := configEditorCommand()
-	editorPath, err := exec.LookPath(command)
+	editor := configEditorCommand()
+	editorPath, err := exec.LookPath(editor.program)
 	if err != nil {
+		// The name here is the PROGRAM half of the setting: `EDITOR="code -w"`
+		// is missing `code`, and quoting the whole value back would report a
+		// program nobody could install and hide the flag that was fine. The
+		// branch on source keeps the sentence true as well: the two variables
+		// are only "unset" when the built-in default is what failed.
+		//
 		// The message carries the path anyway: the user is one command away
 		// from the same result, and a TTY-less run (CI, a pipe, this test
 		// suite) has no way to run a full-screen editor at all.
-		fmt.Fprintf(errOut, "Error: no editor available — $VISUAL and $EDITOR are unset and %q is not on PATH.\n", command)
+		if editor.source == "" {
+			fmt.Fprintf(errOut, "Error: no editor available — $VISUAL and $EDITOR are unset and %q is not on PATH.\n", editor.program)
+		} else {
+			fmt.Fprintf(errOut, "Error: no editor available — $%s names %q, which is not on PATH.\n", editor.source, editor.program)
+		}
 		fmt.Fprintf(errOut, "the file to edit is: %s\n", path)
 		fmt.Fprintf(errOut, "set $EDITOR (or run `late config show` to inspect it without editing), or open that path with the editor of your choice.\n")
 		return 1
@@ -125,7 +203,7 @@ func runConfigEdit(out, errOut io.Writer) int {
 	if createdDir != "" {
 		fmt.Fprintf(out, "created %s (mode 0700) so a first config can be saved there\n", createdDir)
 	}
-	if err := runEditorCommand(editorPath, path); err != nil {
+	if err := runEditorCommand(editorPath, editor.args, path); err != nil {
 		fmt.Fprintf(errOut, "warning: the editor exited with an error (%v); validating the file as it stands\n", err)
 	}
 	return configEditValidate(out, errOut, path)

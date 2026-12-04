@@ -432,21 +432,43 @@ func renderAssessReport(w io.Writer, a compaction.Assessment) error {
 	}
 	b.WriteString("a suggestion only — an assessment never writes; -compaction-setup-apply is what commits a mode.\n")
 
-	// 8. WARNINGS — already deduplicated in first-seen order and normalised to
-	// single lines by the engine, so they are copied out verbatim: one per
-	// line, never re-flowed, because each one cites the doc step that justifies
-	// it and a wrapped citation is a citation nobody follows.
-	b.WriteString("\nWARNINGS\n")
-	if len(a.Warnings) == 0 {
-		b.WriteString("none\n")
-	} else {
-		for _, msg := range a.Warnings {
-			b.WriteString(msg + "\n")
-		}
-	}
+	// 8. WARNINGS — the shared block, so this report and the one the applying
+	// path prints cannot be two different renderings of one assessment.
+	b.WriteString("\n")
+	assessWarningsBlock(&b, a)
 
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// assessWarningsBlock writes the WARNINGS section — the heading and then one
+// line per warning, or the literal "none" — and is the ONLY place that section
+// is spelled. It takes an io.Writer rather than a *strings.Builder because it has
+// two callers that are not the same surface: renderAssessReport appends it to the
+// report it is assembling, and `-compaction-setup-apply` prints it directly after
+// the plan it is about to write.
+//
+// THE APPLY PATH NEEDS IT, and that is not decoration: the caveats are the
+// assessment's, the write is made from the assessment, and until now the applying
+// run printed the plan and the write line and never repeated the WARNINGS block —
+// so on exactly the run where a threshold gets committed, the reader saw none of
+// "the gateway is answering with a constant", "this log is thin", or "the offline
+// scorer is hashing content, not judging relevance". A refusal without its
+// warnings says "blocked" and not why.
+//
+// The warnings are copied out verbatim, one per line and never re-flowed: the
+// engine already deduplicated them in first-seen order and normalised them to
+// single lines (internal/compaction/assess.go), and each one cites the doc step
+// that justifies it — a wrapped citation is a citation nobody follows.
+func assessWarningsBlock(w io.Writer, a compaction.Assessment) {
+	fmt.Fprintln(w, "WARNINGS")
+	if len(a.Warnings) == 0 {
+		fmt.Fprintln(w, "none")
+		return
+	}
+	for _, msg := range a.Warnings {
+		fmt.Fprintln(w, msg)
+	}
 }
 
 // assessTable writes one aligned block and flushes its tabwriter exactly once,
@@ -1444,6 +1466,13 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 		for _, note := range plan.Advisories {
 			fmt.Fprintf(out, "advisory: %s\n", note)
 		}
+		// And the warnings, through the renderer the assess report uses: "your
+		// config already says what the log recommends" is the answer MOST worth
+		// reading next to "there is no shadow log yet" or "compaction-backend
+		// offline scores content hashes", because it is the state a user reaches
+		// by leaving the config alone while the scorer was never measuring.
+		fmt.Fprintln(out)
+		assessWarningsBlock(out, a)
 		return 0
 	}
 
@@ -1453,6 +1482,19 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 	// parseable.
 	if !asJSON {
 		renderSetupPlanBlockWithDestination(out, env, plan, layer, dest)
+		// THE WARNINGS TRAVEL WITH THE WRITE. Everything the assessment had to
+		// say about its own evidence used to stop at the assess report, so the run
+		// that actually committed a threshold — the one a user runs after reading
+		// nothing, and the one a CI job runs — printed a plan and a success line
+		// with no caveat in sight. The block goes here rather than at the end
+		// because it is part of the promise, not of the receipt: it has to be on
+		// screen BEFORE the write, and it is still on screen when the write is
+		// refused. In JSON there is nothing to do: `assessment.warnings` is
+		// already in the document, which is the whole reason the text surfaces
+		// read the assessment rather than remembering it.
+		fmt.Fprintln(out)
+		assessWarningsBlock(out, a)
+		fmt.Fprintln(out)
 	}
 
 	written, backup, err := applySetupPlan(cfg, plan, loadErr, env, useProject)

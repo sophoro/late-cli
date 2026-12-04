@@ -194,7 +194,7 @@ func IsCompactionRole(name string) bool {
 
 // Config represents the application configuration.
 type Config struct {
-	EnabledTools         map[string]bool                `json:"enabled_tools"`
+	EnabledTools         map[string]bool                `json:"enabled_tools,omitempty"`
 	EnabledExternalTools map[string]common.ExternalTool `json:"enabled_external_tools,omitempty"`
 	OpenAIBaseURL        string                         `json:"openai_base_url,omitempty"`
 	OpenAIAPIKey         string                         `json:"openai_api_key,omitempty"`
@@ -1283,6 +1283,15 @@ func writeConfigAtomic(cfg *Config, path string, isDefault bool) error {
 		return err
 	}
 
+	// omitempty is the whole marshalling policy here, and it is why no field of
+	// this struct can write JSON null: a nil map or slice means "the file never
+	// said anything", and `"enabled_tools": null` is a sentence nobody typed
+	// and a reader cannot tell apart from "no tools". The one distinction that
+	// is NOT kept is nil versus an EMPTY map, because the loader already
+	// refuses to make it — LoadConfig fills a nil EnabledTools and an empty one
+	// with the same defaults — so omitting `{}` drops no information a
+	// round-trip could have recovered. A user who means "these tools are off"
+	// names them false, which is a non-empty map and lands in the file.
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err

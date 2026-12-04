@@ -619,11 +619,11 @@ func TestConfigSyncDryRunRowsMatchJSONChanges(t *testing.T) {
 // keep: for keys late declares, one apply takes the destination to the source,
 // and a second preview has nothing left to copy.
 //
-// The fixtures start from what late itself writes — an enabled_tools entry,
-// which Config marshals even when empty because its tag has no omitempty —
-// because a source file lacking it cannot converge onto a file the writer
-// produced, and a test that ignored that would be asserting about a state no
-// real `sync` ever leaves behind.
+// The fixtures start from a populated enabled_tools entry because that is what
+// a real user file looks like and what the one writer marshals: a map with
+// entries in it is written, and one that was never set is left out of the file
+// entirely (internal/config's TestSaveOmitsEnabledToolsThatWasNeverSet pins
+// that half), so neither side of this pair has a key the other cannot reach.
 func TestConfigSyncApplyConvergesForDeclaredKeys(t *testing.T) {
 	syncFixture(t,
 		`{"enabled_tools":{"bash":true},"compaction-mode":"enabled","theme":"gruvbox"}`,

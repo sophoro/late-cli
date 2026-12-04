@@ -275,6 +275,17 @@ type configWhereJSON struct {
 	ProjectInForce bool   `json:"project_in_force"`
 	EditPath       string `json:"edit_path"`
 	EditDurability string `json:"edit_durability"`
+	// LoadedExists answers the question `loaded_path` on its own cannot:
+	// whether the file named there is actually on disk. A fresh home has a
+	// perfectly resolvable path holding nothing, and a consumer that read
+	// loaded_path as "this file is in force" would report a config that does
+	// not exist. It is the same fact `layers` reports in its EXISTS column for
+	// the user row, and it is read from the same LayerInfo — the two verbs
+	// cannot disagree.
+	//
+	// It is LAST rather than next to loaded_path so every field this payload
+	// already had keeps its position in the printed document.
+	LoadedExists bool `json:"loaded_exists"`
 }
 
 // configWherePayload builds the --json payload. `layer` is the layer whose
@@ -301,7 +312,24 @@ func configWherePayload(env configenv.Environment) configWhereJSON {
 		ProjectInForce: project.InForce,
 		EditPath:       edit,
 		EditDurability: string(editDur),
+		LoadedExists:   configLoadedExists(env),
 	}
+}
+
+// configLoadedExists reports whether the file `where` names as loaded exists.
+//
+// It reads the answer out of the layer evidence configenv already gathered —
+// the user layer is the layer whose path IS LoadedPath — rather than stat-ing
+// the path again here, so `where` and the EXISTS column of `layers` are the
+// same measurement and cannot diverge over one file. A run with no config
+// directory has no path to exist, which is false and not a third state: the
+// prose for that case is configWhereNote's, and it outranks this one.
+func configLoadedExists(env configenv.Environment) bool {
+	if env.LoadedPath == "" {
+		return false
+	}
+	user, ok := env.Layer(configenv.LayerUser)
+	return ok && user.Exists
 }
 
 // configLoadedLayer names the layer that supplies the loaded file's settings.
@@ -317,9 +345,16 @@ func configLoadedLayer(env configenv.Environment) configenv.Layer {
 	return configenv.LayerUser
 }
 
-// writeConfigWhere renders the five human lines: what was loaded, the scope of
-// what was loaded, the file to open, the workspace and its project file, and
-// one sentence about the catch that applies right now.
+// writeConfigWhere renders the human report: what was loaded, whether that file
+// is real, the scope of what was loaded, the file to open, the workspace and its
+// project file, and one sentence about the catch that applies right now.
+//
+// The existence line is printed only when the file is MISSING, which is both
+// the one case where the answer is news and the one case where printing
+// `loaded: <path>` alone is a false statement: on a fresh home the path
+// resolves perfectly and nothing is there, so every value late will use is a
+// built-in default. Existing files keep the wording they have always had.
+// Everything else stays one line per fact.
 func writeConfigWhere(w io.Writer, env configenv.Environment) {
 	loaded := env.LoadedPath
 	if loaded == "" {
@@ -331,6 +366,13 @@ func writeConfigWhere(w io.Writer, env configenv.Environment) {
 	}
 	edit, editDur := env.EditThis()
 	fmt.Fprintf(w, "loaded:  %s (%s, %s)\n", loaded, configLoadedLayer(env), env.Durability)
+	if env.LoadedPath != "" && !configLoadedExists(env) {
+		// Named on its own line rather than appended to `loaded:` so the path
+		// stays the thing a script can cut; the command to fix it is part of
+		// the sentence, because "there is no file" without a next step is half
+		// an answer.
+		fmt.Fprint(w, "exists:  no — nothing at that path yet, so late runs on its built-in defaults; create one with: late config edit\n")
+	}
 	fmt.Fprintf(w, "scope:   %s\n", configScopeLine)
 	fmt.Fprintf(w, "edit:    %s (%s)\n", edit, editDur)
 	fmt.Fprintf(w, "workspace: %s   project config: %s\n", env.Workspace, project)
