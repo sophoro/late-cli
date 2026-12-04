@@ -19,6 +19,8 @@ func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 		"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues",
 		"enable-images",
 		"use-tools", "enable-bash", "enable-subagents", "check-compaction",
+		"compaction-setup", "compaction-assess", "compaction-assess-json",
+		"compaction-setup-apply", "compaction-setup-project-config",
 	}
 	for _, name := range bools {
 		def := name == "use-tools" || name == "enable-bash" || name == "enable-subagents"

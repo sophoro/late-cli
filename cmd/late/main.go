@@ -148,6 +148,16 @@ func main() {
 	calibrateMaxLossReq := flag.Float64("calibrate-max-loss", 0.1, "With -calibrate-compaction: largest share (0-1) of used segments the fitted thresholds may still elide. Default 0.1.")
 	calibrateMinUsedReq := flag.Int("calibrate-min-used", 10, "With -calibrate-compaction: fewest used samples a group needs for its own threshold; thinner groups inherit. Default 10.")
 	calibrateCurveReq := flag.Bool("calibrate-curve", false, "With -calibrate-compaction: also print the per-group elided/lost curves behind the fit.")
+	// Compaction setup flow (assess -> plan -> apply, see compaction_plan.go).
+	// The flags are declared now so -h and the CLI surface are honest about
+	// them; the dispatch that consumes them lands immediately before
+	// -check-compaction below, so until then each registration is assigned to
+	// the blank identifier (an unused local would not compile).
+	_ = flag.Bool("compaction-setup", false, "Open the interactive config/compaction menu: judge the shadow log, propose the compaction settings for the resolved backend, confirm, then write them. Needs a terminal; the TUI does not start.")
+	_ = flag.Bool("compaction-assess", false, "Judge the default shadow log and print the recommendation — the suggested mode and thresholds, why, and the plan that would be written — then exit. Read-only; the TUI does not start.")
+	_ = flag.Bool("compaction-assess-json", false, "With -compaction-assess: print the same report as machine-readable JSON (schema_version 1) instead of the text table. A format, not a mode. Read-only; the TUI does not start.")
+	_ = flag.Bool("compaction-setup-apply", false, "Non-interactive: build the compaction setup plan from the same evidence and write it to config.json, overriding the keys it proposes, printing what changed, then exit. The write is REFUSED — and nothing at all is written — when the destination cannot persist it (a read-only mount or a container copy). The TUI does not start.")
+	_ = flag.Bool("compaction-setup-project-config", false, "With -compaction-setup-apply or -compaction-setup: write the plan to the PROJECT config layer instead of the user layer — it selects the write destination, it does not change the plan. The write is REFUSED when that layer cannot persist it (a read-only mount or a container copy). The TUI does not start.")
 	checkCompactionReq := flag.Bool("check-compaction", false, "Run the compaction preflight against the resolved System One backend — real requests checking (1) decisions answers and parse, (2) the gate relocates something from a real tool output, (3) a pointer expands back byte for byte — print the per-stage report and exit (0 pass, 1 fail; the TUI does not start). Pairs with -compaction-mode. With config.json compaction-backend \"offline\" the same three stages run against the deterministic local scripted scorer: no key, no network.")
 	maxAsyncSubagentsReq := flag.Int("max-async-subagents", 0, "Maximum number of concurrent subagents (default: 1, or from config)")
 
