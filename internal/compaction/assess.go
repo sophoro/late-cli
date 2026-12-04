@@ -14,9 +14,10 @@ package compaction
 //     the `false-negative rate` are ALWAYS 0 (nothing was relocated), so a
 //     0.0% reading is not evidence that a high threshold is lossless;
 //   - Step 3.3: flat 0.5 scores mean the gateway runs `--mode static` (a
-//     constant — a wiring check, not a measurement); scores clamped to
-//     0.05/0.95 mean the server returns no usable top_logprobs (restart it
-//     with `--mode json`);
+//     constant — a wiring check, not a measurement); scores piled at the ENDS
+//     of the range — the documented 0.05/0.95 pair, or 0.0/1.0 for a scorer
+//     that saturates instead of clamping — mean the server returns no usable
+//     top_logprobs (restart it with `--mode json`);
 //   - Step 3.2: only tool results over 4000 bytes AND at least 400 tokens are
 //     ever scored, so an empty log usually means "nothing big enough ran";
 //   - Step 4.4/5: calibration fits against expand/hit outcomes, which only
@@ -105,8 +106,11 @@ type ScoreSpread struct {
 	// FlatHalf is true when >= 90% of samples equal 0.5 exactly: the gateway
 	// is answering with a constant (Step 3.3 "Flat 0.5").
 	FlatHalf bool `json:"flat_half"`
-	// Clamped is true when >= 90% of samples equal 0.05 or 0.95 exactly: the
-	// no-logprobs clamp (Step 3.3 "Strictly 0.05 and 0.95").
+	// Clamped is true when >= 90% of samples sit at one END of the score range
+	// with nothing graded between them: the no-logprobs clamp (Step 3.3
+	// "Strictly 0.05 and 0.95"), in whichever way a given scorer fails to
+	// emit graded probabilities — the gateway parks at 0.05/0.95, a saturating
+	// logprob parks at 0.0/1.0. See spreadOf for the share rule.
 	Clamped bool `json:"clamped"`
 	// Degenerate is true from 10 samples up when Max-Min < 0.01: the scorer
 	// returns one number, so no threshold can separate essential from noise.
@@ -235,14 +239,27 @@ const (
 	modeEnabled = "enabled"
 )
 
-// The scorer signatures of Step 3.3. Exact float equality is intended: the
-// gateway emits the literal 0.5 in `--mode static` and the literal
-// 0.05/0.95 pair for its no-logprobs clamp, and encoding/json parses a decimal
-// to the nearest float64 — the same value as these literals.
+// The scorer signatures of Step 3.3. Exact float equality is intended for the
+// values a server PRINTS: the gateway emits the literal 0.5 in `--mode static`
+// and the literal 0.05/0.95 pair for its no-logprobs clamp, and encoding/json
+// parses a decimal to the nearest float64 — the same value as these literals.
+// The ends of the range are matched through an epsilon instead, because a
+// scorer gets to 0.0 and 1.0 by ARITHMETIC (a logprob difference that
+// saturates sigmoid, a probability rounded to the nearest representable
+// float), not by emitting a constant.
 const (
 	scoreFlatHalf  = 0.5
 	scoreClampLow  = 0.05
 	scoreClampHigh = 0.95
+	// scoreRangeLow / scoreRangeHigh are the ends of the score range, and
+	// scoreEndpointEpsilon says how near one counts as AT one: tight enough
+	// that a genuine graded score never counts (the docs' own example of a
+	// calibrated scorer is 0.02 for filler — three orders of magnitude clear
+	// of the wall), loose enough to catch 0.0, 1.0 and the ~1e-9 a saturating
+	// logprob leaves behind them.
+	scoreRangeLow        = 0.0
+	scoreRangeHigh       = 1.0
+	scoreEndpointEpsilon = 1e-9
 	// spreadSignatureShare is "always 0.05/0.95" / "flat 0.5" in numbers: a
 	// signature is what the log is doing when at least this share of samples
 	// carries it. Below it the spread is a real spread with odd values.
@@ -269,8 +286,11 @@ const (
 	warnThinLog = "shadow log has only %d admit decisions — below the %d needed to pick a threshold (Step 3.4 asks for at least a few dozen admit lines, ideally across multiple tools): keep working in shadow mode and re-assess"
 	// warnFlatHalfScores is Step 3.3's "Flat 0.5" reading.
 	warnFlatHalfScores = "score spread is flat at 0.5 — the gateway is running --mode static, which answers with a constant: this is a wiring check only and says nothing about relevance (Step 3.3)"
-	// warnClampedScores is Step 3.3's "Strictly 0.05 and 0.95" reading.
-	warnClampedScores = "scores are clamped to 0.05/0.95 — the server returns no usable top_logprobs, so every score is the no-logprobs fallback: enable logprobs on the chat server or restart jev-gateway with --mode json (Step 3.3)"
+	// warnClampedScores is Step 3.3's "Strictly 0.05 and 0.95" reading, worded
+	// for what the signature actually is — mass pinned at the ENDS of the
+	// range — so it stays true for the gateway's 0.05/0.95 pair AND for a
+	// scorer that saturates at 0.0/1.0 instead.
+	warnClampedScores = "scores are clamped to the ends of the score range (0.05/0.95, or 0.0/1.0) — the server returns no usable top_logprobs, so every score is the no-logprobs fallback: enable logprobs on the chat server or restart jev-gateway with --mode json (Step 3.3)"
 	// warnDegenerateSpread is the third way a scorer fails to measure: %v =
 	// max-min, %d = samples.
 	warnDegenerateSpread = "score spread is degenerate: max-min = %v over %d samples (under 0.01) — the scorer does not separate essential from noise, so no threshold chosen from these scores can be trusted (Step 3.3)"
@@ -549,6 +569,26 @@ func logExists(path string) (bool, error) {
 	return true, nil
 }
 
+// atScoreEndpoint reports whether one sample score sits at one END of the
+// [0,1] range — the evidence that the scorer did not measure a probability for
+// this segment. Both walls count, plus the documented pair: the gateway's
+// no-logprobs clamp parks its verdicts on 0.05/0.95 (printed literals, so exact
+// equality is right — see the const block above), while a scorer that computes
+// sigmoid(lpYes-lpNo) with no logprobs behind it parks on the walls themselves,
+// at 0.0 / 1.0 or on whatever a float64 underflow leaves a hair inside them.
+func atScoreEndpoint(v float64) bool {
+	switch {
+	case v <= scoreRangeLow+scoreEndpointEpsilon:
+		return true
+	case v >= scoreRangeHigh-scoreEndpointEpsilon:
+		return true
+	case v == scoreClampLow || v == scoreClampHigh:
+		return true
+	default:
+		return false
+	}
+}
+
 // spreadOf summarises the sample scores and raises the three Step 3.3
 // signatures. Safe on a nil slice (a zero spread: no samples, no signature).
 func spreadOf(samples []UsageSample) ScoreSpread {
@@ -557,11 +597,11 @@ func spreadOf(samples []UsageSample) ScoreSpread {
 		return sp
 	}
 	var (
-		sum     float64
-		lo      = math.Inf(1)
-		hi      = math.Inf(-1)
-		flat    int
-		clamped int
+		sum      float64
+		lo       = math.Inf(1)
+		hi       = math.Inf(-1)
+		flat     int
+		endpoint int
 	)
 	for _, s := range samples {
 		if s.Score < lo {
@@ -574,15 +614,32 @@ func spreadOf(samples []UsageSample) ScoreSpread {
 		if s.Score == scoreFlatHalf {
 			flat++
 		}
-		if s.Score == scoreClampLow || s.Score == scoreClampHigh {
-			clamped++
+		if atScoreEndpoint(s.Score) {
+			endpoint++
 		}
 	}
 	sp.Min, sp.Max = lo, hi
 	sp.Mean = sum / float64(len(samples))
 	share := func(n int) float64 { return float64(n) / float64(len(samples)) }
 	sp.FlatHalf = share(flat) >= spreadSignatureShare
-	sp.Clamped = share(clamped) >= spreadSignatureShare
+	// Endpoint saturation, and why the MASS rule is the whole test rather than
+	// a list of magic values: a scorer that really does emit probabilities can
+	// legitimately be bimodal — a spike near 0 for pure filler, a spike near 1
+	// for pure signal — but confidence varies from segment to segment, so such
+	// a log always keeps a TAIL of graded scores between the spikes. Mass pinned
+	// AT the walls with no tail is the failure: the scores are pinned, not
+	// measured. Requiring at least spreadSignatureShare of the samples to sit
+	// at an end says exactly that (a tail of 10% or more is graded evidence and
+	// stays clear), and it recognises the gateway's documented 0.05/0.95 pair
+	// as one way to be pinned rather than as the definition of it.
+	//
+	// FlatHalf and Clamped are therefore mutually exclusive by construction —
+	// 0.5 is no score's endpoint, so >= 90% flat leaves <= 10% for the walls —
+	// and a log can never report both. A log that is endpoint-saturated AND
+	// degenerate (all scores on one wall) does carry both warnings, which is
+	// consistent: one pinned number, reported once as "pinned" and once as
+	// "one number".
+	sp.Clamped = share(endpoint) >= spreadSignatureShare
 	sp.Degenerate = sp.Samples >= spreadDegenerateSamples && sp.Max-sp.Min < spreadDegenerateRange
 	return sp
 }

@@ -682,6 +682,191 @@ func TestAssessScorerSignatures(t *testing.T) {
 	}
 }
 
+// TestAssessEndpointSaturationIsClamped is the clamp signature read for what it
+// IS — score mass pinned at the ENDS of the range because the scorer emitted no
+// probability to measure — rather than for one gateway's two constants. Every
+// shape below is two spikes at the walls with nothing graded between them, so
+// every one is exactly as uninformative as the documented 0.05/0.95 pair and
+// must raise that same warning, and refuse the step to enabled.
+func TestAssessEndpointSaturationIsClamped(t *testing.T) {
+	// The reported repro: ~40 admits pinned at exactly 0.0 and 1.0, plus two
+	// mid scores so the shape is "two spikes at the walls, nothing between".
+	pinned := append(append(assessGroup("", "", 0.0, 20, 0), assessGroup("", "", 1.0, 18, 0)...), assessGroup("", "", 0.50, 2, 0)...)
+	// A scorer that saturates by arithmetic (a logprob difference big enough to
+	// drive sigmoid to the wall) lands a hair INSIDE 0/1 rather than on the
+	// literal: the epsilon in atScoreEndpoint is what recognises it.
+	saturated := append(append(assessGroup("", "", 1e-9, 20, 0), assessGroup("", "", 1-1e-12, 18, 0)...), assessGroup("", "", 0.50, 2, 0)...)
+	// And the pair the docs document (Step 3.3 "Strictly 0.05 and 0.95") is the
+	// same signature — TestAssessScorerSignatures pins its wording; this row
+	// says the two shapes are judged alike.
+	documented := append(append(assessGroup("", "", 0.05, 20, 0), assessGroup("", "", 0.95, 18, 0)...), assessGroup("", "", 0.50, 2, 0)...)
+	for _, tc := range []struct {
+		name string
+		recs []assessRec
+	}{
+		{"40 admits pinned at 0.0 and 1.0", pinned},
+		{"a saturating scorer a hair inside the walls", saturated},
+		{"the documented 0.05/0.95 pair", documented},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := mustAssess(t, assessWriteLog(t, tc.recs), BackendGateway, "shadow")
+			if !a.Spread.Clamped {
+				t.Errorf("Spread.Clamped = false, want true (%+v)", a.Spread)
+			}
+			// Only the walls are pinned, so this is not the static-mode reading;
+			// and it spans the whole range, so it is not the one-number one.
+			if a.Spread.FlatHalf || a.Spread.Degenerate {
+				t.Errorf("Spread.FlatHalf/Degenerate = %v/%v, want false/false (%+v)",
+					a.Spread.FlatHalf, a.Spread.Degenerate, a.Spread)
+			}
+			assessHasWarning(t, a, warnClampedScores)
+			assessWarningWith(t, a, "--mode json")
+			assessNoWarning(t, a, "--mode static")
+			// Rule 9: the clamp refuses the step to enabled and says why, even
+			// though there are plenty of decisions.
+			if a.Sufficiency != VerdictReady {
+				t.Errorf("Sufficiency = %q, want %q (40 decisions is data; the SCORER is the blocker)", a.Sufficiency, VerdictReady)
+			}
+			if a.SuggestedMode != "" {
+				t.Errorf("SuggestedMode = %q, want \"\": an endpoint-saturated log must never be enabled on", a.SuggestedMode)
+			}
+			assessHasWarning(t, a, warnEnableRefused)
+			assessWellFormedWarnings(t, a)
+		})
+	}
+
+	// One wall only: every score on 1.0 is BOTH pinned and a single number, and
+	// the two reports have to stay consistent instead of contradicting each
+	// other — it is the clamp that is pinned, never the static 0.5.
+	t.Run("one wall is clamped and degenerate, never flat-half", func(t *testing.T) {
+		a := mustAssess(t, assessWriteLog(t, assessGroup("", "", 1.0, 40, 0)), BackendGateway, "shadow")
+		if !a.Spread.Clamped || !a.Spread.Degenerate || a.Spread.FlatHalf {
+			t.Errorf("Spread flags = clamped:%v degenerate:%v flat:%v, want true/true/false (%+v)",
+				a.Spread.Clamped, a.Spread.Degenerate, a.Spread.FlatHalf, a.Spread)
+		}
+		assessHasWarning(t, a, warnClampedScores)
+		assessHasWarning(t, a, fmt.Sprintf(warnDegenerateSpread, a.Spread.Max-a.Spread.Min, a.Spread.Samples))
+		assessNoWarning(t, a, "--mode static")
+		if a.Sufficiency != VerdictBlocked {
+			t.Errorf("Sufficiency = %q, want %q (degenerate still blocks outright)", a.Sufficiency, VerdictBlocked)
+		}
+		if a.SuggestedMode != "" {
+			t.Errorf("SuggestedMode = %q, want \"\"", a.SuggestedMode)
+		}
+		assessWellFormedWarnings(t, a)
+	})
+}
+
+// TestAssessEndpointEvidenceIsTheEndsNotTheMiddle pins atScoreEndpoint directly:
+// the epsilon covers the walls and the ~nothing a saturating logprob leaves next
+// to them, the documented pair still counts, and a score that merely happens to
+// be confident does not — 0.02 is the docs' own example of a CALIBRATED answer
+// about worthless filler, and it must never read as evidence of a clamp.
+func TestAssessEndpointEvidenceIsTheEndsNotTheMiddle(t *testing.T) {
+	for _, tc := range []struct {
+		score float64
+		want  bool
+	}{
+		{0.0, true},  // the wall
+		{1e-9, true}, // underflow a hair inside it
+		{1 - 1e-12, true},
+		{1.0, true},
+		{scoreClampLow, true},  // the documented jev-gateway pair
+		{scoreClampHigh, true}, // …
+		{0.02, false},          // a graded score, however low
+		{0.0499, false},        // just off the documented value is not the documented value
+		{0.0501, false},
+		{0.5, false},
+		{0.9501, false},
+		{0.98, false}, // a graded score, however high
+		{math.NaN(), false},
+	} {
+		if got := atScoreEndpoint(tc.score); got != tc.want {
+			t.Errorf("atScoreEndpoint(%v) = %v, want %v", tc.score, got, tc.want)
+		}
+	}
+}
+
+// TestAssessGradedBimodalScoresAreNotClamped is the false positive the fix must
+// not introduce: a scorer that really does emit probabilities can be confident —
+// mass near 0 for pure filler, mass near 1 for pure signal — while confidence
+// still varies from segment to segment, which leaves a GRADED TAIL between the
+// spikes. That tail is the evidence the scores are measurements, so the same two
+// clusters with ~25% of the mass spread across the range must read clear on all
+// three signatures, and must be allowed to advance to enabled.
+func TestAssessGradedBimodalScoresAreNotClamped(t *testing.T) {
+	var recs []assessRec
+	recs = append(recs, assessGroup("", "", 0.0, 18, 0)...) // the filler spike, ON the wall
+	recs = append(recs, assessGroup("", "", 1.0, 18, 0)...) // the signal spike, ON the wall
+	for _, sc := range []float64{0.08, 0.15, 0.22, 0.30, 0.38, 0.45, 0.55, 0.62, 0.70, 0.78, 0.85, 0.92} {
+		recs = append(recs, assessGroup("", "", sc, 1, 0)...) // the tail: 12 of 48, graded
+	}
+	a := mustAssess(t, assessWriteLog(t, recs), BackendGateway, "shadow")
+	if a.Spread.Samples != 48 {
+		t.Fatalf("Spread.Samples = %d, want 48 (36 on the walls, 12 graded between)", a.Spread.Samples)
+	}
+	// 36/48 = 75% endpoint mass: a real bimodal scorer, not the 90%+ of a log
+	// with nothing between the spikes.
+	if a.Spread.Clamped {
+		t.Errorf("Spread.Clamped = true, want false: bimodal WITH a graded tail is a measurement (%+v)", a.Spread)
+	}
+	if a.Spread.FlatHalf || a.Spread.Degenerate {
+		t.Errorf("Spread.FlatHalf/Degenerate = %v/%v, want false/false (%+v)",
+			a.Spread.FlatHalf, a.Spread.Degenerate, a.Spread)
+	}
+	assessNoWarning(t, a, "no usable top_logprobs")
+	assessNoWarning(t, a, "not suggesting \"enabled\"")
+	if a.Sufficiency != VerdictReady {
+		t.Errorf("Sufficiency = %q, want %q", a.Sufficiency, VerdictReady)
+	}
+	// The point of not crying clamp: this is the log the rollout SHOULD be able
+	// to step forward on.
+	if a.SuggestedMode != modeEnabled {
+		t.Errorf("SuggestedMode = %q, want %q (graded evidence, a resolved backend — nothing blocks enabling) warnings %#v",
+			a.SuggestedMode, modeEnabled, a.Warnings)
+	}
+	assessWellFormedWarnings(t, a)
+}
+
+// TestAssessHealthyAndFlatLogsKeepTheirOwnSignature pins the two shapes the
+// endpoint rule must leave alone: an ordinary graded spread is clear on all
+// three signals (so the rule above is not "everything is clamped"), and a flat
+// 0.5 log stays the --mode static / one-number reading rather than moving into
+// the clamp bucket — the signatures stay three distinct diagnoses.
+func TestAssessHealthyAndFlatLogsKeepTheirOwnSignature(t *testing.T) {
+	t.Run("a graded spread is clear", func(t *testing.T) {
+		a := mustAssess(t, assessWriteLog(t, assessSpreadRecs(40)), BackendGateway, "shadow")
+		if a.Spread.Clamped || a.Spread.FlatHalf || a.Spread.Degenerate {
+			t.Errorf("Spread = %+v, want 40 samples and no signature", a.Spread)
+		}
+		assessNoWarning(t, a, "no usable top_logprobs")
+		if a.SuggestedMode != modeEnabled {
+			t.Errorf("SuggestedMode = %q, want %q", a.SuggestedMode, modeEnabled)
+		}
+		assessWellFormedWarnings(t, a)
+	})
+
+	t.Run("flat 0.5 is flat-half and degenerate, not clamped", func(t *testing.T) {
+		a := mustAssess(t, assessWriteLog(t, assessGroup("", "", 0.5, 40, 0)), BackendGateway, "shadow")
+		if a.Spread.Clamped {
+			t.Errorf("Spread.Clamped = true, want false: 0.5 is not an endpoint (%+v)", a.Spread)
+		}
+		if !a.Spread.FlatHalf || !a.Spread.Degenerate {
+			t.Errorf("Spread.FlatHalf/Degenerate = %v/%v, want true/true (%+v)",
+				a.Spread.FlatHalf, a.Spread.Degenerate, a.Spread)
+		}
+		assessHasWarning(t, a, warnFlatHalfScores)
+		assessWarningWith(t, a, "--mode static")
+		assessHasWarning(t, a, fmt.Sprintf(warnDegenerateSpread, a.Spread.Max-a.Spread.Min, a.Spread.Samples))
+		assessNoWarning(t, a, "no usable top_logprobs")
+		if a.SuggestedMode != "" {
+			t.Errorf("SuggestedMode = %q, want \"\"", a.SuggestedMode)
+		}
+		assessHasWarning(t, a, warnEnableRefused)
+		assessWellFormedWarnings(t, a)
+	})
+}
+
 // TestAssessBandChoiceHostedVsLocal is Step 3.4's two bands on the SAME
 // candidate table: hosted System One relocates ~25-45% at the 0.35 reference,
 // a local jev-gateway row lands in 20-35% — so the same log must produce
