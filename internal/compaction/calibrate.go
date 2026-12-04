@@ -240,37 +240,15 @@ func LoadUsageSamples(path string) ([]UsageSample, error) {
 // so pointer expansions and recall hits attribute exactly). Decision lines
 // written before Source/SegKind existed contribute under an empty source and
 // kind — they still calibrate the global default.
+//
+// It is one read plus SamplesFromEntries; a caller holding a ShadowSnapshot
+// calls SamplesFromEntries directly instead of reading the log again.
 func (l *ShadowLog) UsageSamples() ([]UsageSample, error) {
 	entries, _, err := l.readEntries()
 	if err != nil {
 		return nil, err
 	}
-	used := map[string]bool{}
-	for _, e := range entries {
-		if (e.Type == EntryTypeExpand || e.Type == EntryTypeHit) && e.ItemID != "" {
-			used[e.ItemID] = true
-		}
-	}
-	var samples []UsageSample
-	for _, e := range entries {
-		if e.Type != "" && e.Type != EntryTypeDecision {
-			continue
-		}
-		if e.Kind != "" && e.Kind != DecisionKindAdmit {
-			continue // retrieve decisions are a different question
-		}
-		if e.SegmentID == "" || e.Action != "" {
-			continue
-		}
-		samples = append(samples, UsageSample{
-			Source: e.Source,
-			Kind:   e.SegKind,
-			Score:  e.Score,
-			Tokens: e.Tokens,
-			Used:   used[e.SegmentID],
-		})
-	}
-	return samples, nil
+	return SamplesFromEntries(entries), nil
 }
 
 // RenderCurve is the per-group diagnostic (reference render()): segment and

@@ -24,6 +24,7 @@ import (
 	"late/internal/client"
 	"late/internal/compaction"
 	appconfig "late/internal/config"
+	"late/internal/configenv"
 	"late/internal/mcp"
 	"late/internal/pathutil"
 	"late/internal/plugin"
@@ -277,15 +278,33 @@ func main() {
 		}
 	}
 
+	// `late config` inspects the configuration layers itself, so it dispatches
+	// BEFORE LoadConfig below: LoadConfig CREATES a default config.json when
+	// the file is missing (internal/config/config.go:455-475), and an
+	// inspector that only wants to know which file is in force must never
+	// materialise one. The same placement is what lets `late config path` work
+	// on a machine that has no config yet, with nothing to load and no TUI to
+	// start.
+	if flag.NArg() > 0 && flag.Arg(0) == "config" {
+		os.Exit(handleConfigCommand(flag.Args()[1:], os.Stdout, os.Stderr))
+	}
+
 	// Load App configuration. A load error means the run proceeds with
 	// degraded defaults (LoadConfig already wraps the error with the exact
 	// config path); keep the message so the TUI status bar can surface it
 	// before backend discovery reports.
 	appConfig, err := appconfig.LoadConfig()
-	configLoadWarning := initialBootstrapStatus(err)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: Failed to load app config: %v\n", err)
 	}
+	// configEnv is detected exactly once here, next to LoadConfig, and passed
+	// down by value: Detect measures writability with a real probe file, so it
+	// must never run inside the TUI package, inside Update/View, or on any
+	// other path that can be taken per frame. The answer cannot change during
+	// a run, and the read-only diagnostics above (-replay-shadow,
+	// -calibrate-compaction) exit before this line and stay silent.
+	configEnv := configenv.Detect()
+	configLoadWarning := initialBootstrapStatus(err, configEnv)
 	maxAsyncSubagents := appconfig.ResolveMaxAsyncSubagents(appConfig, *maxAsyncSubagentsReq)
 	// spawn_subagents replaces spawn_subagent when more than one subagent may run at once.
 	batchSpawnEnabled := *enableSubagentsReq && maxAsyncSubagents > 1 &&
@@ -1266,10 +1285,15 @@ func main() {
 		pOpts = append(pOpts, tea.WithWindowSize(w, h))
 	}
 
-	// A degraded app config surfaces as the initial status-bar text so the
-	// user sees it on the first paint; the async BootstrapStatusMsg traffic
-	// below replaces it as soon as backend discovery reports. "Starting..."
-	// only applies to a clean config load.
+	// The initial status-bar text is either a warning about this run's config
+	// (a load error, or a provenance note for a config the user cannot durably
+	// write) or "" when nothing is wrong. It has to be on the model before the
+	// program starts so the first paint says something true; the async
+	// BootstrapStatusMsg traffic below replaces it as soon as backend discovery
+	// reports. The "Starting..." placeholder lives HERE, not inside
+	// initialBootstrapStatus: the same configLoadWarning value is passed to
+	// runBootstrap and on to finalBootstrapStatus, which raises a 10-second
+	// warning toast for any non-empty text it is given.
 	if configLoadWarning != "" {
 		model.BootstrapStatus = configLoadWarning
 	} else {
@@ -1988,13 +2012,77 @@ func deriveEffectiveSessionID(historyPath string) string {
 	return id
 }
 
-// initialBootstrapStatus decides what the TUI status bar shows before the
-// async backend-discovery messages arrive. A failed app-config load returns
-// the "config error: ..." warning (the error already names the exact config
-// path); a clean load returns "" so the caller falls back to "Starting...".
-func initialBootstrapStatus(loadErr error) string {
+// initialBootstrapStatus returns the WARNING-OR-ERROR text about this run's
+// configuration, or "" when there is nothing to warn about. A failed app-config
+// load returns the "config error: ..." warning (the error already names the
+// exact config path) and outranks the provenance cases below it. With a clean
+// load it reports a one-line provenance warning ONLY for the surprising
+// environments — a config that is a container copy (the write succeeds and
+// --rm discards it), one mounted read-only (every save fails), or a workspace
+// project file that shadows the user config this run — because those are
+// exactly the cases where /model, /infobar and /themes appear to work and the
+// setting is then silently lost or never read again. The durable answer is
+// `late config where` and the in-TUI /config view, which the user consults on
+// purpose.
+//
+// The result has TWO consumers, which is why a healthy setup must yield "":
+// main() paints it as the initial status-bar text before the program starts,
+// and it is also handed to finalBootstrapStatus, which treats ANY non-empty
+// text as a problem and raises a 10-second warning toast with it (prefixing it
+// onto the logit-bias toast when one is queued). A provenance line therefore
+// appears immediately at startup AND is repeated as a warning toast once
+// discovery finishes — which is the intent for a real warning and would be
+// noise for anything else. The "Starting..." placeholder belongs to the caller:
+// only main() can tell "no warning" apart from "no text", and it must not
+// smuggle the placeholder into a value finalBootstrapStatus reads as a problem.
+func initialBootstrapStatus(loadErr error, env configenv.Environment) string {
 	if loadErr != nil {
 		return fmt.Sprintf("config error: %v", loadErr)
+	}
+	switch {
+	case env.Durability == configenv.EphemeralCopy:
+		// Name where the edit belongs: the project file, when it exists or its
+		// directory can take one; otherwise there is nothing to write in here.
+		if project, ok := env.Layer(configenv.LayerProject); ok && (env.ProjectExists || project.Writable) {
+			return "config is a container copy — edits are discarded when this run ends; write " + env.ProjectPath
+		}
+		return "config is a container copy — edits are discarded when this run ends; edit it on the host"
+	case env.Durability == configenv.ReadOnlyMount:
+		msg := "config is read-only here — settings changed in this session will not persist"
+		if detail := inForceConfigClause(env); detail != "" {
+			return msg + "; " + detail
+		}
+		return msg
+	case env.ProjectShadowing:
+		userConf := env.LoadedPath
+		if userConf == "" {
+			userConf = "~/.config/late/config.json"
+		}
+		return fmt.Sprintf("config comes from %s; %s is not used in this run", env.ProjectPath, userConf)
+	default:
+		// DurableHome with nothing shadowed: NO warning. Returning any
+		// placeholder here would surface as a spurious "⚠ ..." toast at the end
+		// of backend discovery (see finalBootstrapStatus).
+		return ""
+	}
+}
+
+// inForceConfigClause returns the mechanism half of the explanation configenv
+// wrote for the layer actually in force (container before user). configenv's
+// explanations read "mechanism; consequence" or "mechanism, so consequence", and
+// the provenance line already carries the consequence, so only the leading
+// clause is quoted: the status bar paints one line and must not spend it on two
+// sentences. Returns "" when no in-force layer explained itself.
+func inForceConfigClause(env configenv.Environment) string {
+	for _, layer := range []configenv.Layer{configenv.LayerContainer, configenv.LayerUser} {
+		li, ok := env.Layer(layer)
+		if !ok || !li.InForce || li.Explain == "" {
+			continue
+		}
+		if i := strings.IndexAny(li.Explain, ";,"); i > 0 {
+			return li.Explain[:i]
+		}
+		return li.Explain
 	}
 	return ""
 }

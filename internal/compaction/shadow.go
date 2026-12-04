@@ -238,8 +238,10 @@ func NewShadowLogAt(path string) (*ShadowLog, error) {
 // p.shadow.Path()), where shadow logging may be disabled and the handle nil.
 // A guard here must not depend on the caller remembering to add one.
 // The heavy accessors (Stats, Replay, ReplayTable, FalseNegativeRate,
-// UsageSamples) stay non-nil-safe: they re-read the log and must never be
-// called from a render path at all.
+// UsageSamples, Snapshot) stay non-nil-safe: they re-read the log and must
+// never be called from a render path at all. A caller that needs several
+// numbers from one log reads it ONCE — Snapshot — and answers the rest of
+// its questions from the pure *FromEntries helpers.
 func (l *ShadowLog) Path() string {
 	if l == nil {
 		return ""
@@ -399,6 +401,32 @@ func (l *ShadowLog) readEntries() ([]ShadowEntry, int, error) {
 	return entries, malformed, nil
 }
 
+// ShadowSnapshot is the whole shadow log read ONCE. Entries are in file
+// order; Malformed counts lines that could not be JSON-decoded (today only
+// Replay reports that number, which is why the snapshot carries it).
+type ShadowSnapshot struct {
+	Entries   []ShadowEntry `json:"entries,omitempty"`
+	Malformed int           `json:"malformed"`
+}
+
+// Snapshot reads the log exactly once. A missing file is NOT an error: it is
+// an empty snapshot, because "nothing scored yet" is the normal state of a
+// fresh install and every caller has to answer that question anyway.
+//
+// It is the read side's only file pass: every accessor below is
+// readEntries+helper, and an assessment that wants the decisions, the usage
+// samples, a candidate table, the stats and the malformed count takes ONE
+// Snapshot and then calls the *FromEntries helpers on it instead of decoding
+// the file five times. Like the accessors it is NOT nil-safe — it reads the
+// log under the log mutex and must never run on a render path.
+func (l *ShadowLog) Snapshot() (ShadowSnapshot, error) {
+	entries, malformed, err := l.readEntries()
+	if err != nil {
+		return ShadowSnapshot{}, err
+	}
+	return ShadowSnapshot{Entries: entries, Malformed: malformed}, nil
+}
+
 // Replay reads the whole log and reports what WOULD be elided at threshold:
 // every decision whose score is strictly below threshold counts as elided.
 // History-run summaries, tripwire records, and outcome lines are not
@@ -463,11 +491,20 @@ type Stats struct {
 // Stats reads the whole log and counts decisions and outcomes. Outcome
 // entries (Type "expand"/"hit") never count as decisions, and outcome item
 // ids are counted distinct — one record expanded five times is one expand.
+// The counting itself is StatsFromEntries, for callers holding a Snapshot.
 func (l *ShadowLog) Stats() (Stats, error) {
 	entries, _, err := l.readEntries()
 	if err != nil {
 		return Stats{}, err
 	}
+	return StatsFromEntries(entries), nil
+}
+
+// StatsFromEntries is Stats' counting pass over entries the caller already
+// holds — so an assessment that took one Snapshot does not re-read the file
+// per question. Same counting as Stats, and safe on a nil slice (a zero
+// Stats).
+func StatsFromEntries(entries []ShadowEntry) Stats {
 	var st Stats
 	expanded := make(map[string]bool)
 	hit := make(map[string]bool)
@@ -478,7 +515,7 @@ func (l *ShadowLog) Stats() (Stats, error) {
 			// relevance score with injected/skipped actions — they are
 			// tracked through the raw log, not through the elide counters.
 			st.Decisions++
-			if e.Threshold > 0 && e.Score < e.Threshold {
+			if elidedAtOwnThreshold(e) {
 				st.ElidedDecisions++
 			}
 		case e.Type == EntryTypeExpand && e.ItemID != "":
@@ -489,7 +526,7 @@ func (l *ShadowLog) Stats() (Stats, error) {
 	}
 	st.Expands = len(expanded)
 	st.Hits = len(hit)
-	return st, nil
+	return st
 }
 
 // ShadowTally is the O(1) view of what has been appended to a shadow log
@@ -514,9 +551,10 @@ type ShadowTally struct {
 
 // SessionTally returns the session-scoped tally. It never reads the log file:
 // the counters are maintained by Append, so this is safe to call from a UI
-// render path (unlike Stats, Replay, FalseNegativeRate, ReplayTable and
-// UsageSamples, each of which re-reads and JSON-decodes the WHOLE log while
-// holding the log mutex, and must never be called from a render path).
+// render path (unlike Stats, Replay, FalseNegativeRate, ReplayTable,
+// UsageSamples and Snapshot, each of which re-reads and JSON-decodes the WHOLE
+// log while holding the log mutex, and must never be called from a render
+// path).
 //
 // It counts only what THIS process appended through THIS handle — since
 // launch. A log with pre-existing content reports a zero tally until new
@@ -547,11 +585,20 @@ func (l *ShadowLog) SessionTally() ShadowTally {
 // line); the denominator counts the DISTINCT segment ids elided at their own
 // recorded threshold. 0 when nothing was elided — an empty ledger is not an
 // error. Legacy entries without a recorded threshold never count as elided.
+// The pass itself is FalseNegativeRateFromEntries, for callers holding a
+// Snapshot.
 func (l *ShadowLog) FalseNegativeRate() (float64, error) {
 	entries, _, err := l.readEntries()
 	if err != nil {
 		return 0, err
 	}
+	return FalseNegativeRateFromEntries(entries), nil
+}
+
+// FalseNegativeRateFromEntries is FalseNegativeRate's ledger pass over
+// entries the caller already holds — same numerator and denominator, safe on
+// a nil slice (a 0 rate: nothing elided, nothing missed).
+func FalseNegativeRateFromEntries(entries []ShadowEntry) float64 {
 	elided := make(map[string]bool)
 	for _, e := range entries {
 		if e.isElideDecision() && e.SegmentID != "" && elidedAtOwnThreshold(e) {
@@ -559,10 +606,10 @@ func (l *ShadowLog) FalseNegativeRate() (float64, error) {
 		}
 	}
 	if len(elided) == 0 {
-		return 0, nil
+		return 0
 	}
 	missed := stillMissedIDs(entries, elidedAtOwnThreshold)
-	return float64(len(missed)) / float64(len(elided)), nil
+	return float64(len(missed)) / float64(len(elided))
 }
 
 // elidedAtOwnThreshold is the elision predicate on a decision entry's own
@@ -628,12 +675,21 @@ type ReplayRow struct {
 // returning one row per threshold sorted ascending. Each entry is re-decided
 // from its own recorded score against the GIVEN threshold — the entry's own
 // recorded threshold plays no part here. A missing log file yields a zero
-// row per threshold, not an error.
+// row per threshold, not an error. The pass itself is ReplayRowsFromEntries,
+// for callers holding a Snapshot.
 func (l *ShadowLog) ReplayTable(thresholds []float64) ([]ReplayRow, error) {
 	entries, _, err := l.readEntries()
 	if err != nil {
 		return nil, err
 	}
+	return ReplayRowsFromEntries(entries, thresholds), nil
+}
+
+// ReplayRowsFromEntries is ReplayTable's replay pass over entries the caller
+// already holds — same rows (entries counted, still-missed segments counted
+// distinct), same ascending sort, safe on a nil slice (a zero row per
+// threshold).
+func ReplayRowsFromEntries(entries []ShadowEntry, thresholds []float64) []ReplayRow {
 	rows := make([]ReplayRow, 0, len(thresholds))
 	for _, th := range thresholds {
 		row := ReplayRow{Threshold: th}
@@ -656,5 +712,77 @@ func (l *ShadowLog) ReplayTable(thresholds []float64) ([]ReplayRow, error) {
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Threshold < rows[j].Threshold })
-	return rows, nil
+	return rows
+}
+
+// isAdmitSample reports whether an entry is the population calibration works
+// on: an admit-class per-segment decision that names a segment and carries no
+// retrieve/tripwire Action. Entries written before Source/SegKind existed
+// qualify — they calibrate the global default under the empty group. Kind
+// empty is admit (the legacy spelling); any kind that is not admit —
+// retrieve, or one a future version adds — is a different question and stays
+// out.
+//
+// This is SamplesFromEntries' filter verbatim, shared with
+// DistinctDecisionSegments so the sample set and the segment count can never
+// drift apart.
+func isAdmitSample(e ShadowEntry) bool {
+	if e.Type != "" && e.Type != EntryTypeDecision {
+		return false // outcomes, tripwire overrides, run summaries
+	}
+	if e.Kind != "" && e.Kind != DecisionKindAdmit {
+		return false // retrieve decisions are a different question
+	}
+	return e.SegmentID != "" && e.Action == ""
+}
+
+// SamplesFromEntries rebuilds the calibration samples from entries the caller
+// already holds — (*ShadowLog).UsageSamples is this over a freshly read log.
+//
+// Used is satisfied by ANY expand-or-hit outcome anywhere in the log naming
+// the segment, so order does not matter here (unlike the false-negative
+// ledger, which needs the expand to come after the decision). Safe on a nil
+// slice (no samples).
+func SamplesFromEntries(entries []ShadowEntry) []UsageSample {
+	used := map[string]bool{}
+	for _, e := range entries {
+		if (e.Type == EntryTypeExpand || e.Type == EntryTypeHit) && e.ItemID != "" {
+			used[e.ItemID] = true
+		}
+	}
+	var samples []UsageSample
+	for _, e := range entries {
+		if !isAdmitSample(e) {
+			continue
+		}
+		samples = append(samples, UsageSample{
+			Source: e.Source,
+			Kind:   e.SegKind,
+			Score:  e.Score,
+			Tokens: e.Tokens,
+			Used:   used[e.SegmentID],
+		})
+	}
+	return samples
+}
+
+// DistinctDecisionSegments counts the DISTINCT non-empty segment ids among
+// the admit decisions (the same population SamplesFromEntries builds
+// samples from).
+//
+// It exists because N decisions is not N segments: a segment re-scored three
+// times contributes three samples and three replay-table entries, but it is
+// one segment as far as "how much of what I scored would this threshold have
+// relocated?" goes. A threshold choice should be judged on distinct segments,
+// so the ledger has to be able to say how many there were. Safe on a nil
+// slice (0).
+func DistinctDecisionSegments(entries []ShadowEntry) int {
+	seen := make(map[string]struct{})
+	for _, e := range entries {
+		if !isAdmitSample(e) {
+			continue
+		}
+		seen[e.SegmentID] = struct{}{}
+	}
+	return len(seen)
 }

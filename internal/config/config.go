@@ -390,12 +390,17 @@ type Config struct {
 	ShowTimestamps bool `json:"show-timestamps,omitempty"`
 
 	// Degraded is set by LoadConfig when config.json exists but could not
-	// be read or parsed: the returned config is a fallback default, not
-	// the user's real settings. SaveConfig refuses to persist a degraded
-	// config so that runtime toggles (/infobar, /timestamps, /model)
-	// cannot overwrite the user's hand-edited config.json with defaults.
-	// It is never serialized (json:"-") and is NOT set when the file is
-	// merely missing — that is a normal fresh install.
+	// be used: the returned config is a fallback default, not the user's
+	// real settings. That covers an unreadable file, an unparsable one, AND
+	// a file whose models[] entries carry unknown keys (the
+	// models_entry_keys.go walk) — the typed decode succeeds there but the
+	// user's model settings were rejected, so what this config describes is
+	// still defaults, not their file. SaveConfig refuses to persist a
+	// degraded config so that runtime toggles (/infobar, /timestamps,
+	// /model) cannot overwrite the user's hand-edited config.json with
+	// defaults; the TUI surfaces that refusal as status text. It is never
+	// serialized (json:"-") and is NOT set when the file is merely missing
+	// — that is a normal fresh install.
 	Degraded bool `json:"-"`
 }
 
@@ -495,6 +500,12 @@ func LoadConfig() (*Config, error) {
 	// path (AutocompactWarnings).
 	if err := checkModelsEntryKeys(configPath, content); err != nil {
 		fallback := defaultConfig()
+		// Same degradation as an unreadable or unparsable file above: the
+		// user's models[] settings were NOT loaded, so the fallback default
+		// must never be persisted over their file. Without this the next
+		// runtime toggle (/infobar, /model, a theme apply) would silently
+		// replace a hand-edited config.json with defaults.
+		fallback.Degraded = true
 		return &fallback, err
 	}
 
@@ -1165,29 +1176,119 @@ func (cfg *Config) AutocompactPercentForAgent(agentType string, global int) int 
 	return global
 }
 
-// SaveConfig atomically writes the configuration back to config.json.
-// A degraded config (loaded from an invalid config.json) is never saved:
-// the caller must fix or remove the file first, so a fallback default can
-// never clobber the user's hand-edited config.
+// SaveConfig atomically writes the configuration back to the default
+// config.json, LateConfigDir()/config.json. A degraded config (loaded from
+// an invalid config.json) is never saved: the caller must fix or remove the
+// file first, so a fallback default can never clobber the user's hand-edited
+// config. Write another file with SaveConfigTo.
 func SaveConfig(cfg *Config) error {
-	if cfg != nil && cfg.Degraded {
-		return fmt.Errorf("refusing to save config: it was loaded from an invalid config.json; fix or remove the file first")
+	// Guarded before the config directory is resolved, exactly as this
+	// function always did, so the refusal is the error a caller sees even
+	// when the directory lookup would fail too.
+	if err := saveGuard(cfg); err != nil {
+		return err
 	}
 	lateConfigDir, err := pathutil.LateConfigDir()
 	if err != nil {
 		return err
 	}
-	if err := tightenConfigDirPermission(lateConfigDir); err != nil {
+	return SaveConfigTo(cfg, filepath.Join(lateConfigDir, "config.json"))
+}
+
+// saveGuard rejects the two configs that must never reach the writer. It is
+// idempotent: the shared writer calls it, and SaveConfig calls it once more
+// before resolving the config directory so the refusal wins over a directory
+// lookup failure, exactly as it always did.
+func saveGuard(cfg *Config) error {
+	// A nil config is a caller bug, not an empty config: MarshalIndent(nil)
+	// yields the literal "null", which would replace a real config.json with
+	// a file LoadConfig refuses to parse.
+	if cfg == nil {
+		return fmt.Errorf("refusing to save config: nil config")
+	}
+	// A degraded config was never loaded from the file it would overwrite.
+	if cfg.Degraded {
+		return fmt.Errorf("refusing to save config: it was loaded from an invalid config.json; fix or remove the file first")
+	}
+	return nil
+}
+
+// SaveConfigTo atomically writes cfg to an explicit path, using the very same
+// sequence SaveConfig uses for config.json: temp file in the target directory,
+// 0600 before the first byte, fsync, then rename over the destination (so a
+// crash leaves either the old file or the new one, never a half-written file).
+//
+// It exists because the hardcoded destination is not the only config file
+// worth writing: a late-podman project config lives at
+// <workspace>/.late/podman-config.json, is staged into the container as that
+// container's config.json, and inside the container the mounted workspace is
+// the only durable place to write.
+//
+// The permissions policy is deliberately different for a NON-default path.
+// Late owns ~/.config/late, so for the default path it hardens the whole
+// directory on every write (tightenConfigDirPermission before the write,
+// ensureSecureConfigPermissions after it). Neither is right for a file that
+// may live inside the user's repository:
+//
+//   - the parent directory is created with 0700 ONLY when it does not exist
+//     yet, and an existing directory is NEVER chmod'ed — a repo's .late
+//     directory must keep whatever mode the user chose, and silently rewriting
+//     it on save would be an unrequested change to the working tree;
+//   - neither tightenConfigDirPermission nor ensureSecureConfigPermissions is
+//     applied: they exist to tighten ~/.config/late and would chmod above a
+//     path the user picked;
+//   - the FILE itself is still forced to 0600 (the temp file before any
+//     content is written, the renamed file afterwards), because config files
+//     carry model API keys — secrecy of the contents is not optional even
+//     when the enclosing directory's mode is the user's business.
+//
+// Both refusals documented on SaveConfig apply here as well: a nil config and
+// a degraded one are rejected before anything is created, chmod'ed or
+// renamed.
+func SaveConfigTo(cfg *Config, path string) error {
+	return writeConfigAtomic(cfg, path, isDefaultConfigPath(path))
+}
+
+// isDefaultConfigPath reports whether path is the file SaveConfig writes by
+// default, and therefore whether late's own hardening rules apply to it. When
+// the config directory cannot be resolved there is nothing to compare
+// against, and the path is treated as a project file: the conservative choice,
+// because that policy never chmods a directory that might belong to a
+// repository.
+func isDefaultConfigPath(path string) bool {
+	lateConfigDir, err := pathutil.LateConfigDir()
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(path) == filepath.Join(lateConfigDir, "config.json")
+}
+
+// writeConfigAtomic is the shared body of SaveConfig and SaveConfigTo.
+// isDefault selects the permissions policy described on SaveConfigTo: true
+// hardens the config directory the way late always has, false creates a
+// missing parent only and leaves any existing directory's mode alone.
+func writeConfigAtomic(cfg *Config, path string, isDefault bool) error {
+	if err := saveGuard(cfg); err != nil {
 		return err
 	}
 
-	configPath := filepath.Join(lateConfigDir, "config.json")
+	// The temp file must live on the destination's filesystem: os.Rename
+	// across devices fails, which would leave the write non-atomic.
+	dir := filepath.Dir(path)
+	if isDefault {
+		if err := tightenConfigDirPermission(dir); err != nil {
+			return err
+		}
+	} else if err := ensureConfigParentDir(dir); err != nil {
+		return err
+	}
+
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 
-	tmpFile, err := os.CreateTemp(lateConfigDir, ".config-*.json.tmp")
+	tmpFile, err := os.CreateTemp(dir, ".config-*.json.tmp")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary config: %w", err)
 	}
@@ -1209,10 +1310,37 @@ func SaveConfig(cfg *Config) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary config: %w", err)
 	}
-	if err := os.Rename(tmpPath, configPath); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("failed to replace config: %w", err)
 	}
-	return ensureSecureConfigPermissions(lateConfigDir, configPath)
+	if isDefault {
+		return ensureSecureConfigPermissions(dir, path)
+	}
+	// rename carries the temp file's 0600 over, but state the invariant
+	// explicitly: this file may hold model API keys whatever pre-created it.
+	if err := os.Chmod(path, configFilePerm); err != nil {
+		return fmt.Errorf("failed to set config file permissions: %w", err)
+	}
+	return nil
+}
+
+// ensureConfigParentDir creates dir with 0700 when it does not exist yet and
+// never chmods a directory that already exists: for a config inside a working
+// tree (e.g. <workspace>/.late) the directory's mode belongs to the user's
+// repository, and tightening it on every save would change files nobody asked
+// late to touch.
+func ensureConfigParentDir(dir string) error {
+	_, err := os.Stat(dir)
+	if err == nil {
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to inspect config directory: %w", err)
+	}
+	if err := os.MkdirAll(dir, configDirPerm); err != nil {
+		return fmt.Errorf("failed to create config directory: %w", err)
+	}
+	return nil
 }
 
 func tightenConfigDirPermission(configDir string) error {
