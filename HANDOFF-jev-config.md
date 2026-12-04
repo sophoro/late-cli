@@ -56,3 +56,29 @@ Everything in "Remaining work" above is implemented and committed; read `git log
 ### Two nits left deliberately
 1. The plan table header prints `changes: resolved -> user (…)`; "resolved" reads like a layer name. Cosmetic only.
 2. A first invocation of `./test/late-podman-test.sh` exited 1 once with no assertion message (around the remote `sync_out`/tar path) in ~9 runs; 5 consecutive runs after that were clean. The suite is fail-fast without a message — reach for `bash -x` if it recurs.
+
+---
+## Session 3 — audit closure (plan Step 1–21 vs what shipped)
+
+The "Slice 4/5/6" names died with the orchestrator's memory and are unrecoverable (git has nothing: the only dangling commit is Nov 27, unrelated). The work they covered was NOT lost — the handoff's 7 "Not done" items = plan Phases 4/6/7 = N1–N24, all executed. What HAD been lost was detail inside plan Steps 9/12/19/20, because the N-list was written from memory. All of it is now closed (commits after `c0eb67c`):
+
+- Setup flags are rejected (exit 2) when combined with `-replay-shadow` / `-calibrate-compaction` / `-check-compaction`, checked right after `flag.Parse` — the diagnostics exit hundreds of lines above the setup dispatch, so the position is the fix. A source-order test says so.
+- `-compaction-setup-apply -compaction-assess-json` prints exactly one document, with `apply{applied,path,scope,backup}`; `schema_version` stays 1 (additions only). No `shadow` block on purpose: `assessment` is `compaction.Assessment` verbatim and already carries every shadow count.
+- Text reports print `writes to: <path> — <durability>: <consequence>; <scope>`; the plan table's left label stopped being a fake layer name (`resolved` -> `recommended`).
+- Menu gained the Help step (`?` jumps to it; one help text) and `d` raw-JSON view (masked through the same walk `show`/`diff` use, fails closed on an undecodable file), and Overview now names shadowed layers as "not used here".
+- Menu gained a **Preflight** row (`p` from the Compaction step): `compactionPreflightReport` returns text+verdict, main.go prints it unchanged.
+- 19 `main.go:<line>` citations replaced with resolver+variable+block names; a note in the struct's doc says why.
+
+Gate at the last commit: build/vet clean, `go test -count=1 ./...` green, `-race` green on cmd/late + tui + configenv + config + compaction, `gofmt -l .` delta 0 vs the 9-file baseline, `./test/late-podman-test.sh` passing.
+
+### Manual matrices actually run in session 3 (isolated HOME + workspace under git-ignored `.late/`, deleted afterwards)
+Step 20 host cases 1, 2 (dry + `--apply`), 3, 7, 8 all PASS — including the central scope claim: after a project-layer write the user config is byte-identical (`cmp`), and `sync --from project --to user --apply` promotes with a backup. Case 2's "project in force" expectation in the plan is container-only; on the host the project layer is correctly reported as not in force. Case 10 partial: no-op editor and missing-editor paths verified live; the typo path is covered by tests only (see nit 2). Step 19: replay/assess numbers cross-check identical at all 5 shared thresholds; flat-half and empty-log cases PASS.
+**Still NOT RUN:** anything needing real podman (in-container assess/apply, `ro=true` refusal, `/late-podman/config.json` container copy, `podman-remote`).
+
+### FINDINGS, not yet fixed (each verified, none blocking the gate)
+1. **apply persists a threshold when the evidence says it cannot.** With the outcome ledger removed, assess reports calibratability `thin` ("fewer than 10 used samples") and sufficiency `blocked`, falls back relocated-share, and `-compaction-setup-apply` exits **0** and writes. `applySetupPlan`'s refusal matrix has no verdict gate, and apply's stdout never repeats the WARNINGS block, so a CI job sees 0 + "applied". Proposed: refuse when the spread is degenerate or sufficiency is `blocked`; always echo WARNINGS on the apply path.
+2. **`$EDITOR`/`$VISUAL` is exec'd without argument splitting**, so `EDITOR="code -w"` fails with "not on PATH". The error names the whole string and the target file, and never touches the file — but common editors that need a wait flag cannot be used.
+3. **Clamped-scorer detection matches only the literals 0.05/0.95** (`assess.go` `scoreClampLow/High` + `spreadSignatureShare >= 0.9`). A scorer saturating at exactly 0.0/1.0 reads "clear" on all three signatures and, if any backend resolves, yields `suggested_mode = "enabled"`. Control runs at 0.05/0.95 fire correctly.
+4. **Offline (scripted) evidence is flagged, not gated.** With `compaction-backend: "offline"` and a scripted-grid log, apply wrote 12 keys including `compaction-mode: enabled` while an advisory said the data is a plumbing check. The advisory also asserts the log "was produced by the scripted scorer" — inferred from current config, not evidenced by the log.
+5. `late config where` prints `loaded: <path>` even when that file does not exist (`layers` correctly says `exists: no`). Reads as "this file is in force" on a fresh install.
+6. Rewriting a config that never had `enabled_tools` materialises `"enabled_tools": null` (harmless: `config.go` maps nil -> defaults).
