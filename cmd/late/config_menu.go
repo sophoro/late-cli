@@ -28,6 +28,18 @@
 //     compaction.Assess → buildPlan → applySetupPlan, rendered through
 //     renderAssessReport and renderSetupPlanBlock. There is no third wording of a
 //     plan row, an advisory or a refusal anywhere in this file.
+//   - `d` shows the file a compaction plan WOULD write — the pair
+//     compactionDestination resolves for this run, never a recomputed one — and it
+//     shows it masked by configMaskTree, the walk configMaskedValue runs for
+//     `late config show` and `late config diff`. A raw config file is a credential
+//     store, so this is a VIEW of it and says so on screen; a file this view
+//     cannot decode prints nothing at all rather than printing bytes it could not
+//     prove were not a secret.
+//   - Help is a SCREEN, not a toggled line, and it is the one place the keys are
+//     defined. `?` jumps to it from anywhere and it lists the keys of the screen
+//     you were on, plus what the menu will and will not write. An inline hint was
+//     a second text with a second, frozen definition of `a` and `y`, and two
+//     texts is how a menu starts promising a key its steps do not have.
 //
 // THE FRAME IS THE LIMIT: a captured report is clipped to the terminal's height
 // and scrolled a line at a time, with a footer saying which lines of how many are
@@ -91,6 +103,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -118,6 +132,15 @@ const (
 	configStepDiff
 	configStepSync
 	configStepCompaction
+	configStepHelp
+
+	// configStepRaw is the `d` screen: the destination file as masked JSON. Like
+	// configStepMenu it is a screen with NO row in configMenuSteps, because the
+	// chooser does not offer it — `d` opens it from wherever the user happens to
+	// be, which is the whole use of it ("what is actually in the file this plan
+	// would write?", asked from the middle of the plan). Being off the table costs
+	// it nothing but a row: stepTitle, content and stepCmd all know it by name.
+	configStepRaw
 )
 
 // configMenuNotAvailable is the marker the menu puts on a row it cannot honour
@@ -156,6 +179,7 @@ var configMenuSteps = []configMenuEntry{
 	{configStepDiff, "Diff", "compare two config layers (the sync preview)", true},
 	{configStepSync, "Sync", "copy settings between config layers (dry run unless applied)", true},
 	{configStepCompaction, "Compaction", "assess the shadow log, confirm, write the recommended plan", true},
+	{configStepHelp, "Help", "the keys of the screen you are on, and the only two keys that write", true},
 }
 
 // configMenuEntryFor looks a step up in the table. ok=false means this build
@@ -204,12 +228,19 @@ func configMenuMove(row, delta int) int {
 // View never touch the filesystem, which is what lets a test drive every step by
 // invoking the command the model handed back instead of a terminal.
 type configMenuModel struct {
-	env      configenv.Environment
-	step     configMenuStep
-	cursor   int // index into configMenuSteps, always a selectable row in practice
-	width    int
-	height   int
-	showHelp bool
+	env    configenv.Environment
+	step   configMenuStep
+	cursor int // index into configMenuSteps, always a selectable row in practice
+	width  int
+	height int
+
+	// helpAbout is WHICH screen the Help step is describing — the screen the user
+	// was on when they pressed `?`. Its zero value is configStepMenu, so a
+	// hand-built model and a chooser that pressed `?` both get the chooser's keys,
+	// which is the honest answer for both. leaveStep does NOT clear it: it is not
+	// state the step put on screen, it is the reason the user asked, and esc from
+	// Help goes to the chooser anyway.
+	helpAbout configMenuStep
 
 	// body is the captured output of the open step — everything its runner
 	// printed, on both streams, in the runner's own wording. View clips it to
@@ -427,8 +458,9 @@ func (m *configMenuModel) leaveStep() {
 }
 
 // handleKey is the whole keymap, in one place, in the order the priorities
-// matter: quit-anywhere, then the busy guard, then the help toggle that works
-// everywhere, then the step-local keys, then the chooser's own navigation.
+// matter: quit-anywhere, then the busy guard, then the outcome acknowledgement,
+// then the two keys that leave the screen for another one (`?` and `d`), then the
+// step-local keys, then the chooser's own navigation.
 func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
@@ -454,11 +486,6 @@ func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if key == "?" {
-		m.showHelp = !m.showHelp
-		return m, nil
-	}
-
 	if m.outcomeShown {
 		// The write or the refusal is on screen and it is not a screen to
 		// browse: any key acknowledges it and returns to the chooser. Re-reading
@@ -466,6 +493,40 @@ func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.step = configStepMenu
 		m.leaveStep()
 		return m, nil
+	}
+
+	// `?` JUMPS to the Help step instead of toggling a block under the body, so
+	// there is ONE help text and one definition of every key in it (see
+	// configMenuKeysFor). It works from the chooser and from inside any step, and
+	// it depends on no state but these two, which is why it sits above the step
+	// split rather than being repeated in both halves of the keymap.
+	//
+	// It sits BELOW the outcome acknowledgement on purpose: a finished write is
+	// not a screen to keep browsing, and a `?` that parked the user on a help page
+	// over an unacknowledged outcome would let them leave it un-read two keys
+	// later.
+	if key == "?" {
+		if m.step != configStepHelp {
+			// The help is about the screen being left. Pressing `?` again while
+			// already on Help keeps that subject rather than making the help
+			// describe itself, which is as close as this screen comes to the old
+			// toggle — and it is still one text, never two.
+			m.helpAbout = m.step
+		}
+		m.step = configStepHelp
+		m.leaveStep()
+		return m, nil
+	}
+
+	if key == "d" {
+		// THE DESTINATION VIEW — and it is a read. destRawCmd opens the file a `y`
+		// on the Compaction step would write, masked. Leaving the step goes
+		// through beginRun → leaveStep like entering any other step, so a
+		// Compaction plan cannot stay armed behind a screen that is not showing
+		// it: press `d` from a plan and it has to be re-assessed before it can be
+		// written, which is the same rule esc already enforces.
+		m.step = configStepRaw
+		return m.beginRun(false)
 	}
 
 	if m.step != configStepMenu {
@@ -480,6 +541,13 @@ func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if row := m.cursor; row >= 0 && row < len(configMenuSteps) && configMenuSteps[row].available {
 			m.step = configMenuSteps[row].step
+			if m.step == configStepHelp {
+				// Opening Help from the chooser asks about the chooser. Leaving
+				// helpAbout alone here would keep describing whatever step the
+				// last `?` came from, and a row you can see on screen must answer
+				// for the screen you are actually standing on.
+				m.helpAbout = configStepMenu
+			}
 			m.leaveStep()
 			// The two read steps (Overview, Keys) draw from env and have nothing
 			// to capture, so they return nil and stay un-busy; Diff, Sync and
@@ -660,6 +728,10 @@ func (m configMenuModel) stepCmd(apply bool) (cmd tea.Cmd, label string, isWrite
 			return m.compactionApplyCmd()
 		}
 		return m.compactionAssessCmd()
+	case configStepRaw:
+		// `apply` is meaningless here: this screen reads. There is no variant of
+		// it that writes, and no key on it reaches a writer.
+		return m.destRawCmd()
 	}
 	return nil, "", false
 }
@@ -817,6 +889,133 @@ func (m configMenuModel) compactionApplyCmd() (tea.Cmd, string, bool) {
 	}, "applying the compaction setup plan", true
 }
 
+// --- the `d` screen: the destination file, masked ---------------------------
+
+// configMenuRawNotice is the line above every raw dump, and it is a constant
+// because the claim is the part the reader must not have to infer: what is on
+// this screen is NOT the file's bytes, and looking at it changed nothing. A raw
+// config.json is a credential store, so a view of it has to say which of its
+// contents were withheld — and has to be honest that redaction means this text
+// cannot be pasted back.
+const configMenuRawNotice = "CREDENTIALS REDACTED — every value under a key whose name contains key/token/secret/password is masked here by the SAME masking `late config show` and `late config diff` use, so this is a redacted VIEW and not the file's bytes. Reading it changed nothing on disk."
+
+// destRawCmd reads the compaction destination for the `d` screen.
+//
+// THE FILE IS THE RUN'S, not a second answer to "which file?": compactionDestination
+// resolves m.useProject to the same (layer, path) pair the assess command plans
+// against, the plan block names and `y` writes — so the JSON on this screen is
+// the file the plan above it would change, in both directions. It is resolved
+// here, outside the closure, only to build the waiting line; the read itself
+// happens inside the command, because View and Update never open a file.
+//
+// The read is configenv.RawLayerValues — the same by-hand read
+// readCompactionDestination uses — precisely because appconfig.LoadConfig CREATES
+// a config.json when the file is missing, and a screen opened to LOOK at a file
+// must never be the thing that materialises it.
+func (m configMenuModel) destRawCmd() (tea.Cmd, string, bool) {
+	env := m.env
+	useProject := m.useProject
+	layer, dest := compactionDestination(env, useProject)
+	label := "reading the " + layer + " layer config"
+	if dest != "" {
+		label += " " + dest
+	}
+	return func() tea.Msg {
+		body, code := configMenuRawBody(layer, dest)
+		// configMenuRunMsg rather than a new message type: this screen's body is
+		// the same shape as Diff's and Sync's — text, an exit code, and no write —
+		// so it clips, scrolls and footers through that machinery unchanged.
+		return configMenuRunMsg{step: configStepRaw, body: body, code: code, applied: false}
+	}, label, false
+}
+
+// configMenuRawBody reads one destination file and renders it for the `d` screen.
+// Every branch is a body plus the code the footer shows, and none of them can
+// print a value this function has not masked:
+//
+//   - no path at all (an Environment with neither a user layer nor a project
+//     layer): says so, because "which file did you look for?" has no answer to
+//     give and the user is owed that fact rather than an empty screen.
+//   - no file: the normal state of a fresh install, so code 0 — it is an answer,
+//     not a refusal — and it names the path that was looked for, and says plainly
+//     that nothing was created by looking.
+//   - a file that could not be read or parsed: code 1, and NOTHING of it printed.
+//     configMaskedValue prints a value's literal bytes when that value will not
+//     decode, which is fine for one cell of a table and is not fine for a whole
+//     file: an undecodable blob is exactly where a credential sits in plain
+//     sight, so this view fails closed and points at the parse error instead.
+func configMenuRawBody(layer, dest string) (string, int) {
+	if dest == "" {
+		return fmt.Sprintf("no destination file: this run resolved no path for the %s layer, so there is nothing to read.\nNothing was read and nothing was created.\n", layer), 1
+	}
+	values, err := configenv.RawLayerValues(dest)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Sprintf("the %s layer destination does not exist: %s\nThere is no JSON to show — that file is what a compaction plan WOULD write, and no plan has been applied. Looking did not create it.\n", layer, dest), 0
+		}
+		// Nothing is printed, so the redaction notice would be a claim about
+		// bytes the screen does not show; the sentence that belongs here is the
+		// one about why not.
+		return fmt.Sprintf("the %s layer destination %s could not be read: %v\nNone of it is printed: this screen shows no value it has not been able to mask, and reading it changed nothing.\n", layer, dest, err), 1
+	}
+	doc, err := configMenuMaskedJSON(values)
+	if err != nil {
+		return fmt.Sprintf("the %s layer destination %s could not be rendered: %v\nNone of it is printed: this screen shows no value it has not been able to mask, and reading it changed nothing.\n", layer, dest, err), 1
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "destination: %s layer — %s\n", layer, dest)
+	b.WriteString(configMenuRawNotice + "\n\n")
+	if len(values) == 0 {
+		b.WriteString("the file exists and holds no keys at all\n")
+		return b.String(), 0
+	}
+	b.WriteString(doc + "\n")
+	return b.String(), 0
+}
+
+// configMenuMaskedJSON turns a destination's top-level values into the JSON this
+// screen prints — masked by configMaskTree, which is the walk configMaskedValue
+// itself runs for `late config show` and `late config diff`. That is the whole
+// reason this screen exists without being a leak: a value cannot be redacted in
+// the key table and printed in the clear here, because there is one masking
+// function and this is it.
+//
+// configMaskTree is applied to the whole object rather than key by key because
+// that is what it is for — it masks any child stored under a credential-shaped
+// name, which is exactly what configMaskedValue does for every top-level key it
+// receives, and it catches the nested case (a models[] entry's "key") on the way.
+//
+// The document is re-encoded: keys sorted, two-space indent, HTML escaping off
+// for the reason configRenderMasked gives. It is a view, the notice above it says
+// so, and a masked rendering of a JSON file could not be its bytes anyway.
+func configMenuMaskedJSON(values map[string]json.RawMessage) (string, error) {
+	doc := make(map[string]any, len(values))
+	for name, raw := range values {
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		// UseNumber for the reason configMaskedValue gives it: re-encoding
+		// through float64 would silently rewrite a number the user typed.
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil {
+			// RawLayerValues only returns values that came out of a decoded
+			// object, so this is unreachable — and it still fails closed, because
+			// a value nobody can decode is a value nobody can prove is not a
+			// secret (configMaskScalar's rule, applied to the same kind of value).
+			doc[name] = "…"
+			continue
+		}
+		doc[name] = value
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(configMaskTree(doc)); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
+}
+
 // View renders the current screen. It NEVER sets View.AltScreen: the menu runs
 // in the main buffer so the overview and the key table stay in the terminal's
 // scrollback after it exits — the report is the point of the run, and an
@@ -825,11 +1024,15 @@ func (m configMenuModel) View() tea.View {
 	return tea.NewView(m.content())
 }
 
-// content assembles header + body + the step's footer + the optional help line,
-// and the whole of it is bounded by the frame. It is total: every step value,
-// including one this table does not contain, renders a line rather than
-// panicking, because a panic inside View tears down the terminal as well as the
-// report.
+// content assembles header + body + the step's footer, and the whole of it is
+// bounded by the frame. It is total: every step value, including one this table
+// does not contain, renders a line rather than panicking, because a panic inside
+// View tears down the terminal as well as the report.
+//
+// There is no help block appended here any more. Help is a step like any other
+// (configStepHelp), so the keys are written down once — an appended hint line was
+// a second text describing keys the steps do not have, and the only way to keep
+// two texts agreeing is to have one.
 func (m configMenuModel) content() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n", m.header())
@@ -841,7 +1044,11 @@ func (m configMenuModel) content() string {
 		b.WriteString(m.overviewBody())
 	case configStepKeys:
 		b.WriteString(m.keysBody())
-	case configStepDiff, configStepSync, configStepCompaction:
+	case configStepHelp:
+		b.WriteString(m.helpBody())
+	case configStepDiff, configStepSync, configStepCompaction, configStepRaw:
+		// The three captured runners and the `d` read share one renderer: text
+		// produced by a command, clipped to the frame, scrolled a line at a time.
 		b.WriteString(m.capturedBody())
 	default:
 		// A step this table does not contain (or one marked unavailable again, if
@@ -855,9 +1062,6 @@ func (m configMenuModel) content() string {
 		b.WriteString("esc returns to the menu.\n")
 	}
 
-	if m.showHelp {
-		b.WriteString("\n" + configMenuHelp + "\n")
-	}
 	return b.String()
 }
 
@@ -868,17 +1072,14 @@ func (m configMenuModel) content() string {
 const configMenuDefaultHeight = 24
 
 // bodyBudget is how many lines the captured body may print: the frame minus the
-// header line, the footer line, and the help block when it is toggled on. Never
-// less than one, because a frame with no body line cannot even say it is busy.
+// header line and the footer line. Never less than one, because a frame with no
+// body line cannot even say it is busy.
 func (m configMenuModel) bodyBudget() int {
 	frame := m.height
 	if frame < 1 {
 		frame = configMenuDefaultHeight
 	}
 	used := 2 // header + footer
-	if m.showHelp {
-		used += 2 // content() writes a blank line, then the help line
-	}
 	if budget := frame - used; budget > 0 {
 		return budget
 	}
@@ -973,6 +1174,11 @@ func (m configMenuModel) stepHints() []string {
 	switch m.step {
 	case configStepDiff:
 		return []string{"r re-run", "up/down scroll", "esc back"}
+	case configStepRaw:
+		// No write key here, and the footer says so by naming only reads: the
+		// file on screen is the one a Compaction `y` would write, so a reader has
+		// to be able to tell "looking" from "changing" without scrolling for it.
+		return []string{"read-only view — nothing here writes", "d/r read it again", "up/down scroll", "esc back"}
 	case configStepSync:
 		if m.syncApplied {
 			return []string{"the run above WAS the write (see its output)", "r preview again", "up/down scroll", "esc back"}
@@ -1040,11 +1246,19 @@ func (m configMenuModel) header() string {
 // files, and the difference has to be on screen where the decision is made, not
 // only inside the plan table's destination column.
 //
-// The word is compactionDestination's own — the same layer string the plan block
-// and applyScopeFooter print — so the header cannot disagree with the write.
+// The `d` screen gets the same treatment for the same reason: it shows the bytes
+// of ONE file, so which file has to be in the header, not only in the body line
+// under it (which scrolls away).
+//
+// Both words are compactionDestination's own — the same layer string the plan
+// block and applyScopeFooter print — so the header cannot disagree with the write.
 func (m configMenuModel) stepTitle() string {
 	if m.step == configStepMenu {
 		return "menu"
+	}
+	if m.step == configStepRaw {
+		layer, _ := compactionDestination(m.env, m.useProject)
+		return configMenuRawTitle + " · " + layer + " layer"
 	}
 	entry, ok := configMenuEntryFor(m.step)
 	if !ok {
@@ -1057,17 +1271,155 @@ func (m configMenuModel) stepTitle() string {
 	return entry.title
 }
 
-// The key hints live in ONE line, shown only when toggled, so the menu body is
-// the report and not chrome — and so a test can pin "the help line appears
-// exactly when ? was pressed" by looking for a phrase that exists nowhere else.
-const configMenuHint = "press ? for keys"
+// configMenuRawTitle names the `d` screen in its own header. It is not a row of
+// configMenuSteps, so configMenuEntryFor cannot answer for it.
+const configMenuRawTitle = "Raw JSON"
 
-// configMenuHelp spells out the step-local keys too, because the two that WRITE
-// (`a` and `y`) must never be a key a user discovers by accident — the footer
-// shows them on the step itself, and this line is where they are named together.
-const configMenuHelp = "keys: up/down choose · enter open · esc back to the menu · q quit (menu only) · ctrl+c quit anywhere · " +
-	"inside a step: up/down scroll · r re-run · a apply the sync preview (WRITES) · y apply the compaction plan (WRITES) · " +
-	"n back (compaction) · ? toggle this help"
+// configMenuHint is the chooser's pointer at the Help step. The help is a screen
+// now rather than a toggled line, so this is the only place the menu advertises
+// keys at all — the menu body stays the report rather than chrome.
+const configMenuHint = "press ? for keys, d for the destination file"
+
+// --- the Help step: one text, one definition of every key -------------------
+
+// configMenuKeyLine is one line of the Help step: a key as the user types it, and
+// what it does on the screen the help is about.
+type configMenuKeyLine struct {
+	key  string
+	what string
+}
+
+// configMenuKeysFor is THE definition of the menu's keys — the single list the
+// Help step prints, for the screen the user pressed `?` on.
+//
+// It is one function rather than a constant line because a help text has to
+// describe the screen it is read on: the old `?` appended one frozen sentence
+// everywhere, so the help shown in the Overview promised `a` and `y` as though
+// they were keys of that screen, while the keys that screen actually has (none
+// but esc) went unmentioned, and nothing tied either list to the code that reads
+// the keys. Two texts agreeing is luck; one text is a fact.
+//
+// Order is the order a reader needs them: what writes, then how to re-read, then
+// how to leave. The two write keys are named on their own screens first, because
+// `a` and `y` must never be a key a user discovers by accident.
+func configMenuKeysFor(step configMenuStep) []configMenuKeyLine {
+	var keys []configMenuKeyLine
+	switch step {
+	case configStepMenu:
+		keys = append(keys,
+			configMenuKeyLine{"up/down", "move the cursor; it only rests on a row enter can open"},
+			configMenuKeyLine{"enter", "open the step under the cursor"},
+			configMenuKeyLine{"q", "quit the menu — the one screen q quits"})
+	case configStepOverview, configStepKeys:
+		// These two print everything they know from the Environment the run was
+		// handed, so there is nothing to re-run and nothing to scroll: the whole
+		// report is on screen. Saying that IS the help for them.
+		keys = append(keys,
+			configMenuKeyLine{"—", "nothing to run or scroll: this screen reads no file, it reports what the run already resolved"})
+	case configStepDiff:
+		keys = append(keys,
+			configMenuKeyLine{"r", "re-run `late config diff` and show what it prints now"},
+			configMenuKeyLine{"up/down", "scroll the report line by line"})
+	case configStepSync:
+		keys = append(keys,
+			configMenuKeyLine{"a", "APPLY the sync preview — one of only two keys in this menu that write"},
+			configMenuKeyLine{"r", "re-run the preview"},
+			configMenuKeyLine{"up/down", "scroll the report"})
+	case configStepCompaction:
+		keys = append(keys,
+			configMenuKeyLine{"y", "APPLY the plan on screen — the other of only two keys that write"},
+			configMenuKeyLine{"n", "back out without writing"},
+			configMenuKeyLine{"r", "re-assess the shadow log and rebuild the plan"},
+			configMenuKeyLine{"up/down", "scroll the report"})
+	case configStepRaw:
+		keys = append(keys,
+			configMenuKeyLine{"d", "read the destination file again"},
+			configMenuKeyLine{"r", "read it again — the same read `d` does"},
+			configMenuKeyLine{"up/down", "scroll the JSON"})
+	case configStepHelp:
+		// This screen has no keys of its own beyond the shared ones below, which
+		// is the point of having one help text.
+	}
+	if step != configStepMenu {
+		keys = append(keys,
+			configMenuKeyLine{"esc", "back to the menu — it never quits, so what you were reading stays in the terminal's scrollback"})
+	}
+	if step != configStepRaw {
+		keys = append(keys,
+			configMenuKeyLine{"d", "show the destination config file as JSON, credentials redacted (a read — it never writes or creates)"})
+	}
+	return append(keys,
+		configMenuKeyLine{"?", "this screen, with the keys of the screen you pressed it on"},
+		configMenuKeyLine{"ctrl+c", "quit from anywhere, including while a command is running"})
+}
+
+// What this menu will and will not do. The Help step exists to state these, and
+// they are constants rather than prose inside the renderer because they are the
+// claims the tests pin — and because the same promises are already made on the
+// Sync footer (configMenuSyncNotApplied) and in every refusal this menu shows, so
+// the wording here has to be checkable against them.
+const (
+	configMenuWritesHeader = "what this menu writes:"
+	// configMenuWriteKeys is the whole write surface, named as keys and as
+	// screens. A user who knows this sentence cannot write a config by accident.
+	configMenuWriteKeys = "exactly two keys ever write a file: a on the Sync step, and y on the Compaction step. Nothing else — not enter, not r, not d, not esc, not q."
+	// configMenuPlanFirst is the half that makes those two keys safe rather than
+	// scary: neither writes on entry, and what is on screen when they are offered
+	// IS the change.
+	configMenuPlanFirst   = "both show the plan first: the report above the key is the change, and until you press it nothing has been written (the Sync footer says so out loud)."
+	configMenuRefusals    = "both can refuse, and a refusal is shown, not hidden: sync refuses a destination that cannot keep the write, compaction refuses when its read, the plan or the destination is not sound. The file is left alone either way, in the runner's own words."
+	configMenuReadsOnly   = "every other screen is a read: Overview, Keys, the Diff preview, Help and `d`'s raw JSON never write, never create a config.json, and never edit the file they show."
+	configMenuQuitLine    = "q quits at the menu only. Inside a step it does nothing; esc is the way back, and esc clears that step's report — including a Compaction plan, which is why a plan cannot be written from behind a screen that is not showing it."
+	configMenuSecretsLine = "no screen prints a credential in the clear: Keys, `show`, `diff` and `d` mask every value under a key named key/token/secret/password, and `d` says on screen that it did."
+)
+
+// helpBody is the Help step: the keys of the screen the user was on, then what
+// the menu will and will not do. It reads nothing — the keys are the code's, and
+// the policy is the constants above — which is why entering it starts no command
+// and it can never be busy or refuse.
+func (m configMenuModel) helpBody() string {
+	about := m.helpAbout
+	if about == configStepHelp {
+		// Reachable only from a hand-built model: a help page about itself has no
+		// subject, so it describes the chooser rather than recursing.
+		about = configStepMenu
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "keys on %s:\n", configMenuScreenName(about))
+	for _, k := range configMenuKeysFor(about) {
+		fmt.Fprintf(&b, "  %-9s %s\n", k.key, k.what)
+	}
+
+	fmt.Fprintf(&b, "\n%s\n", configMenuWritesHeader)
+	for _, line := range []string{
+		configMenuWriteKeys,
+		configMenuPlanFirst,
+		configMenuRefusals,
+		configMenuReadsOnly,
+		configMenuQuitLine,
+		configMenuSecretsLine,
+	} {
+		b.WriteString("  " + line + "\n")
+	}
+	return b.String()
+}
+
+// configMenuScreenName is how the Help step refers to another screen: the row's
+// own title when it has one, and the two screens the table does not hold —
+// the chooser, and `d`'s view — named here rather than re-typed at the call site.
+func configMenuScreenName(step configMenuStep) string {
+	switch step {
+	case configStepMenu:
+		return "the menu"
+	case configStepRaw:
+		return configMenuRawTitle
+	}
+	if entry, ok := configMenuEntryFor(step); ok {
+		return entry.title
+	}
+	return fmt.Sprintf("step %d", int(step))
+}
 
 // menuBody draws the table. Cursor marker, title, summary, and the availability
 // marker on every row this build cannot honour.
@@ -1113,7 +1465,71 @@ func (m configMenuModel) overviewBody() string {
 	for _, li := range env.Layers {
 		fmt.Fprintf(&b, "  %-9s %s\n", li.Layer, configMenuLayerLine(li))
 	}
+
+	// The layer table above answers "which is in force" with flags. This block
+	// answers the question a user actually asks next — "so can I edit the other
+	// one?" — because the flags do not say it: "present  shadowed by project" is
+	// a fact about precedence, and reading it correctly is not the same as being
+	// told that the file you are about to open does nothing for this run.
+	b.WriteString("\n" + configMenuUnusedLayersHeader + "\n")
+	unused := configMenuUnusedLayers(env)
+	if len(unused) == 0 {
+		b.WriteString("  " + configMenuUnusedLayersNone + "\n")
+		return b.String()
+	}
+	for _, li := range unused {
+		b.WriteString(configMenuUnusedLayerLine(li) + "\n")
+	}
 	return b.String()
+}
+
+// configMenuUnusedLayersHeader and its "none" form are one constant pair because
+// the Overview must state this once per report: the header carries the plain-words
+// claim for EVERY layer in the block, so a row cannot need its own copy, and a
+// sentence spelled twice in one screen is two sentences that can drift apart.
+const (
+	configMenuUnusedLayersHeader = "not used here — these files exist but do NOT supply this run's settings, so editing them does nothing for this run:"
+	configMenuUnusedLayersNone   = "none — every layer that exists is the file this run reads"
+)
+
+// configMenuUnusedLayers returns the layers a user could open by mistake: a file
+// that is there (Exists) but is not what this run acts on (!InForce).
+//
+// The container layer is left out deliberately. Inside a late-podman run it is
+// not a second file at all — it is the USER layer's path, LayerContainer being
+// configenv's word for that same file seen as a throwaway artifact — and its own
+// sentence is the durability line above, which is the harsher finding ("a write
+// here succeeds and is LOST"). Printing one path under two headings would read as
+// two files, which is the confusion this screen exists to remove.
+func configMenuUnusedLayers(env configenv.Environment) []configenv.LayerInfo {
+	var unused []configenv.LayerInfo
+	for _, li := range env.Layers {
+		if li.Layer == configenv.LayerContainer || !li.Exists || li.InForce {
+			continue
+		}
+		unused = append(unused, li)
+	}
+	return unused
+}
+
+// configMenuUnusedLayerLine renders one row of that block, with configenv's OWN
+// sentence for why the layer is unused (LayerInfo.Explain) rather than a new
+// sentence invented here: configenv writes it, `late config layers` prints it,
+// and a fourth wording of "this file is shadowed" is how three surfaces start
+// disagreeing. Same reason the note line above calls configWhereNote.
+func configMenuUnusedLayerLine(li configenv.LayerInfo) string {
+	why := li.Explain
+	if why == "" {
+		// A hand-built Environment may carry the flags without the prose (Detect
+		// writes the prose). The block still has to say WHICH way this layer is
+		// unused instead of printing a trailing gap.
+		if li.ShadowedBy != "" {
+			why = "shadowed by " + string(li.ShadowedBy)
+		} else {
+			why = "not the layer this run reads"
+		}
+	}
+	return fmt.Sprintf("  %-9s %s  %s", li.Layer, li.Path, why)
 }
 
 // configMenuLayerLine renders one configenv.LayerInfo. It is prose, not a

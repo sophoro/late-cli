@@ -20,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -256,23 +258,41 @@ func TestConfigMenuView(t *testing.T) {
 		}
 	}
 
-	// --- The help line exists only when asked for --------------------------
+	// --- Help is a SCREEN; the menu itself carries no key text -------------
+	//
+	// UPDATED for the single-help-text decision. This block used to pin a toggle:
+	// `?` flipped showHelp, which appended the constant configMenuHelp under
+	// whatever step was open, and a second `?` hid it again. That text was one
+	// frozen sentence describing every step at once — read over the Overview it
+	// listed `a` and `y` as if they were keys of that screen and said nothing
+	// about the keys the Overview does have. `?` now JUMPS to the Help step, which
+	// describes the screen you were on, so there is one help text with one
+	// definition of each key. Pinned here: `?` moves rather than flips, a second
+	// `?` cannot hide it, and no other screen carries a key list. The content
+	// assertions are TestConfigMenuHelpStepIsTheOnlyHelpText.
 	menu := configMenuModel{env: env}
 	if strings.Contains(menu.View().Content, "ctrl+c") {
-		t.Errorf("the help line must be hidden until ? is pressed:\n%s", menu.View().Content)
+		t.Errorf("the chooser must not carry a help text of its own:\n%s", menu.View().Content)
 	}
-	toggled := sendMenu(t, menu, menuPress('?'))
-	if !strings.Contains(toggled.View().Content, "ctrl+c") {
-		t.Errorf("? must show the help line:\n%s", toggled.View().Content)
+	opened := sendMenu(t, menu, menuPress('?'))
+	if opened.step != configStepHelp {
+		t.Fatalf("? from the chooser went to step %d, want the Help step", opened.step)
 	}
-	if again := sendMenu(t, toggled, menuPress('?')); strings.Contains(again.View().Content, "ctrl+c") {
-		t.Errorf("a second ? must hide the help line again:\n%s", again.View().Content)
+	if !strings.Contains(opened.View().Content, "ctrl+c") {
+		t.Errorf("? must show the keys:\n%s", opened.View().Content)
+	}
+	twice := sendMenu(t, opened, menuPress('?'))
+	if twice.step != configStepHelp {
+		t.Errorf("a second ? left the Help step for step %d; there is no second help text to toggle back to", twice.step)
+	}
+	if !strings.Contains(twice.View().Content, "ctrl+c") {
+		t.Errorf("a second ? hid the keys; the Help step is a screen, not a toggle:\n%s", twice.View().Content)
 	}
 
 	// --- Every step value renders, including one this build does not have --
 	for _, step := range []configMenuStep{
 		configStepMenu, configStepOverview, configStepKeys,
-		configStepDiff, configStepSync, configStepCompaction,
+		configStepDiff, configStepSync, configStepCompaction, configStepHelp, configStepRaw,
 		configMenuStep(4242), // a value the table does not contain
 	} {
 		content := configMenuModel{env: env, step: step}.View().Content
@@ -318,12 +338,17 @@ func TestConfigMenuQuit(t *testing.T) {
 	// An unknown key changes nothing and quits nothing — the failure mode this
 	// guards is a menu that ends a session because it did not recognise a
 	// keystroke.
-	untouched := configMenuModel{env: env, step: configStepKeys, cursor: 1, showHelp: true}
+	//
+	// helpAbout stands in for "any other state the model carries" now that the
+	// showHelp toggle is gone: `?` moved the help onto a screen of its own, so the
+	// only help-shaped state left is WHICH screen it describes, and an
+	// unrecognised key must not have rewritten even that.
+	untouched := configMenuModel{env: env, step: configStepKeys, cursor: 1, helpAbout: configStepDiff}
 	after, cmd := sendMenuCmd(t, untouched, menuSpecial(tea.KeyPgDown))
 	if cmd != nil {
 		t.Errorf("an unrecognised key returned a command: %v", cmd)
 	}
-	if after.step != untouched.step || after.cursor != untouched.cursor || after.showHelp != untouched.showHelp {
+	if after.step != untouched.step || after.cursor != untouched.cursor || after.helpAbout != untouched.helpAbout {
 		t.Errorf("an unrecognised key changed the model: %+v", after)
 	}
 }
@@ -510,15 +535,16 @@ func TestConfigMenuAllRowsAreSelectable(t *testing.T) {
 				t.Errorf("enter on %q shows no running state:\n%s", entry.title, view)
 			}
 		default:
-			// Overview and Keys draw from env, so there is nothing to capture; a
-			// command here would be a second read of state the step already has.
+			// Overview, Keys and Help draw from what the model already holds (env,
+			// or the code's own key table), so there is nothing to capture; a
+			// command here would be a second read of state the step has.
 			if cmd != nil {
 				t.Errorf("enter on %q returned a command; that step captures nothing", entry.title)
 			}
 		}
 	}
 
-	// The marker is gone from the menu, and all five rows are still listed.
+	// The marker is gone from the menu, and every row of the table is still listed.
 	menu := configMenuModel{env: env}.View().Content
 	if strings.Contains(menu, configMenuNotAvailable) {
 		t.Errorf("the menu still advertises %q:\n%s", configMenuNotAvailable, menu)
@@ -864,9 +890,14 @@ func TestConfigMenuCompactionWritesNothingUntilY(t *testing.T) {
 	}
 
 	// Every key except y. `r` re-assesses (a read), and its command is invoked
-	// like the event loop would; the others are scroll, help and navigation.
+	// like the event loop would; the others are scroll and navigation.
+	//
+	// `?` is NOT in this list any more: it now LEAVES the step (it jumps to Help,
+	// which is where the keys are defined), so pressing it here would have left
+	// `r` typed on a help page instead of on the plan. It is checked separately,
+	// below, for the same promise — a read that writes nothing.
 	steps := []tea.KeyPressMsg{
-		menuSpecial(tea.KeyDown), menuSpecial(tea.KeyUp), menuPress('?'), menuSpecial(tea.KeyPgDown),
+		menuSpecial(tea.KeyDown), menuSpecial(tea.KeyUp), menuSpecial(tea.KeyPgDown),
 	}
 	current := ran
 	for _, key := range steps {
@@ -881,6 +912,15 @@ func TestConfigMenuCompactionWritesNothingUntilY(t *testing.T) {
 	ran = sendMenu(t, reloaded, runMenuCmd(t, reload))
 	if counter.calls != 2 {
 		t.Errorf("r re-assessed %d time(s), want 1 more call", counter.calls-1)
+	}
+	// `?` from the plan goes to Help — and, like every key here, it writes
+	// nothing and starts no command (the help is the code's own key table).
+	helped, helpCmd := sendMenuCmd(t, ran, menuPress('?'))
+	if helpCmd != nil {
+		t.Errorf("? started a command: %v", helpCmd)
+	}
+	if helped.step != configStepHelp {
+		t.Errorf("? from the Compaction step landed on step %d, want Help", helped.step)
 	}
 	// `n` and `esc` leave without writing.
 	if left := sendMenu(t, ran, menuPress('n')); left.step != configStepMenu {
@@ -1398,5 +1438,466 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 	}
 	if strings.Contains(src, "setupResolved := resolvedCompactionKnobs{") {
 		t.Error("main.go hand-builds resolvedCompactionKnobs again; that is the second copy of the resolver list this test exists to stop")
+	}
+}
+
+// --- T4: the Help step, the `d` raw-JSON view, and "not used here" ----------
+
+// helpSplit cuts a rendered Help screen into the per-screen key list and the
+// write-policy block. They make different claims and must not be read as one
+// blob: the key list describes ONLY the screen the user pressed `?` on, while the
+// policy block names both write keys from whatever screen the help was opened
+// from. Left joined, a policy sentence could satisfy an assertion about a key.
+func helpSplit(t *testing.T, screen string) (keys, policy string) {
+	t.Helper()
+	i := strings.Index(screen, configMenuWritesHeader)
+	if i < 0 {
+		t.Fatalf("the Help screen states no write policy at all:\n%s", screen)
+	}
+	// collapsed() because the key column is padded: the claim is about the words,
+	// not about how many spaces sit between them.
+	return collapsed(screen[:i]), collapsed(screen[i:])
+}
+
+// TestConfigMenuHelpStepIsTheOnlyHelpText pins the Help step: it is a real,
+// selectable row at the end of the table; `?` ENTERS it from the chooser and from
+// inside any other step; its content is the keys of the screen the user was on
+// plus both write keys; and the inline toggle it replaced is gone.
+func TestConfigMenuHelpStepIsTheOnlyHelpText(t *testing.T) {
+	configSandbox(t)
+	env := configenv.Detect()
+
+	// --- Help is a row, and the last one of the table ----------------------
+	row := configMenuRow(configStepHelp)
+	if row < 0 {
+		t.Fatal("Help is not in configMenuSteps; `?` must land on a real, selectable step")
+	}
+	if row != len(configMenuSteps)-1 {
+		t.Errorf("Help is row %d of %d; the plan puts it at the end of the menu", row, len(configMenuSteps))
+	}
+	entry, _ := configMenuEntryFor(configStepHelp)
+	if !entry.available {
+		t.Errorf("the Help row is marked %q, so the cursor can never rest on it", configMenuNotAvailable)
+	}
+	menuScreen := configMenuModel{env: env}.View().Content
+	if !strings.Contains(menuScreen, entry.title) {
+		t.Errorf("the menu does not list the Help row:\n%s", menuScreen)
+	}
+	if opened := sendMenu(t, configMenuModel{env: env, cursor: row}, menuSpecial(tea.KeyEnter)); opened.step != configStepHelp {
+		t.Errorf("enter on the Help row opened step %d, want Help", opened.step)
+	}
+
+	// --- `?` enters Help from the chooser and from inside every step -------
+	for _, step := range []configMenuStep{
+		configStepMenu, configStepOverview, configStepKeys,
+		configStepDiff, configStepSync, configStepCompaction, configStepRaw,
+	} {
+		after, cmd := sendMenuCmd(t, configMenuModel{env: env, step: step}, menuPress('?'))
+		if cmd != nil {
+			t.Errorf("? from step %d started a command; the help is the code's own key table and reads nothing", step)
+		}
+		if after.step != configStepHelp {
+			t.Fatalf("? from step %d landed on step %d, want the Help step", step, after.step)
+		}
+		keys, policy := helpSplit(t, after.View().Content)
+
+		// Contextual: it names the screen it is describing, and that screen is
+		// the one the user left.
+		name := configMenuScreenName(step)
+		if !strings.Contains(keys, "keys on "+name) {
+			t.Errorf("? from %s did not describe %s:\n%s", name, name, after.View().Content)
+		}
+		// Both write keys are named from EVERY screen: "what can write a file?"
+		// is the question the help exists to answer without walking the steps.
+		for _, want := range []string{
+			"a on the Sync step", "y on the Compaction step",
+			"show the plan first", "can refuse",
+		} {
+			if !strings.Contains(policy, want) {
+				t.Errorf("help opened from %s does not say %q:\n%s", name, want, policy)
+			}
+		}
+	}
+
+	// --- the per-screen list is that screen's keys, and only those ---------
+	for _, tc := range []struct {
+		step configMenuStep
+		want []string
+		deny []string
+	}{
+		{configStepDiff, []string{"r re-run `late config diff`", "scroll the report"}, []string{"APPLY"}},
+		{configStepSync, []string{"a APPLY the sync preview", "re-run the preview"}, nil},
+		{configStepCompaction, []string{"y APPLY the plan on screen", "n back out without writing"}, nil},
+		{configStepRaw, []string{"d read the destination file again", "scroll the JSON"}, []string{"APPLY"}},
+		// The negative half, and the reason the change was worth making: the
+		// Overview has no write key, and the old always-the-same help line said
+		// otherwise.
+		{configStepOverview, []string{"nothing to run or scroll"}, []string{"APPLY", "r re-run"}},
+	} {
+		after := sendMenu(t, configMenuModel{env: env, step: tc.step}, menuPress('?'))
+		keys, _ := helpSplit(t, after.View().Content)
+		for _, want := range tc.want {
+			if !strings.Contains(keys, want) {
+				t.Errorf("help for step %d is missing %q:\n%s", tc.step, want, keys)
+			}
+		}
+		for _, deny := range tc.deny {
+			if strings.Contains(keys, deny) {
+				t.Errorf("help for step %d describes %q, which is not a key of that screen:\n%s", tc.step, deny, keys)
+			}
+		}
+	}
+
+	// --- THE OLD INLINE TOGGLE IS GONE -------------------------------------
+	// Asserted, not merely absent, and this is why the test changed rather than
+	// the assertion: `?` used to flip a showHelp flag that appended the constant
+	// configMenuHelp under whatever screen was open. One frozen text for every
+	// screen was the wrong shape — it listed `a` and `y` over the Overview, where
+	// neither is a key, and never mentioned the keys the Overview does have — and
+	// two places defining keys is two places that can drift. There is now ONE help
+	// text, on a screen. Pinned structurally three ways: no other screen renders
+	// it, `?` moves instead of flipping, and `?` cannot hide it.
+	for _, step := range []configMenuStep{
+		configStepMenu, configStepOverview, configStepKeys,
+		configStepDiff, configStepSync, configStepCompaction, configStepRaw,
+	} {
+		if screen := (configMenuModel{env: env, step: step, helpAbout: step}).View().Content; strings.Contains(screen, configMenuWritesHeader) {
+			t.Errorf("step %d still appends a help block of its own; the help is a step now:\n%s", step, screen)
+		}
+	}
+	onHelp := sendMenu(t, sendMenu(t, configMenuModel{env: env, step: configStepDiff}, menuPress('?')), menuPress('?'))
+	if onHelp.step != configStepHelp {
+		t.Errorf("a second ? left the Help step for step %d; there is no second help text to swap in", onHelp.step)
+	}
+	if !strings.Contains(onHelp.View().Content, configMenuWriteKeys) {
+		t.Errorf("a second ? HID the help — the toggle behaviour is supposed to be gone:\n%s", onHelp.View().Content)
+	}
+	// One text means one definition: the policy appears exactly once on the screen.
+	if n := strings.Count(onHelp.View().Content, configMenuWriteKeys); n != 1 {
+		t.Errorf("the write policy appears %d time(s) on one Help screen; there must be exactly one definition", n)
+	}
+	// And it is still about the screen the user came from, not about itself.
+	if keys, _ := helpSplit(t, onHelp.View().Content); !strings.Contains(keys, "keys on Diff") {
+		t.Errorf("a second ? stopped describing the screen `?` was pressed on:\n%s", onHelp.View().Content)
+	}
+	// esc leaves Help the way it leaves every step: to the chooser, not out.
+	if back := sendMenu(t, onHelp, menuSpecial(tea.KeyEscape)); back.step != configStepMenu {
+		t.Errorf("esc from Help left step %d, want the chooser", back.step)
+	}
+}
+
+// readDestinationWithD drives the menu's `d` key the way Bubble Tea does: take the
+// command it hands back, INVOKE it, feed its message in. The invocation is the
+// premise — the file read has to live in that command — and the checks on the way
+// prove Update and View read nothing: while the command is in flight the screen
+// shows the wait line and none of the file.
+func readDestinationWithD(t *testing.T, env configenv.Environment, useProject bool) configMenuModel {
+	t.Helper()
+
+	after, cmd := sendMenuCmd(t, configMenuModel{env: env, useProject: useProject}, menuPress('d'))
+	if cmd == nil {
+		t.Fatal("`d` returned no command: the destination must be read in a tea.Cmd, never in Update or View")
+	}
+	if !after.busy {
+		t.Error("`d` must mark the model busy while it reads, or another key could start a second read")
+	}
+	if after.busyWrite {
+		t.Error("`d` must not mark its read a WRITE — esc stays usable while only looking at a file")
+	}
+	if view := after.View().Content; strings.Contains(view, "compaction-mode") || strings.Contains(view, "api_key") {
+		t.Errorf("`d` rendered the destination before its command ran, so View read the file:\n%s", view)
+	}
+	return sendMenu(t, after, runMenuCmd(t, cmd))
+}
+
+// TestConfigMenuRawJSONViewMasksAndWritesNothing is the `d` screen's whole
+// bargain: it shows the file a compaction plan would write, with every
+// credential-shaped value redacted by the SAME masking `late config show` and
+// `late config diff` use, and it changes nothing on the way through. The planted
+// secrets are checked twice — absent, and replaced by exactly what the shared
+// masking function renders — because "redacted" and "redacted the way the other
+// surfaces redact it" are different claims, and only the second one means a
+// credential cannot be readable on one screen and masked on another.
+func TestConfigMenuRawJSONViewMasksAndWritesNothing(t *testing.T) {
+	const plantedKey = "sk-plantedsupersecretvalue"
+	const plantedNested = "nested-model-entry-secret"
+	const userFixture = `{"compaction-mode":"enabled","compaction-threshold":0.2,` +
+		`"openai_api_key":"` + plantedKey + `",` +
+		`"models":[{"name":"m-1","key":"` + plantedNested + `"}]}`
+
+	t.Run("the user layer is the destination of a plain run", func(t *testing.T) {
+		f := newPlanWriteFixture(t, userFixture)
+		env := f.durableHost()
+
+		done := readDestinationWithD(t, env, false)
+		if done.step != configStepRaw {
+			t.Errorf("`d` left the model on step %d, want the raw-JSON screen", done.step)
+		}
+		body := done.body // the whole captured report, not the clipped window
+
+		// The notice: redacted here, and unchanged on disk.
+		if !strings.Contains(body, configMenuRawNotice) {
+			t.Errorf("the raw view must print the redaction notice verbatim:\n%s", body)
+		}
+		for _, want := range []string{"CREDENTIALS REDACTED", "changed nothing on disk"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("the raw view must say %q:\n%s", want, body)
+			}
+		}
+
+		// Which file this is, named with the pair the RUNNERS resolve.
+		layer, dest := compactionDestination(env, false)
+		if dest != f.configPath {
+			t.Fatalf("compactionDestination(env, false) = %q, want the user layer file %q", dest, f.configPath)
+		}
+		if !strings.Contains(body, dest) || !strings.Contains(body, layer) {
+			t.Errorf("the raw view must name the destination %s (%s layer):\n%s", dest, layer, body)
+		}
+
+		// The planted credentials are nowhere on screen, in either shape: the
+		// top-level key and the secret nested inside models[].
+		for _, secret := range []string{plantedKey, plantedNested} {
+			if strings.Contains(body, secret) {
+				t.Errorf("the raw view printed a credential in the clear (%q):\n%s", secret, body)
+			}
+		}
+		// What replaced them is configMaskedValue's own output — the function
+		// `late config show` and `late config diff` render through — compared to
+		// THAT rather than to a re-typed pattern, so this test fails the moment
+		// the view grows its own masking.
+		for _, want := range []string{
+			`"openai_api_key": "` + configMaskedValue("openai_api_key", json.RawMessage(strconv.Quote(plantedKey))) + `"`,
+			`"key": "` + configMaskedValue("key", json.RawMessage(strconv.Quote(plantedNested))) + `"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("the raw view does not mask the way show/diff mask, want %q:\n%s", want, body)
+			}
+		}
+
+		// A non-secret key still shows its value: this is a redaction of
+		// credentials, not a blanking of the file.
+		for _, want := range []string{`"compaction-mode": "enabled"`, `"compaction-threshold": 0.2`, `"name": "m-1"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("the raw view lost a non-secret value (%s):\n%s", want, body)
+			}
+		}
+
+		// The header names the layer, so a clipped, scrolled view still says
+		// which file is on screen.
+		if header := strings.SplitN(done.View().Content, "\n", 2)[0]; !strings.Contains(header, configMenuRawTitle) || !strings.Contains(header, layer) {
+			t.Errorf("the raw view's header must name %s and the %s layer, got: %s", configMenuRawTitle, layer, header)
+		}
+
+		// And the bargain that makes viewing a credential store acceptable: the
+		// file is byte-identical, and nothing anywhere under the root appeared.
+		if got := mustReadFile(t, f.configPath); got != userFixture {
+			t.Errorf("`d` modified the destination file:\nbefore: %s\nafter:  %s", userFixture, got)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("the project selector points the view at the project file", func(t *testing.T) {
+		f := newPlanWriteFixture(t, userFixture)
+		const projectFixture = `{"project-marker":"seen","anthropic_api_key":"` + plantedKey + `"}`
+		writeConfigFile(t, f.projectPath, projectFixture)
+		baseline := planTreePaths(t, f.root)
+
+		env := f.durableHost()
+		// The same resolution the assess/apply runners use, asserted before the
+		// view is opened: this is the file the screen must show.
+		layer, dest := compactionDestination(env, true)
+		if dest != f.projectPath {
+			t.Fatalf("the project destination is %q, want %q", dest, f.projectPath)
+		}
+
+		done := readDestinationWithD(t, env, true)
+		body := done.body
+		if !strings.Contains(body, dest) || !strings.Contains(body, layer) {
+			t.Errorf("the view must name the project destination (%s layer, %s):\n%s", layer, dest, body)
+		}
+		if !strings.Contains(body, "project-marker") {
+			t.Errorf("the view showed the user layer while the run selected the project layer:\n%s", body)
+		}
+		if strings.Contains(body, "compaction-mode") {
+			t.Errorf("the view mixed the user layer into a project-layer destination:\n%s", body)
+		}
+		if strings.Contains(body, plantedKey) {
+			t.Errorf("the project view printed the credential in the clear:\n%s", body)
+		}
+		if !strings.Contains(body, `"anthropic_api_key": "`+configMaskSecret(plantedKey)+`"`) {
+			t.Errorf("the project view does not mask like show/diff:\n%s", body)
+		}
+
+		if got := mustReadFile(t, f.projectPath); got != projectFixture {
+			t.Errorf("`d` modified the project destination:\nbefore: %s\nafter:  %s", projectFixture, got)
+		}
+		if got := mustReadFile(t, f.configPath); got != userFixture {
+			t.Errorf("`d` touched the user layer while showing the project layer:\nbefore: %s\nafter:  %s", userFixture, got)
+		}
+		missing, added := pathDiff(baseline, planTreePaths(t, f.root))
+		for _, path := range missing {
+			t.Errorf("`d` deleted %s", path)
+		}
+		for _, path := range added {
+			t.Errorf("`d` created %s", path)
+		}
+	})
+}
+
+// TestConfigMenuRawJSONWithNoDestinationSaysWhatItLookedFor covers the two states
+// in which there is no JSON to show. Neither may panic (a panic inside View takes
+// the terminal down with the report), both must name the path they tried, and
+// neither may leave a file behind — the by-hand read exists precisely so that
+// looking at a config cannot materialise one.
+func TestConfigMenuRawJSONWithNoDestinationSaysWhatItLookedFor(t *testing.T) {
+	t.Run("the user layer file is absent", func(t *testing.T) {
+		f := newPlanWriteFixture(t, "") // a fresh install: no config.json anywhere
+		env := f.durableHost()
+
+		done := readDestinationWithD(t, env, false)
+		if !strings.Contains(done.body, f.configPath) {
+			t.Errorf("the screen must name the path it looked for (%s):\n%s", f.configPath, done.body)
+		}
+		if !strings.Contains(done.body, "does not exist") {
+			t.Errorf("the screen must say the destination does not exist:\n%s", done.body)
+		}
+		// A missing destination is the normal state of a fresh install, so it is
+		// an answer (0) and not a refusal (1): the footer must not read like the
+		// view failed.
+		if done.exitCode != 0 {
+			t.Errorf("a missing destination reported exit %d, want 0\n%s", done.exitCode, done.body)
+		}
+		// It renders, which is the "does not panic" half.
+		if view := done.View().Content; !strings.Contains(view, "late config") {
+			t.Errorf("the empty-destination screen rendered no header:\n%s", view)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("the selected project file is absent", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{"compaction-mode":"enabled"}`)
+		env := f.durableHost()
+
+		done := readDestinationWithD(t, env, true)
+		if !strings.Contains(done.body, f.projectPath) {
+			t.Errorf("the screen must name the project path it looked for (%s):\n%s", f.projectPath, done.body)
+		}
+		// Looking for the project file must not create the .late directory.
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("an Environment that resolved no path at all", func(t *testing.T) {
+		done := readDestinationWithD(t, configenv.Environment{}, false)
+		if !strings.Contains(done.body, "no destination file") {
+			t.Errorf("with no path to look for the screen must say so:\n%s", done.body)
+		}
+		if view := done.View().Content; !strings.Contains(view, "late config") {
+			t.Errorf("the no-path screen rendered no header:\n%s", view)
+		}
+	})
+}
+
+// TestConfigMenuOverviewNamesShadowedLayers is the Overview's "not used here"
+// block: when a project file shadows the user file, the Overview has to name the
+// layer that exists but is NOT in force and say plainly that editing it does
+// nothing for this run. The layer table above the block already carries the flags
+// ("present  shadowed by project"); reading flags is not the same as being told.
+// The wording is configenv's own (LayerInfo.Explain) and appears exactly once.
+func TestConfigMenuOverviewNamesShadowedLayers(t *testing.T) {
+	const userPath = "/home/dev/.config/late/config.json"
+	const projectPath = "/work/app/.late/podman-config.json"
+	const userExplain = "the file late loads directly, but a late-podman run in this workspace stages " +
+		projectPath + " as its config.json, so it does not supply this run"
+	const projectExplain = "late-podman stages this file as the container's config.json, so it replaces the user config for every run in this workspace"
+
+	shadowing := func() []configenv.LayerInfo {
+		return []configenv.LayerInfo{
+			{Layer: configenv.LayerUser, Path: userPath, Exists: true, InForce: false, ShadowedBy: configenv.LayerProject, Writable: true, Explain: userExplain},
+			{Layer: configenv.LayerProject, Path: projectPath, Exists: true, InForce: true, Writable: true, Explain: projectExplain},
+		}
+	}
+	env := configenv.Environment{
+		ConfigDir: filepath.Dir(userPath), LoadedPath: userPath,
+		Durability: configenv.DurableHome, Writable: true,
+		ProjectPath: projectPath, ProjectExists: true, ProjectShadowing: true,
+		Layers: shadowing(),
+	}
+
+	overview := configMenuModel{env: env, step: configStepOverview}.View().Content
+
+	// The block is there, and it says the plain thing.
+	if !strings.Contains(overview, configMenuUnusedLayersHeader) {
+		t.Errorf("the Overview has no \"not used here\" block:\n%s", overview)
+	}
+	for _, want := range []string{"not used here", "do NOT supply this run's settings", "editing them does nothing for this run"} {
+		if !strings.Contains(overview, want) {
+			t.Errorf("the Overview must state %q:\n%s", want, overview)
+		}
+	}
+
+	// The SHADOWED layer is named, with its path, in the block — and it is the
+	// shared helper's own line, so the Overview renders the one definition of a
+	// "not used here" row rather than restating it inline.
+	userLayer, ok := env.Layer(configenv.LayerUser)
+	if !ok {
+		t.Fatal("the hand-built Environment has no user layer")
+	}
+	if line := configMenuUnusedLayerLine(userLayer); !strings.Contains(overview, line) {
+		t.Errorf("the Overview does not print the shared row for the shadowed layer (%s):\n%s", line, overview)
+	}
+	// configenv's sentence, not a new one written for this screen.
+	if !strings.Contains(overview, userExplain) {
+		t.Errorf("the block must quote LayerInfo.Explain rather than re-word it:\n%s", overview)
+	}
+	// …exactly once: the same sentence printed twice in one report is two
+	// sentences that can disagree.
+	if n := strings.Count(overview, userExplain); n != 1 {
+		t.Errorf("the shadowing sentence appears %d time(s) in one Overview; it belongs to the block only", n)
+	}
+	if n := strings.Count(overview, configMenuUnusedLayersHeader); n != 1 {
+		t.Errorf("the block header appears %d time(s) in one Overview", n)
+	}
+
+	// The layer that IS in force is not in the block, and the block holds exactly
+	// the one row — including when a container layer shares the user layer's path
+	// (its own story is the durability line, and printing one path twice reads as
+	// two files).
+	withContainer := env
+	withContainer.Durability = configenv.EphemeralCopy
+	withContainer.InContainer = true
+	withContainer.Layers = append(shadowing(), configenv.LayerInfo{
+		Layer: configenv.LayerContainer, Path: userPath, Exists: true, InForce: false, Writable: true,
+		Explain: "the config in this container is a copy that late-podman re-stages on every run and --rm discards; a write here is lost",
+	})
+	block := strings.SplitN(configMenuModel{env: withContainer, step: configStepOverview}.View().Content, configMenuUnusedLayersHeader, 2)[1]
+	rows := []string{}
+	for _, line := range strings.Split(block, "\n") {
+		if strings.TrimSpace(line) != "" {
+			rows = append(rows, line)
+		}
+	}
+	if len(rows) != 1 {
+		t.Errorf("the block must hold exactly the layers that exist but are not in force, got %d row(s):\n%s", len(rows), strings.Join(rows, "\n"))
+	}
+	if len(rows) == 1 && rows[0] != configMenuUnusedLayerLine(userLayer) {
+		t.Errorf("the block row is not the shared helper's line for the user layer:\n got: %s\nwant: %s", rows[0], configMenuUnusedLayerLine(userLayer))
+	}
+	if strings.Contains(block, configMenuUnusedLayerLine(configenv.LayerInfo{Layer: configenv.LayerContainer, Path: userPath, Exists: true})) {
+		t.Errorf("the container layer is listed as a file to leave alone; inside a run it is the user layer's own path:\n%s", block)
+	}
+
+	// And when nothing is shadowed the block says so instead of going quiet, so
+	// "no rows" cannot be mistaken for "the screen forgot to answer".
+	inForce := configenv.Environment{
+		ConfigDir: filepath.Dir(userPath), LoadedPath: userPath,
+		Durability: configenv.DurableHome, Writable: true, ProjectPath: projectPath,
+		Layers: []configenv.LayerInfo{
+			{Layer: configenv.LayerUser, Path: userPath, Exists: true, InForce: true, Writable: true, Explain: "the file late loads directly; it is user-scoped and applies to every project"},
+			{Layer: configenv.LayerProject, Path: projectPath, Exists: false, Writable: true},
+		},
+	}
+	plain := configMenuModel{env: inForce, step: configStepOverview}.View().Content
+	if !strings.Contains(plain, configMenuUnusedLayersNone) {
+		t.Errorf("with nothing shadowed the Overview must say none, in the shared words:\n%s", plain)
 	}
 }
