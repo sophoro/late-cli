@@ -12,15 +12,18 @@
 // the plan would drift the moment a default changes in internal/config.
 //
 // This step adds the plan type, buildPlan's rules and applySetupPlan's refusal
-// matrix — the checks that decide whether a write is allowed at all. The write
-// itself is the marked extension point at the foot of applySetupPlan, and the
-// CLI arrives in the follow-up steps.
+// matrix — the checks that decide whether a write is allowed at all — plus the
+// write itself, which runs only after every one of those checks has said yes.
+// The CLI that drives this arrives in the follow-up steps.
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -147,6 +150,14 @@ type planStarterKey struct {
 	// compact JSON, not the joined-list shape `config show` prints for its own
 	// resolved value (config_cmd.go:817 does strings.Join(v, ", ")), because the
 	// table this value appears in is renderChanges'.
+	//
+	// One text, not two: the write side derives the row's NewRaw from THIS field
+	// (planRawDisplay), so the preview cell and the bytes in config.json cannot
+	// be edited apart. That is only sound while every value below is either
+	// already valid JSON (true, 70, ["change_site","evidence"]) or a bare word
+	// that has to be quoted ("keep") — see planRawDisplay, and
+	// TestBuildPlanEveryChangeCarriesWritableRaw, which writes every starter row
+	// into a real Config and reads it back.
 	value string
 	// rationale is the one-line reason, drawn from the per-key bullets of
 	// docs/jev-compaction.md:312-318. One line is a hard requirement, not
@@ -315,6 +326,7 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 			Key:       planKeyMode,
 			Old:       old,
 			New:       a.SuggestedMode,
+			NewRaw:    planRawString(a.SuggestedMode),
 			Action:    action,
 			Rationale: planModeRationale(resolved.mode, a.SuggestedMode),
 		})
@@ -336,6 +348,7 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 			Key:       planKeyThreshold,
 			Old:       old,
 			New:       planFormatFloat(a.Recommendation.Threshold),
+			NewRaw:    planRawFloat(a.Recommendation.Threshold),
 			Action:    action,
 			Rationale: planThresholdRationale(a.Recommendation),
 		})
@@ -361,6 +374,7 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 			Key:       planKeyThresholds,
 			Old:       old,
 			New:       configFormatFloatMap(valid),
+			NewRaw:    planRawFloatMap(valid),
 			Action:    action,
 			Rationale: planOverridesRationale(a.Recommendation.Source),
 		})
@@ -406,6 +420,7 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 				Key:       starter.key,
 				Old:       configValueUnset,
 				New:       starter.value,
+				NewRaw:    planRawDisplay(starter.value),
 				Action:    configActionSet,
 				Rationale: starter.rationale,
 			})
@@ -662,6 +677,94 @@ func planFormatFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }
 
+// --- the raw text a plan writes ---------------------------------------------
+//
+// planFormatFloat owns how a plan SAYS a value; the helpers here own how it
+// WRITES one, and the split is the point. configChange.New is a display cell
+// (configMaskedValue's vocabulary: a Go string prints bare, a map prints as
+// `k=v, k=v`), while config.json is JSON: quoting the wrong way is not a
+// cosmetic error but a file config silently refuses to use — `keep` unquoted is
+// a parse error, `"keep"` in a number field is a type error, and both reload as
+// the default with a warning nobody reads. So every row buildPlan emits carries
+// the bytes alongside the text, produced by exactly one helper per type.
+//
+// Every one of them returns nil rather than a half-written value on failure,
+// and applySetupPlan treats an empty NewRaw as the planner bug it is (refuse,
+// name the key, write nothing) instead of skipping the row. A value no renderer
+// can spell is therefore never a silent no-op.
+
+// planRawString quotes a string for config.json: compaction-mode "enabled" and
+// compaction-gate-on "keep" are the two plan keys whose display cell drops the
+// quotes the file needs.
+func planRawString(value string) json.RawMessage {
+	return planRawJSON(value)
+}
+
+// planRawFloat is the global threshold as the file will hold it: the SAME
+// 'g' text the row compares against and prints, which is what keeps a row that
+// reads "0.42" from being written as "0.4200000000000001". A value
+// planFormatFloat spells outside JSON (NaN, +Inf — neither can reach here
+// because rule (d) refuses anything <= 0) yields nil, and the write is refused.
+func planRawFloat(value float64) json.RawMessage {
+	raw := json.RawMessage(planFormatFloat(value))
+	if !json.Valid(raw) {
+		return nil
+	}
+	return raw
+}
+
+// planRawFloatMap is compaction-thresholds as compact JSON.
+// configFormatFloatMap's `tool:read=0.2, tool:write=0.35` is a display shape
+// with no JSON equivalent, so the map is rendered here rather than derived from
+// it — but through the same planRawFloat per value, so the numbers in the object
+// are the numbers the rows would print, and json.Marshal's sorted keys keep the
+// whole render deterministic (map iteration order would write a different file
+// on each run).
+func planRawFloatMap(values map[string]float64) json.RawMessage {
+	raw := make(map[string]json.RawMessage, len(values))
+	for key, value := range values {
+		valueRaw := planRawFloat(value)
+		if valueRaw == nil {
+			return nil
+		}
+		raw[key] = valueRaw
+	}
+	return planRawJSON(raw)
+}
+
+// planRawDisplay turns one already-rendered plan value into the JSON text
+// config.json will hold, and it is what lets planStarterSet carry a single
+// string per key instead of a display text plus a JSON text an editor can edit
+// apart from it. The rule is the one the two spellings differ by: a value that
+// is ALREADY valid JSON (true, 70, ["change_site","evidence"]) is the file's
+// text; anything else is a bare word the preview prints unquoted and the file
+// needs quoted ("keep" -> "keep").
+//
+// Which is to say the TYPE is inferred from the text, so this helper is only
+// correct for values that are either JSON or a plain word — the shape every
+// starter key has, and the shape TestBuildPlanEveryChangeCarriesWritableRaw
+// checks by writing each row into a real appconfig.Config field and reading it
+// back through the resolver. A future starter key that must be a quoted string
+// holding JSON, or a number spelled in an exotic way, belongs in a typed field
+// on planStarterKey instead of here.
+func planRawDisplay(value string) json.RawMessage {
+	if raw := json.RawMessage(value); json.Valid(raw) {
+		return raw
+	}
+	return planRawString(value)
+}
+
+// planRawJSON is the one marshalling call behind all of the above: compact, no
+// trailing newline, Go's sorted map keys, and nil on any failure so an
+// un-spellable value becomes a refusal rather than a partial row.
+func planRawJSON(v any) json.RawMessage {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 // planOldString maps a resolved string onto the (action, old) pair of the
 // shared change vocabulary: an empty resolved value is a key the file does not
 // carry, which is a "set"; anything else is a "change".
@@ -772,19 +875,13 @@ const planSetupApplyHostCommand = "late -compaction-setup-apply"
 // container gets one story about its workspace, not two.
 const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 
-// errSetupPlanWriteNotImplemented marks the extension point where the write
-// lands (see the block at the foot of applySetupPlan). It exists as a value so
-// a caller — and a test — can tell "the write has not been built yet" apart
-// from a real refusal with errors.Is, and so the placeholder cannot be
-// mistaken for success by anything that only checks err == nil.
-var errSetupPlanWriteNotImplemented = errors.New("applying a compaction setup plan is not implemented yet")
-
 // applySetupPlan is the single write path shared by the menu and
 // `-compaction-setup-apply`: it decides whether a plan may be written to the
-// destination this run resolved, and (once the write lands) writes it.
+// destination this run resolved, and writes it when nothing refused.
 //
 // Returns the path actually written and the backup taken before it, both "" for
-// every refusal. The destination is chosen by useProject — the project layer
+// every refusal — so a caller reports "written" from the path, never from a nil
+// error alone. The destination is chosen by useProject — the project layer
 // for `-compaction-setup-project-config`, the user layer otherwise — because
 // "which file does the setup change?" is the one question a caller cannot
 // recover from the plan: buildPlan is pure and never chose a file.
@@ -821,6 +918,22 @@ var errSetupPlanWriteNotImplemented = errors.New("applying a compaction setup pl
 // throwaway run whose loaded path evaporates while its workspace file is
 // perfectly durable). env.Durability IS the user layer's answer inside it, so
 // the plan and sync cannot disagree about the same environment.
+//
+// THE WRITE, in this order and no other, is everything past the matrix:
+//
+//  6. stage the plan onto a DEEP COPY of cfg (stageSetupPlan) — the plan's
+//     caller keeps reading its own config until the write is a fact, and a row
+//     whose raw JSON is missing or unparseable is refused HERE, so a plan that
+//     cannot be written in memory never reaches the disk at all, let alone
+//     takes a backup.
+//  7. back up the destination (backupConfigFile) — a backup that cannot be made
+//     aborts before any write, exactly as `late config sync --apply` does; a
+//     destination that does not exist yields "" rather than a backup of nothing.
+//  8. appconfig.SaveConfigTo(staged, dest) — the one writer, so the file gets
+//     late's temp-file-then-rename and 0600 handling. On failure: ("", "", err)
+//     and cfg exactly as it arrived. On success: commit the staged fields back
+//     onto cfg (commitSetupPlan) so an in-process read agrees with the bytes,
+//     then return (dest, backupPath, nil).
 func applySetupPlan(cfg *appconfig.Config, p setupPlan, loadErr error, env configenv.Environment, useProject bool) (writtenPath, backupPath string, err error) {
 	// --- destination: layer first, then its path, and nothing else -----------
 	// No probe here. The refusal messages this function can produce must be
@@ -901,26 +1014,223 @@ func applySetupPlan(cfg *appconfig.Config, p setupPlan, loadErr error, env confi
 		return "", "", errors.New(strings.TrimSuffix(refusal, "\n"))
 	}
 
-	// --- EXTENSION POINT (N7): the write -------------------------------------
-	// Everything above said "no". Reaching here means a plan with changes is
-	// headed for a durable destination, and N7 lands in THIS order and no
-	// other:
-	//
-	//	(a) backupSyncDestination(dest) — a backup that cannot be made aborts
-	//	    before any write, exactly as `late config sync --apply` does;
-	//	(b) stage the plan onto a DEEP COPY of cfg (fresh map/slice/*bool per
-	//	    internal/tui/update.go:952-971), never onto cfg itself — the plan's
-	//	    caller keeps reading its own config until the write is a fact;
-	//	(c) appconfig.SaveConfigTo(staged, dest) — the one writer, so the file
-	//	    gets late's temp-file-then-rename and 0600 handling;
-	//	(d) commit the staged fields back onto cfg ONLY on success, and leave
-	//	    cfg untouched on any failure;
-	//	(e) return (dest, backupPath, nil) plus the scope footer, reusing
-	//	    config_sync.go's syncWhatDidNotChange through the same kind of
-	//	    factoring notDurableRefusal is (factor the text out, never copy it).
-	//
-	// Until then this is the honest answer, and it is an error rather than a
-	// nil so no caller can report a write that did not happen.
-	return "", "", fmt.Errorf("%w: %d change(s) were due for %s (%s layer). Nothing was written.",
-		errSetupPlanWriteNotImplemented, len(p.Changes), dest, layer)
+	// --- 6. stage the plan in memory ------------------------------------------
+	// Nothing above touched the filesystem, and nothing here does either: the
+	// whole plan is applied to a deep copy first, precisely so that the two
+	// failures a write can have are decided while they are still free. A row with
+	// no raw value, or with one that is not JSON, is a planner bug and is refused
+	// by name (stageSetupPlan) — writing the surviving rows would be the silent
+	// partial edit refusal 2 exists to prevent, and skipping the bad row would be
+	// a no-op wearing the plan's "N change(s)" summary.
+	staged, err := stageSetupPlan(cfg, p)
+	if err != nil {
+		return "", "", fmt.Errorf("refusing to write the compaction setup plan to %s: %v. Nothing was written.", dest, err)
+	}
+
+	// --- 7. back up, then write -----------------------------------------------
+	// The order is sync's: a backup that cannot be made aborts BEFORE any byte is
+	// written, because a write that destroys the only copy of a working config is
+	// the one failure this command cannot undo.
+	backupPath, err = backupConfigFile(dest)
+	if err != nil {
+		return "", "", err
+	}
+
+	// --- 8. the write ----------------------------------------------------------
+	// SaveConfigTo is the only writer: temp file in the destination's directory,
+	// 0600 before the first byte, fsync, rename. A missing parent is created 0700
+	// and an existing one is never chmod'ed, which is the policy the project layer
+	// needs (the `.late` directory belongs to the user's repository).
+	if err := appconfig.SaveConfigTo(staged, dest); err != nil {
+		// cfg has not been read or written by any of the above, so "your config is
+		// unchanged" is a fact rather than a rollback claim. The backup is named
+		// when one was taken: a .bak sitting next to a file this call failed to
+		// write is otherwise a mystery the user has to investigate.
+		backupNote := ""
+		if backupPath != "" {
+			backupNote = fmt.Sprintf(" A backup of the previous file is at %s.", backupPath)
+		}
+		return "", "", fmt.Errorf("failed to write the compaction setup plan to %s: %v. The config in this run's memory is unchanged.%s", dest, err, backupNote)
+	}
+
+	// --- 9. commit the write into the caller's config --------------------------
+	// Only now does cfg change: an in-process read after a successful apply agrees
+	// with the file, which is what lets the menu keep running with what it wrote.
+	commitSetupPlan(cfg, p, staged)
+	return dest, backupPath, nil
+}
+
+// stageSetupPlan applies every planned change to a DEEP COPY of cfg and returns
+// that copy, ready for SaveConfigTo. It never touches cfg — the staged-copy-then-
+// swap idiom internal/tui/update.go:952-971 hand-writes for the one map the model
+// picker edits, generalised here because a plan edits an arbitrary set of keys.
+//
+// The copy is the whole reason the write can be refused late and cheaply: the
+// comparison a user read, the values written, and the values committed back are
+// three different things, and only a value that exists twice can be swapped in on
+// success and dropped on failure. Aliasing instead would put one map in two
+// Configs, so a caller mutating its own config afterwards could reach a file that
+// was already written — or, worse, a failed write could leave the caller holding
+// half of a plan.
+//
+// Every failure names the key it refused, and none of them touches the
+// filesystem: the caller must be able to refuse this and still claim it created
+// nothing, so staging precedes the backup by design.
+func stageSetupPlan(cfg *appconfig.Config, p setupPlan) (*appconfig.Config, error) {
+	staged := configDeepCopyConfig(cfg)
+	for _, change := range p.Changes {
+		// An empty NewRaw is not "no value for this key" — a plan row always has a
+		// value, because the row is the value. buildPlan fills NewRaw for every row
+		// it emits; anything else is a hand-built plan or a planner that forgot,
+		// and the answer is to refuse the write, not to skip a row and report
+		// success. A `remove` row would land here too: the setup plan's vocabulary
+		// is set/change only, so deleting is not something it can be asked for.
+		if len(bytes.TrimSpace(change.NewRaw)) == 0 {
+			return nil, fmt.Errorf("the row for %s carries no JSON value to write, which is a planner bug rather than a no-op", change.Key)
+		}
+		if !json.Valid(change.NewRaw) {
+			return nil, fmt.Errorf("the row for %s carries %s, which is not valid JSON, so writing it would leave %s unreadable",
+				change.Key, truncateRenderedValue(configCompact(change.NewRaw), configValueRenderLimit), change.Key)
+		}
+		if err := setConfigFieldFromRaw(staged, change.Key, change.NewRaw); err != nil {
+			return nil, fmt.Errorf("the row for %s cannot be applied: %v", change.Key, err)
+		}
+	}
+	return staged, nil
+}
+
+// setConfigFieldFromRaw writes the raw JSON text of one config key into dst.
+//
+// It decodes through a throwaway Config and copies the result with
+// config_sync.go's setConfigField rather than locating the field here, and that is
+// deliberate: setConfigField owns the json-tag lookup (and the deep copy), so
+// re-deriving tag names in a second place would let the two disagree about which
+// keys exist — the exact drift `late config` avoids everywhere else.
+// encoding/json matches a top-level document key against the very same tags, so
+// `{"compaction-mode":"enabled"}` sets exactly one field, and an unknown key is
+// reported by setConfigField's own "not a setting late declares" rather than being
+// dropped by json's usual tolerance of unknown fields.
+//
+// Going through a decode is also what guarantees freshness: the map, slice or
+// *bool that lands in dst was allocated by this call and aliases nothing the
+// caller holds, so a later caller mutation cannot reach the written file and a
+// later write cannot reach the caller's values.
+func setConfigFieldFromRaw(dst *appconfig.Config, key string, raw json.RawMessage) error {
+	doc, err := json.Marshal(map[string]json.RawMessage{key: raw})
+	if err != nil {
+		// Reachable: json.Marshal validates a json.RawMessage it is handed, so an
+		// invalid value fails here even though stageSetupPlan already checked it.
+		return fmt.Errorf("its value cannot be encoded (%v)", err)
+	}
+	var scratch appconfig.Config
+	if err := json.Unmarshal(doc, &scratch); err != nil {
+		// A type mismatch — `"true"` for an int field, `70` for a string one —
+		// which is a plan that disagrees with the Config struct, and a value the
+		// file would reject on the next load.
+		return fmt.Errorf("its value does not fit the setting late declares (%v)", err)
+	}
+	return setConfigField(dst, &scratch, key)
+}
+
+// configDeepCopyConfig returns a Config that shares no storage with cfg, using
+// the same deep copy `sync` copies fields with. A nil cfg is not an error and is
+// not aliased either: it means "nothing was loaded", which stages as an empty
+// Config — the file a fresh install writes.
+func configDeepCopyConfig(cfg *appconfig.Config) *appconfig.Config {
+	if cfg == nil {
+		return &appconfig.Config{}
+	}
+	return configDeepCopyValue(reflect.ValueOf(cfg)).Interface().(*appconfig.Config)
+}
+
+// commitSetupPlan copies every written key from the staged config back onto the
+// caller's cfg, and is the last thing a successful apply does.
+//
+// It runs per key rather than replacing *cfg wholesale, so a field this plan knew
+// nothing about stays whatever the caller had — the write changed the keys in
+// p.Changes and nothing else. Each copy goes through setConfigField, which deep
+// copies: cfg never ends up holding the same map the writer marshalled, in either
+// direction.
+//
+// A nil cfg has no in-process state to bring in line with the file, so there is
+// nothing to commit — the write stands on its own.
+func commitSetupPlan(cfg *appconfig.Config, p setupPlan, staged *appconfig.Config) {
+	if cfg == nil {
+		return
+	}
+	for _, change := range p.Changes {
+		// Unreachable by construction: stageSetupPlan resolved this same key
+		// against these same tags before the first byte was written, and a write
+		// that already happened is not unwritten by a commit error. Skipping one
+		// field would leave an in-process read behind the file; failing the call
+		// would report a write that succeeded as a failure — and the second is the
+		// worse answer.
+		_ = setConfigField(cfg, staged, change.Key)
+	}
+}
+
+// backupConfigFile copies the current bytes of path to path+".bak" at 0600 and
+// returns that backup path, or "" when there is no file at path to back up. It
+// runs BEFORE any byte is written, and every failure it returns aborts the write:
+// an apply that could not protect the previous file has no business replacing it.
+//
+// The mode is set explicitly rather than trusted to os.WriteFile, which applies it
+// only when it CREATES the file: a replaced .bak must not fall back to the umask,
+// because a backup of a config holds the same model API keys as the config.
+//
+// Why config_sync.go's backupSyncDestination was not reused, even though it does
+// the same copy:
+//
+//   - It answers "is there a file to back up?" by READING the file and forgiving
+//     only os.ErrNotExist. A destination that cannot exist as a path at all —
+//     ENOTDIR, a regular file sitting where the config directory must be — is
+//     then refused as "it exists but cannot be read to be backed up", which names
+//     a file that does not exist and blames the backup for what is the write's own
+//     failure. fileExists (config_sync.go:903) is the package's existing answer,
+//     "a path that cannot be stat'ed is not a file to back up", and using it lets
+//     SaveConfigTo report the real cause instead.
+//   - It returns sync's human note strings alongside the path ("backup: …",
+//     "replacing the existing backup: …"). applySetupPlan returns paths, not
+//     prose: the plan's tail is applyScopeFooter, shared with the menu, and
+//     forwarding sync's notes would hand one backup two wordings — precisely what
+//     notDurableRefusal exists to prevent.
+func backupConfigFile(path string) (string, error) {
+	if !fileExists(path) {
+		// A fresh install: creating config.json must not fabricate a backup of the
+		// file that is not there yet, the same rule refusal 3 enforces for a plan
+		// with nothing to do.
+		return "", nil
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		// It was there a moment ago and cannot be read. Refusing is the only safe
+		// answer: the bytes we cannot read are the bytes a rename would destroy.
+		return "", fmt.Errorf("refusing to write %s: it exists but cannot be read to be backed up: %w", path, err)
+	}
+	backupPath := path + ".bak"
+	if err := os.WriteFile(backupPath, content, 0o600); err != nil {
+		return "", fmt.Errorf("refusing to write %s: could not create the backup %s: %w", path, backupPath, err)
+	}
+	if err := os.Chmod(backupPath, 0o600); err != nil {
+		return "", fmt.Errorf("refusing to write %s: could not secure the backup %s: %w", path, backupPath, err)
+	}
+	return backupPath, nil
+}
+
+// applyScopeFooter is the tail a successful setup apply prints, shared by the
+// future menu (N16) and `-compaction-setup-apply` (N11) so neither can describe
+// the scope of its own write better than the other.
+//
+// It says two things and nothing else: which file was written (the fact a script
+// greps for), and what the write did NOT reach — which is the sentence
+// `late config sync --apply` already prints, reused verbatim rather than
+// paraphrased. It is worth printing here for the same reason it is worth printing
+// there: writing one layer changes nothing about the other. A project file never
+// becomes anyone's ~/.config/late (nothing ever copies it back — late-podman syncs
+// the workspace out and never the config directory), and a user file stays
+// shadowed by the project file inside a container, so the host is where a plain
+// run picks the change up.
+func applyScopeFooter(env configenv.Environment, writtenPath, layer string) string {
+	return fmt.Sprintf("applied the compaction setup plan to %s (%s layer)\n%s",
+		writtenPath, layer, syncWhatDidNotChange(env, layer))
 }

@@ -95,6 +95,22 @@ type configChange struct {
 	// leaves it empty (a diff has no opinion); the compaction setup plan fills
 	// it in, and renderChanges prints it after the action comment.
 	Rationale string
+	// NewRaw is the exact JSON text config.json will hold for New, set only by
+	// planners (never by file-to-file diff, which already has the raw value on
+	// the source side). Renderers ignore it.
+	//
+	// It exists because Old/New are DISPLAY strings, and rendering is lossy in
+	// both directions: compaction-gate-on displays bare `keep` while the file
+	// holds `"keep"`, compaction-protected-roles displays the compact JSON array
+	// `["change_site","evidence"]` while `config show` would print the same
+	// value joined with commas, and a threshold printed from a float can carry
+	// noise the comparison already hid. A writer that reconstructed a value
+	// from New would have to re-guess that type — quoting `keep` as a number or
+	// a bare word both produce a file config refuses to use — so the planner
+	// states the bytes once, next to the text it prints. `json:"-"` keeps it out
+	// of any payload: it is a write-side fact, and the JSON verbs
+	// (configDiffChangeJSON) publish display values on purpose.
+	NewRaw json.RawMessage `json:"-"`
 }
 
 // The three write actions. Constants because a typo in a comparison against a

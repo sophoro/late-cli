@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -1402,20 +1404,36 @@ func TestApplySetupPlanRefusesADestinationThatCannotPersist(t *testing.T) {
 
 	t.Run("a durable home is the case this matrix does not refuse", func(t *testing.T) {
 		// The negative control, and the reason the matrix cannot be a stub that
-		// always errors: with everything in order the call reaches the write
-		// extension point and reports THAT (errors.Is), still without touching a
-		// byte. N7 replaces the sentinel; nothing else here moves.
+		// always errors: with everything in order the call writes. N7 replaced the
+		// not-implemented sentinel here, so this case is now the smallest proof of
+		// the happy path — file written, backup taken, no refusal.
 		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
 		plan := applyReadyPlan(t)
 
 		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, f.durableHost(), false)
-		if !errors.Is(err, errSetupPlanWriteNotImplemented) {
-			t.Fatalf("err = %v, want it to wrap %v", err, errSetupPlanWriteNotImplemented)
+		if err != nil {
+			t.Fatalf("a durable destination with a ready plan must write, got %v", err)
 		}
-		if written != "" || backup != "" {
-			t.Errorf("an unimplemented write reported (%q, %q); nothing was written", written, backup)
+		if written != f.configPath {
+			t.Errorf("writtenPath = %q, want %q", written, f.configPath)
 		}
-		f.assertNothingTouchedDisk(t)
+		if backup != f.configPath+".bak" {
+			t.Errorf("backupPath = %q, want %q", backup, f.configPath+".bak")
+		}
+		content, err := os.ReadFile(f.configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", f.configPath, err)
+		}
+		if !strings.Contains(string(content), `"compaction-threshold": 0.42`) {
+			t.Errorf("the written file does not carry the planned threshold:\n%s", content)
+		}
+		back, err := os.ReadFile(backup)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", backup, err)
+		}
+		if string(back) != f.sentinel {
+			t.Errorf("backup = %q, want the original bytes %q", back, f.sentinel)
+		}
 	})
 
 	t.Run("an unresolvable destination refuses before anything else", func(t *testing.T) {
@@ -1434,5 +1452,569 @@ func TestApplySetupPlanRefusesADestinationThatCannotPersist(t *testing.T) {
 			t.Errorf("refusal %q must say no config directory or workspace could be resolved", msg)
 		}
 		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// --- the write path (N7) -----------------------------------------------------
+//
+// Everything above is the refusal matrix, and every case there is proven with
+// "nothing on disk changed". These are the other half: a plan that clears the
+// matrix DOES touch disk, and the promises that matter there are different — the
+// bytes it replaces survive in a backup, the file that appears is one config will
+// load WITHOUT a warning, a failure part-way through leaves the caller holding
+// exactly what it handed over, and the caller's own Config can never be the
+// reason a file says something it was not told to (nor the other way round).
+
+// fullSetupPlan is a plan with one row of every value type a write has to spell:
+// a quoted string (mode), a bare number (threshold), a JSON object (thresholds),
+// booleans, integers and a JSON array (the whole Step 4.1 starter set). raw is
+// nil — a destination that says nothing — so rule (e) proposes every starter key,
+// and no override is dropped, so the plan carries no Refusal and reaches the
+// write instead of stopping at the matrix.
+func fullSetupPlan(t *testing.T) setupPlan {
+	t.Helper()
+	plan := buildPlan(nil, nil, compaction.Assessment{
+		CurrentMode:   "shadow",
+		SuggestedMode: appconfig.CompactionModeEnabled,
+		Recommendation: compaction.Recommendation{
+			Threshold: 0.42,
+			Source:    "calibrated",
+			Rationale: "calibrated at 1% max loss",
+			Overrides: map[string]float64{"tool:read": 0.2, "tool:write": 0.35},
+		},
+	}, resolvedCompactionKnobs{mode: "shadow", threshold: 0.35})
+	// mode + threshold + thresholds + the ten starter keys.
+	if len(plan.Refusals) != 0 || len(plan.Changes) != 13 {
+		t.Fatalf("fixture plan = %d rows %v with refusals %v, want 13 rows and no refusals",
+			len(plan.Changes), changeActions(plan.Changes), plan.Refusals)
+	}
+	return plan
+}
+
+// TestBuildPlanEveryChangeCarriesWritableRaw pins the invariant applySetupPlan
+// writes against: every row buildPlan emits carries the exact JSON text
+// config.json will hold. Display cells are lossy in both directions —
+// compaction-gate-on prints bare `keep` while the file needs `"keep"`, and a
+// thresholds cell prints `tool:read=0.2` which is not JSON at all — so a writer
+// that reconstructed values from New would have to re-guess every type.
+func TestBuildPlanEveryChangeCarriesWritableRaw(t *testing.T) {
+	plan := fullSetupPlan(t)
+
+	// The spelled-out expectations are the point, not a restatement of the code:
+	// they are what the file will literally contain, quoting and all.
+	wantRaw := map[string]string{
+		planKeyMode:                              `"enabled"`, // a string is quoted in the file, not on the table
+		planKeyThreshold:                         `0.42`,      // the same 'g' text the row prints
+		planKeyThresholds:                        `{"tool:read":0.2,"tool:write":0.35}`,
+		"compaction-profile":                     `true`,
+		"compaction-max-elide-percent":           `70`,
+		"compaction-protected-floor":             `5`,
+		"compaction-injection-threshold-percent": `80`,
+		"compaction-quarantine-rejected":         `true`,
+		"compaction-gate-on":                     `"keep"`,
+		"compaction-protected-roles":             `["change_site","evidence"]`,
+		"compaction-retrieval":                   `true`,
+		planKeyAutocompact:                       `true`,
+		"jev-autocompact-percent":                `99`,
+	}
+
+	staged := &appconfig.Config{}
+	for _, change := range plan.Changes {
+		if len(change.NewRaw) == 0 {
+			t.Errorf("%s: empty NewRaw; every Change must carry the JSON it writes", change.Key)
+			continue
+		}
+		if !json.Valid(change.NewRaw) {
+			t.Errorf("%s: NewRaw %s is not valid JSON", change.Key, change.NewRaw)
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(change.NewRaw, &value); err != nil {
+			t.Errorf("%s: NewRaw %s does not unmarshal: %v", change.Key, change.NewRaw, err)
+		}
+		if want, ok := wantRaw[change.Key]; ok {
+			if got := string(change.NewRaw); got != want {
+				t.Errorf("%s: NewRaw = %s, want %s", change.Key, got, want)
+			}
+		} else {
+			t.Errorf("%s: not in the expected-key table; add it (a row nobody pinned is a row nobody checked)", change.Key)
+		}
+		// The value must fit the field the key names — a plan that spells a bool
+		// as a string is caught here, not by a file the user cannot load.
+		if err := setConfigFieldFromRaw(staged, change.Key, change.NewRaw); err != nil {
+			t.Errorf("%s: NewRaw %s cannot be applied to the Config field: %v", change.Key, change.NewRaw, err)
+		}
+	}
+
+	// Round trip: marshalling what staging produced must reproduce each row's
+	// NewRaw, which is the claim "NewRaw is what the file holds" reduced to
+	// something a test can see without a filesystem.
+	writtenValues := configDocumentValues(staged)
+	for _, change := range plan.Changes {
+		got, ok := writtenValues[change.Key]
+		if !ok {
+			t.Errorf("%s: missing from the marshalled config, so SaveConfigTo would drop it", change.Key)
+			continue
+		}
+		if configCanonicalValue(got) != configCanonicalValue(change.NewRaw) {
+			t.Errorf("%s: config.json would hold %s, the plan promised %s", change.Key, configCompact(got), configCompact(change.NewRaw))
+		}
+	}
+}
+
+// readWrittenPlanConfig loads a file applySetupPlan wrote. It is deliberately NOT
+// appconfig.LoadConfig, which CREATES a config.json when the file is missing (and
+// would turn a "no file was written" assertion into a passing one), and it is
+// deliberately strict: a file the writer left behind that does not parse is a
+// test failure at the spot, not a zero value to compare against.
+func readWrittenPlanConfig(t *testing.T, path string) *appconfig.Config {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	var cfg appconfig.Config
+	if err := json.Unmarshal(content, &cfg); err != nil {
+		t.Fatalf("the written file does not parse: %v\n%s", err, content)
+	}
+	return &cfg
+}
+
+// assertWrittenPlanConfigReadsBack is the data-loss check, mirrored from
+// calibrate_cli_test.go:85-91: every written key must resolve to the value the
+// plan proposed AND every resolver must return an EMPTY warning. A value config
+// quietly rejects is the worst outcome this command could produce — apply reports
+// success, the file carries the key, and the next run behaves as if it had never
+// been written.
+func assertWrittenPlanConfigReadsBack(t *testing.T, cfg *appconfig.Config) {
+	t.Helper()
+	if mode, warning := appconfig.ResolveCompactionMode(cfg); mode != appconfig.CompactionModeEnabled || warning != "" {
+		t.Errorf("ResolveCompactionMode() = (%q, %q), want (\"enabled\", \"\")", mode, warning)
+	}
+	if got, warning := appconfig.ResolveCompactionScoreThreshold(cfg, 0); got != 0.42 || warning != "" {
+		t.Errorf("ResolveCompactionScoreThreshold() = (%v, %q), want (0.42, \"\")", got, warning)
+	}
+	thresholds, warning := appconfig.ResolveCompactionThresholds(cfg)
+	if warning != "" {
+		t.Errorf("ResolveCompactionThresholds() warned: %q", warning)
+	}
+	if len(thresholds) != 2 || thresholds["tool:read"] != 0.2 || thresholds["tool:write"] != 0.35 {
+		t.Errorf("ResolveCompactionThresholds() = %v, want tool:read=0.2 and tool:write=0.35", thresholds)
+	}
+	if got, warning := appconfig.ResolveCompactionProfile(cfg); !got || warning != "" {
+		t.Errorf("ResolveCompactionProfile() = (%v, %q), want (true, \"\")", got, warning)
+	}
+	if got, warning := appconfig.ResolveCompactionMaxElidePercent(cfg); got != 70 || warning != "" {
+		t.Errorf("ResolveCompactionMaxElidePercent() = (%v, %q), want (70, \"\")", got, warning)
+	}
+	if got, warning := appconfig.ResolveCompactionProtectedFloor(cfg); got != 5 || warning != "" {
+		t.Errorf("ResolveCompactionProtectedFloor() = (%v, %q), want (5, \"\")", got, warning)
+	}
+	if got, warning := appconfig.ResolveCompactionInjectionThresholdPercent(cfg); got != 80 || warning != "" {
+		t.Errorf("ResolveCompactionInjectionThresholdPercent() = (%v, %q), want (80, \"\")", got, warning)
+	}
+	if got, warning := appconfig.ResolveCompactionGateOn(cfg); got != "keep" || warning != "" {
+		t.Errorf("ResolveCompactionGateOn() = (%q, %q), want (\"keep\", \"\")", got, warning)
+	}
+	roles, warning := appconfig.ResolveCompactionProtectedRoles(cfg)
+	if warning != "" {
+		t.Errorf("ResolveCompactionProtectedRoles() warned: %q", warning)
+	}
+	if !reflect.DeepEqual(roles, []string{"change_site", "evidence"}) {
+		t.Errorf("ResolveCompactionProtectedRoles() = %v, want [change_site evidence]", roles)
+	}
+	if got, warning := appconfig.ResolveCompactionRetrieval(cfg); !got || warning != "" {
+		t.Errorf("ResolveCompactionRetrieval() = (%v, %q), want (true, \"\")", got, warning)
+	}
+	if enabled, percent, warning := appconfig.ResolveAutocompact(cfg); !enabled || percent != 99 || warning != "" {
+		t.Errorf("ResolveAutocompact() = (%v, %v, %q), want (true, 99, \"\")", enabled, percent, warning)
+	}
+	// The one *bool in the starter set: absent reads as the reference default, so
+	// a write that dropped it would be invisible to every other check here.
+	if got := appconfig.ResolveCompactionQuarantineRejected(cfg); got == nil || !*got {
+		t.Errorf("ResolveCompactionQuarantineRejected() = %v, want a non-nil true", got)
+	}
+}
+
+// TestApplySetupPlanWritesThePlanAndBacksUpTheOriginal is the happy path against
+// a real config root: the file is replaced at 0600, the bytes it replaces are
+// byte-identical in the backup, the new file reloads clean, and a key the plan
+// never mentioned survives — because the write is the caller's config plus the
+// plan, not the plan alone.
+func TestApplySetupPlanWritesThePlanAndBacksUpTheOriginal(t *testing.T) {
+	f := newPlanWriteFixture(t, `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`)
+	env := f.durableHost()
+	plan := fullSetupPlan(t)
+	cfg := &appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}
+
+	written, backup, err := applySetupPlan(cfg, plan, nil, env, false)
+	if err != nil {
+		t.Fatalf("applySetupPlan: %v", err)
+	}
+	if written != f.configPath {
+		t.Errorf("writtenPath = %q, want %q", written, f.configPath)
+	}
+	if backup != f.configPath+".bak" {
+		t.Errorf("backupPath = %q, want %q", backup, f.configPath+".bak")
+	}
+
+	info, err := os.Stat(f.configPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", f.configPath, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("the written file is mode %O, want 0600 (a config carries model keys)", info.Mode().Perm())
+	}
+	backed, err := os.ReadFile(backup)
+	if err != nil {
+		t.Fatalf("the backup is missing: %v", err)
+	}
+	if string(backed) != f.sentinel {
+		t.Errorf("backup = %q, want the original bytes %q", backed, f.sentinel)
+	}
+	if backupInfo, err := os.Stat(backup); err != nil {
+		t.Fatalf("Stat(%s): %v", backup, err)
+	} else if backupInfo.Mode().Perm() != 0o600 {
+		t.Errorf("the backup is mode %O, want 0600 (it holds the same model keys)", backupInfo.Mode().Perm())
+	}
+
+	// The reload IS the assertion that matters: 13 keys written is worth nothing
+	// if config rejects every one of them with a warning and runs on defaults.
+	reloaded := readWrittenPlanConfig(t, f.configPath)
+	assertWrittenPlanConfigReadsBack(t, reloaded)
+	if reloaded.Theme != "gruvbox" {
+		t.Errorf("theme = %q, want gruvbox: the plan writes its rows, not a blank config", reloaded.Theme)
+	}
+
+	// The tail is sync's scope sentence, reused rather than paraphrased, so one
+	// container is not told two stories about what a write reaches.
+	for _, layer := range []string{string(configenv.LayerUser), string(configenv.LayerProject)} {
+		footer := applyScopeFooter(env, written, layer)
+		if !strings.Contains(footer, written) {
+			t.Errorf("footer %q must name the file that was written", footer)
+		}
+		if want := syncWhatDidNotChange(env, layer); !strings.Contains(footer, want) {
+			t.Errorf("footer %q must reuse sync's scope line %q verbatim", footer, want)
+		}
+	}
+}
+
+// TestApplySetupPlanWriteFailureLeavesEverythingAlone covers the ways a write can
+// fail AFTER the matrix said yes, and every one of them must cost the user
+// nothing: a plan row that cannot be written at all (refused before any
+// filesystem access), a destination whose bytes cannot be read into a backup (so
+// the write aborts with nothing replaced), and a SaveConfigTo failure (cfg
+// exactly as it arrived, not one byte of the destination changed, no stray file
+// left behind). The sub-cases run in the order the write does.
+func TestApplySetupPlanWriteFailureLeavesEverythingAlone(t *testing.T) {
+	t.Run("a row with no raw value at all is refused before the backup", func(t *testing.T) {
+		// A row missing its raw value is a BUG, not a no-op: skipping it would
+		// report "13 change(s)" while writing 12, and the user would have no way to
+		// learn which one never landed. So the whole write is refused, and it is
+		// refused while refusing is still free — no backup, no temp file, no
+		// directory, and every refusal from the matrix still ahead of it.
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		plan := fullSetupPlan(t)
+		broken := plan.Changes[0]
+		broken.NewRaw = nil
+		plan.Changes[0] = broken
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, f.durableHost(), false)
+		msg := assertPlanRefused(t, written, backup, err)
+		for _, want := range []string{broken.Key, "carries no JSON value", "Nothing was written"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("refusal %q must contain %q", msg, want)
+			}
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a row whose raw value is not JSON is refused before the backup", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		plan := fullSetupPlan(t)
+		broken := plan.Changes[0]
+		broken.NewRaw = json.RawMessage(`{"unterminated":`)
+		plan.Changes[0] = broken
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, f.durableHost(), false)
+		msg := assertPlanRefused(t, written, backup, err)
+		for _, want := range []string{broken.Key, "is not valid JSON", "Nothing was written"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("refusal %q must contain %q", msg, want)
+			}
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a destination that cannot be backed up is not written to", func(t *testing.T) {
+		// The backup comes first, so a file whose bytes cannot be read stops the
+		// whole write. chmod cannot arrange this (the suite runs as root), but a
+		// DIRECTORY where config.json should be is unreadable in a way nobody can
+		// fix by accident — and whatever lives inside it must still be there after
+		// the refusal.
+		f := newPlanWriteFixture(t, "")
+		if err := os.Mkdir(f.configPath, 0o700); err != nil {
+			t.Fatalf("Mkdir(%s): %v", f.configPath, err)
+		}
+		precious := filepath.Join(f.configPath, "precious.json")
+		if err := os.WriteFile(precious, []byte("the only copy"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", precious, err)
+		}
+		baseline := planTreePaths(t, f.root)
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, fullSetupPlan(t), nil, f.durableHost(), false)
+		msg := assertPlanRefused(t, written, backup, err)
+		if !strings.Contains(msg, "cannot be read to be backed up") {
+			t.Errorf("refusal %q must say the backup could not be made", msg)
+		}
+		missing, added := pathDiff(baseline, planTreePaths(t, f.root))
+		for _, path := range missing {
+			t.Errorf("the refused write deleted %s", path)
+		}
+		for _, path := range added {
+			t.Errorf("the refused write created %s (a backup taken before a write that never happened?)", path)
+		}
+	})
+
+	t.Run("a failed write changes neither the file nor the caller's config", func(t *testing.T) {
+		// How to make SaveConfigTo fail in a suite that runs as ROOT, where a
+		// chmod 0500 would simply be ignored: put a regular FILE where the
+		// destination's parent directory must be. The temp file late writes next
+		// to the destination cannot be created under a non-directory, so the
+		// failure is real, portable, and needs no privileges to arrange.
+		f := newPlanWriteFixture(t, "")
+		blocker := filepath.Join(f.root, "not-a-directory")
+		blockerBytes := []byte("a regular file, sitting where a config directory must be")
+		if err := os.WriteFile(blocker, blockerBytes, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", blocker, err)
+		}
+		dest := filepath.Join(blocker, "config.json")
+		baseline := planTreePaths(t, f.root) // the tree as the call starts
+
+		env := f.durableHost()
+		env.LoadedPath = dest
+		for i := range env.Layers {
+			if env.Layers[i].Layer == configenv.LayerUser {
+				env.Layers[i].Path = dest
+			}
+		}
+
+		cfg := &appconfig.Config{
+			Theme:                        "gruvbox",
+			CompactionMode:               "shadow",
+			CompactionThreshold:          0.35,
+			CompactionThresholds:         map[string]float64{"tool:read": 0.9},
+			CompactionProtectedRoles:     []string{"evidence"},
+			CompactionQuarantineRejected: boolAddr(true),
+		}
+		pristine := configDeepCopyConfig(cfg)
+
+		written, backup, err := applySetupPlan(cfg, fullSetupPlan(t), nil, env, false)
+		msg := assertPlanRefused(t, written, backup, err)
+		if !strings.Contains(msg, "failed to write") || !strings.Contains(msg, dest) {
+			t.Errorf("refusal %q must name the write that failed and where", msg)
+		}
+		// The failure has to be the WRITE's own (SaveConfigTo cannot create its
+		// temp file under a non-directory). Without this the case could quietly
+		// turn into a backup-step refusal and still pass every assertion below.
+		if !strings.Contains(msg, "not a directory") {
+			t.Errorf("refusal %q must quote the write failure, not an earlier check", msg)
+		}
+		// The caller's config is not "rolled back", it was never written to: that
+		// is why a failure can promise this without keeping a shadow copy.
+		if !reflect.DeepEqual(cfg, pristine) {
+			t.Errorf("the failed write changed the caller's config:\n got %+v\nwant %+v", cfg, pristine)
+		}
+		// Nothing at all appeared: no destination, no backup, no abandoned temp
+		// file, and the file that blocked the write is untouched.
+		missing, added := pathDiff(baseline, planTreePaths(t, f.root))
+		for _, path := range missing {
+			t.Errorf("the failed write deleted %s", path)
+		}
+		for _, path := range added {
+			t.Errorf("the failed write created %s", path)
+		}
+		if content, err := os.ReadFile(blocker); err != nil || !bytes.Equal(content, blockerBytes) {
+			t.Errorf("%s changed (err %v): %q", blocker, err, content)
+		}
+	})
+}
+
+// boolAddr is the address of a bool, for the one *bool field a test hands to the
+// writer (compaction-quarantine-rejected) whose absence and falseness are
+// different states.
+func boolAddr(v bool) *bool { return &v }
+
+// TestApplySetupPlanCommitsWrittenValuesBackToTheCaller pins the freshness
+// discipline in both directions. After a successful apply the caller's own Config
+// reads what the file says — an in-process read must not disagree with the bytes
+// the user just approved. And nothing is aliased: the maps and slices the caller
+// handed over were never written into during staging, and mutating the committed
+// config afterwards cannot reach a file that is already written.
+func TestApplySetupPlanCommitsWrittenValuesBackToTheCaller(t *testing.T) {
+	f := newPlanWriteFixture(t, `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`)
+
+	// Values the caller owns, kept under a handle so "staging wrote through into
+	// the caller's own map" is an observable failure rather than a theory.
+	ownThresholds := map[string]float64{"tool:read": 0.9}
+	ownRoles := []string{"evidence"}
+	cfg := &appconfig.Config{
+		Theme:                    "gruvbox",
+		CompactionMode:           "shadow",
+		CompactionThreshold:      0.35,
+		CompactionThresholds:     ownThresholds,
+		CompactionProtectedRoles: ownRoles,
+	}
+
+	written, _, err := applySetupPlan(cfg, fullSetupPlan(t), nil, f.durableHost(), false)
+	if err != nil {
+		t.Fatalf("applySetupPlan: %v", err)
+	}
+
+	// Committed: the caller's config now agrees with the file, key by key.
+	if cfg.CompactionMode != appconfig.CompactionModeEnabled {
+		t.Errorf("cfg.CompactionMode = %q, want enabled: an in-process read must match the file", cfg.CompactionMode)
+	}
+	if cfg.CompactionThreshold != 0.42 {
+		t.Errorf("cfg.CompactionThreshold = %v, want 0.42", cfg.CompactionThreshold)
+	}
+	if len(cfg.CompactionThresholds) != 2 || cfg.CompactionThresholds["tool:read"] != 0.2 || cfg.CompactionThresholds["tool:write"] != 0.35 {
+		t.Errorf("cfg.CompactionThresholds = %v, want the planned pair", cfg.CompactionThresholds)
+	}
+	if !reflect.DeepEqual(cfg.CompactionProtectedRoles, []string{"change_site", "evidence"}) {
+		t.Errorf("cfg.CompactionProtectedRoles = %v, want [change_site evidence]", cfg.CompactionProtectedRoles)
+	}
+	if cfg.CompactionQuarantineRejected == nil || !*cfg.CompactionQuarantineRejected {
+		t.Errorf("cfg.CompactionQuarantineRejected = %v, want a non-nil true", cfg.CompactionQuarantineRejected)
+	}
+	// Direction 1: staging never reached through into the caller's own map or
+	// slice — it applied the plan to a deep copy.
+	if len(ownThresholds) != 1 || ownThresholds["tool:read"] != 0.9 {
+		t.Errorf("staging wrote through into the caller's own map: %v", ownThresholds)
+	}
+	if !reflect.DeepEqual(ownRoles, []string{"evidence"}) {
+		t.Errorf("staging wrote through into the caller's own slice: %v", ownRoles)
+	}
+
+	// Direction 2: what the caller does with its config afterwards cannot reach
+	// the file. Every mutable type the commit handed back is poked, and the bytes
+	// must not move.
+	before, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", written, err)
+	}
+	cfg.CompactionMode = "off"
+	cfg.CompactionThresholds["tool:read"] = 0.05
+	delete(cfg.CompactionThresholds, "tool:write")
+	cfg.CompactionProtectedRoles[0] = "noise"
+	if cfg.CompactionQuarantineRejected != nil {
+		*cfg.CompactionQuarantineRejected = false
+	}
+	ownRoles[0] = "reference"
+	ownThresholds["tool:write"] = 0.99
+
+	after, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", written, err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("mutating the caller's config changed the written file:\n%s\n---\n%s", before, after)
+	}
+	// And the committed values are the plan's, not a window onto the caller's
+	// originals: poking those must not have rewritten what cfg now holds.
+	if len(cfg.CompactionThresholds) != 1 || cfg.CompactionThresholds["tool:read"] != 0.05 {
+		t.Errorf("cfg.CompactionThresholds aliases the caller's original map: %v", cfg.CompactionThresholds)
+	}
+	if cfg.CompactionProtectedRoles[0] != "noise" {
+		t.Errorf("cfg.CompactionProtectedRoles aliases the caller's original slice: %v", cfg.CompactionProtectedRoles)
+	}
+	// The file still reads back as the plan wrote it, warnings and all.
+	assertWrittenPlanConfigReadsBack(t, readWrittenPlanConfig(t, written))
+}
+
+// TestApplySetupPlanFreshInstallCreatesTheFileWithoutABackup is the first-run
+// case: no config.json, no `.late` directory, and no loaded config in memory at
+// all. Nothing may be invented except the file that was asked for — a backup of a
+// file that never existed is a lie in the user's config directory — and the
+// directory late creates for a project config is 0700, the policy SaveConfigTo
+// documents for a path late owns but a repository does not.
+func TestApplySetupPlanFreshInstallCreatesTheFileWithoutABackup(t *testing.T) {
+	f := newPlanWriteFixture(t, "") // no config.json anywhere; `.late` deliberately absent
+	if _, err := os.Stat(f.projectDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s exists (err %v); the fixture must start with no project config directory", f.projectDir, err)
+	}
+	plan := fullSetupPlan(t)
+
+	written, backup, err := applySetupPlan(nil, plan, nil, f.durableHost(), true)
+	if err != nil {
+		t.Fatalf("applySetupPlan: %v", err)
+	}
+	if written != f.projectPath {
+		t.Errorf("writtenPath = %q, want %q", written, f.projectPath)
+	}
+	if backup != "" {
+		t.Errorf("backupPath = %q, want \"\": a destination that does not exist has nothing to back up", backup)
+	}
+	info, err := os.Stat(f.projectPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", f.projectPath, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("the new file is mode %O, want 0600", info.Mode().Perm())
+	}
+	dirInfo, err := os.Stat(f.projectDir)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", f.projectDir, err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("the created %s is mode %O, want 0700", f.projectDir, dirInfo.Mode().Perm())
+	}
+	for _, path := range planTreePaths(t, f.root) {
+		if strings.HasSuffix(path, ".bak") {
+			t.Errorf("a fresh install created a backup of nothing: %s", path)
+		}
+	}
+	// Every planned key survives a reload — the whole reason a nil cfg stages as
+	// a fresh Config rather than writing "null" or an empty document.
+	assertWrittenPlanConfigReadsBack(t, readWrittenPlanConfig(t, f.projectPath))
+
+	t.Run("a key late does not declare does not survive the write", func(t *testing.T) {
+		// The consequence the N5 advisory warns about, shown on the file rather
+		// than in prose: a save marshals the Config struct, so a key from a newer
+		// late (or a typo, or another tool) is dropped. It is stated here so the
+		// warning and the behaviour cannot drift apart.
+		f := newPlanWriteFixture(t, `{"theme":"gruvbox","quantum-tuning":{"warm":true},"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		raw := rawConfig(t, f.sentinel)
+		plan := buildPlan(nil, raw, compaction.Assessment{
+			CurrentMode: "shadow",
+			Recommendation: compaction.Recommendation{
+				Threshold: 0.42, // differs from the resolved 0.35, so one row is due
+				Source:    "calibrated",
+			},
+		}, resolvedCompactionKnobs{mode: "shadow", threshold: 0.35})
+		if len(plan.Changes) != 1 {
+			t.Fatalf("plan = %v, want the one threshold row", changeActions(plan.Changes))
+		}
+		if !strings.Contains(strings.Join(plan.Advisories, "\n"), "saving drops keys late does not know") {
+			t.Errorf("the plan must warn before deleting anything; advisories: %v", plan.Advisories)
+		}
+
+		cfg := &appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}
+		if _, _, err := applySetupPlan(cfg, plan, nil, f.durableHost(), false); err != nil {
+			t.Fatalf("applySetupPlan: %v", err)
+		}
+		keys, err := configenv.RawLayerValues(f.configPath)
+		if err != nil {
+			t.Fatalf("RawLayerValues(%s): %v", f.configPath, err)
+		}
+		if _, ok := keys["quantum-tuning"]; ok {
+			t.Error("the unknown key survived the write; a save marshals the Config struct, so it cannot")
+		}
+		if _, ok := keys["theme"]; !ok {
+			t.Error("a declared key the plan never mentioned was dropped — the write is cfg plus the plan, not the plan alone")
+		}
+		if got, warning := appconfig.ResolveCompactionScoreThreshold(readWrittenPlanConfig(t, f.configPath), 0); got != 0.42 || warning != "" {
+			t.Errorf("the planned threshold did not survive: (%v, %q), want (0.42, \"\")", got, warning)
+		}
 	})
 }
