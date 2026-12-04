@@ -1,7 +1,8 @@
 // compaction_plan.go holds the "make my config match what this run actually
 // did" side of compaction: the snapshot of compaction knobs a normal `late`
 // startup resolves, the plan builder that turns that snapshot into config
-// edits, and the CLI that previews/applies the plan.
+// edits, and the one write path that applies a plan once every refusal has
+// cleared.
 //
 // THE INVARIANT this file exists to protect: the planner must never know more
 // — or less — about compaction than main.go does. Every knob is read from the
@@ -11,10 +12,13 @@
 // default here instead of calling the resolver is the failure mode to avoid:
 // the plan would drift the moment a default changes in internal/config.
 //
-// This step adds the plan type, buildPlan's rules and applySetupPlan's refusal
-// matrix — the checks that decide whether a write is allowed at all — plus the
-// write itself, which runs only after every one of those checks has said yes.
-// The CLI that drives this arrives in the follow-up steps.
+// What lives here, in order: the plan type, buildPlan's pure rules, and
+// applySetupPlan — the refusal matrix that decides whether a write is allowed
+// at all, followed by the write itself, which runs only after every one of
+// those checks has said yes. Nothing here reads flags or prints: the surfaces
+// that drive it are compaction_cli.go (the -compaction-assess and
+// -compaction-setup* flags) and the menu's Compaction step in config_menu.go,
+// and both call applySetupPlan rather than owning a write of their own.
 package main
 
 import (
@@ -102,13 +106,14 @@ type resolvedCompactionKnobs struct {
 // config, through the same appconfig.Resolve* calls main.go makes, in main.go's
 // order, and nothing else.
 //
-// It exists because there is now a SECOND caller of buildPlan: the interactive
-// `late config` menu (config_menu.go) plans from a code path where no
-// compaction flag was ever parsed, so it cannot borrow main()'s local
-// variables. Re-writing the resolver list there is how a planner drifts from the
-// runtime — a default typed twice is a default that changes in one file only —
-// so both callers go through this function and main.go layers on top of it ONLY
-// what a config cannot know:
+// It exists because buildPlan's two surfaces — the CLI and the interactive
+// `late config` menu (config_menu.go) — must resolve one identical snapshot, and
+// the menu plans from a code path where no compaction flag was ever parsed, so
+// it cannot borrow main()'s local variables. Re-writing the resolver list there
+// is how a planner drifts from the runtime — a default typed twice is a default
+// that changes in one file only — so both surfaces resolve through this function
+// (main.go calls it for the CLI path and hands the snapshot down) and main.go
+// layers on top of it ONLY what a config cannot know:
 //
 //   - the -compaction-mode flag override,
 //   - the explicitly-passed -compaction-threshold value,
@@ -492,7 +497,7 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 		}
 	}
 
-	// --- advisories (N5): the five things this plan knows but will NOT write ---
+	// --- advisories: the five things this plan knows but will NOT write ---
 	//
 	// Every one of these is INFORMATION, never a configChange and never a
 	// refusal: a flag owns the key, the environment cannot support the mode, the
@@ -911,20 +916,30 @@ func planSummary(changes []configChange) string {
 
 // --- applying a plan ----------------------------------------------------------
 //
-// applySetupPlan is the ONE write path for a compaction setup plan: the future
-// menu (N16) and `-compaction-setup-apply` (N11) both call it, so "the menu is
-// safer than the flag" cannot be true, and neither can "the flag is riskier
-// than the menu". This step is the refusal matrix: everything that must be true
-// BEFORE a byte is written. The write itself is the marked extension point at
-// the foot of the function.
+// applySetupPlan is the ONE write path for a compaction setup plan. Both
+// surfaces that can write one go through it — the Compaction step of the
+// interactive menu (config_menu.go) and `-compaction-setup-apply`
+// (compaction_cli.go) — so "the menu is safer than the flag" cannot be true,
+// and neither can "the flag is riskier than the menu".
 //
-// THE RULE THAT MAKES THE ORDER MATTER: every refusal below returns before the
-// function touches the filesystem — no stat, no open, no mkdir, no temp file,
-// no backup. A user who is refused must be able to find their home directory
-// exactly as they left it, including the directories that did not exist yet,
-// because the promise this command makes is "either the plan is applied or
-// nothing happened", and "nothing happened except an empty .late directory and
-// a stray backup" is the failure mode that destroys trust in the whole flow.
+// The function has two halves, and the order between them is the safety
+// argument: THE REFUSAL MATRIX FIRST, THEN THE WRITE.
+//
+// THE RULE THAT MAKES THE ORDER MATTER: every refusal in the first half returns
+// before the function touches the filesystem — no stat, no open, no mkdir, no
+// temp file, no backup. A user who is refused must be able to find their home
+// directory exactly as they left it, including the directories that did not
+// exist yet, because the promise this command makes is "either the plan is
+// applied or nothing happened", and "nothing happened except an empty .late
+// directory and a stray backup" is the failure mode that destroys trust in the
+// whole flow.
+//
+// The second half is the write, and it is the only code in late that writes a
+// setup plan: stage the plan onto a deep copy of the caller's config, back up
+// the destination, put the staged file in place with appconfig.SaveConfigTo,
+// and commit the written values back onto the caller's cfg only once that
+// rename has succeeded. Both halves are numbered 0-9 on applySetupPlan itself,
+// in the order they run.
 
 // planSetupApplyHostCommand is the command the shared host-guidance line echoes
 // when a setup apply is refused: the invocation the user would have typed, from
@@ -935,9 +950,11 @@ const planSetupApplyHostCommand = "late -compaction-setup-apply"
 
 // planSetupWorkspaceOptIn is the setup plan's spelling of the one in-run
 // destination that DOES persist, plugged into the shared sentence
-// (config_sync.go's syncWorkspaceAlternativeLine). The flag name is the one the
-// rollout adds in N8; the sentence it lands in is sync's, unchanged, so a
-// container gets one story about its workspace, not two.
+// (config_sync.go's syncWorkspaceAlternativeLine). It names
+// `-compaction-setup-project-config`, the flag this surface already accepts and
+// validates (compaction_cli.go), because a plan refused for durability has to
+// point at a command that exists. The sentence it lands in is sync's, unchanged,
+// so a container gets one story about its workspace, not two.
 const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 
 // applySetupPlan is the single write path shared by the menu and
@@ -998,9 +1015,13 @@ const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
 //     destination that does not exist yields "" rather than a backup of nothing.
 //  8. appconfig.SaveConfigTo(staged, dest) — the one writer, so the file gets
 //     late's temp-file-then-rename and 0600 handling. On failure: ("", "", err)
-//     and cfg exactly as it arrived. On success: commit the staged fields back
-//     onto cfg (commitSetupPlan) so an in-process read agrees with the bytes,
-//     then return (dest, backupPath, nil).
+//     and cfg exactly as it arrived, with the backup named in the message when
+//     one was taken, because a .bak beside a file this call did not write is
+//     otherwise a mystery the user has to investigate.
+//  9. commitSetupPlan — only once the rename has succeeded: the staged values
+//     are copied back onto cfg so an in-process read agrees with the bytes
+//     (that is what lets the menu keep running on what it just wrote), then
+//     return (dest, backupPath, nil).
 func applySetupPlan(cfg *appconfig.Config, p setupPlan, loadErr error, env configenv.Environment, useProject bool) (writtenPath, backupPath string, err error) {
 	// --- destination: layer first, then its path, and nothing else -----------
 	// Resolved by compactionDestination, the same helper the assess report, the
@@ -1284,7 +1305,7 @@ func backupConfigFile(path string) (string, error) {
 }
 
 // applyScopeFooter is the tail a successful setup apply prints, shared by the
-// future menu (N16) and `-compaction-setup-apply` (N11) so neither can describe
+// menu's Compaction step and `-compaction-setup-apply` so neither can describe
 // the scope of its own write better than the other.
 //
 // It says two things and nothing else: which file was written (the fact a script

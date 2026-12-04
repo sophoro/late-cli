@@ -1,13 +1,19 @@
 // compaction_cli.go holds the CLI surface of the compaction setup flow: the
-// five -compaction-setup*/-compaction-assess* booleans, and the single rule
-// that decides which combinations of them mean anything at all.
+// five -compaction-setup*/-compaction-assess* booleans, the three older
+// compaction diagnostics they must not be combined with (-replay-shadow,
+// -calibrate-compaction, -check-compaction), and the single rule that decides
+// which combinations of them mean anything at all.
 //
 // THE INVARIANT: validateCompactionSetupFlags is the ONLY place these
 // combinations are judged. main()'s dispatch, the interactive menu and the
 // tests all ask it and act on what it returns, so the menu and the flags
 // cannot disagree about what a legal invocation is — a combination the menu
 // will not offer can never be reached by typing it, and one the flags reject
-// can never be talked into running from the menu.
+// can never be talked into running from the menu. main.go asks it TWICE, from
+// two positions that exist for different reasons (early, before the
+// diagnostics can print and exit, and again inside runCompactionSetupCLI); two
+// calls of one rule is redundancy, two rules would be drift, and this file is
+// what keeps them the same sentence.
 //
 // The file is deliberately pure: it reads no file, no environment and no
 // global, never names the flag package, and reaches outside itself only for
@@ -18,9 +24,10 @@
 // unmasked in another, and syncDestinationFate, so the envelope cannot claim a
 // write would persist where applySetupPlan refuses to write. main.go owns
 // flag.CommandLine and the order of the dispatch branches, so it parses the
-// flags and hands the five booleans over; that is what makes the rules testable
-// without running main(), and what keeps -h rendering single-sourced with the
-// registrations themselves.
+// flags and hands the selection over — the five setup booleans plus which
+// diagnostics the same command line asked for; that is what makes the rules
+// testable without running main(), and what keeps -h rendering single-sourced
+// with the registrations themselves.
 //
 // THE ONE EXCEPTION is the block at the bottom of the file: the dispatch
 // (runCompactionSetupCLI) and the three runners it routes to. They are the only
@@ -62,10 +69,20 @@ import (
 	"late/internal/configenv"
 )
 
-// compactionSetupFlags is the five setup/assess booleans exactly as parsed —
-// no defaults, no resolution, no config: just which of the five the user
-// passed. Field names mirror the flag names, so a reader moving between
-// main.go's registrations and the dispatch branch never has to translate.
+// compactionSetupFlags is what the command line asked a compaction-setup run to
+// do, exactly as parsed — no defaults, no resolution, no config: which of the
+// five setup/assess flags the user passed, plus which of the three older
+// compaction diagnostics the SAME command line passed. Field names mirror the
+// flag names, so a reader moving between main.go's registrations and the
+// dispatch branch never has to translate.
+//
+// The three diagnostics are here because they are the one category of flag this
+// surface can be paired with catastrophically and silently: each of them prints
+// its own report and exits main() BEFORE the setup dispatch, so
+// `-compaction-setup-apply -check-compaction` runs a preflight, exits with the
+// PREFLIGHT's status, and writes no plan. A CI script reading that exit code
+// believes it wrote a plan. They are not "modes" and never compete for a route
+// — they are the reason the validator has to see more than the five booleans.
 type compactionSetupFlags struct {
 	// setup: the interactive config/compaction menu, which confirms before it
 	// writes anything.
@@ -82,17 +99,33 @@ type compactionSetupFlags struct {
 	// instead of the user layer. A destination selector, never a mode: with no
 	// write in the run it selects nothing.
 	projectConfig bool
+
+	// replayShadow: -replay-shadow, whose value is the threshold list; "" means
+	// the flag was not passed, exactly as flag.String reports it.
+	replayShadow string
+	// calibrateCompaction: -calibrate-compaction, the fit sibling of the replay.
+	calibrateCompaction bool
+	// checkCompaction: -check-compaction, the live preflight. It exits later
+	// than the other two (config has to load first) but just as surely before
+	// the setup dispatch.
+	checkCompaction bool
 }
 
-// requested reports whether this run named ANY of the five flags. main.go's
-// dispatch branch uses it as its single entry condition, and it deliberately
-// includes the two modifiers (assessJSON, projectConfig) that name no mode of
-// their own: `-compaction-assess-json` on its own must reach
+// requested reports whether this run named ANY of the five setup/assess
+// flags. main.go's dispatch branch uses it as its single entry condition, and it
+// deliberately includes the two modifiers (assessJSON, projectConfig) that name
+// no mode of their own: `-compaction-assess-json` on its own must reach
 // validateCompactionSetupFlags and get the one sentence that explains it, not a
 // silent no-op and not a second, slightly different rule written inline in
 // main(). Two rules for one surface is how a CLI ends up accepting from the
 // flags what the menu refuses, which is exactly what this file exists to
 // prevent.
+//
+// It deliberately ignores the three diagnostics: a plain `-replay-shadow` /
+// `-calibrate-compaction` / `-check-compaction` run is not a compaction-setup
+// run, and must stay exactly the run it was before this struct knew about them.
+// The diagnostics matter to the rules only as what a setup flag may NOT be
+// paired with — see validateCompactionSetupFlags.
 func (f compactionSetupFlags) requested() bool {
 	return f.setup || f.assess || f.assessJSON || f.apply || f.projectConfig
 }
@@ -116,12 +149,51 @@ func isCompactionSetupFlagName(name string) bool {
 	return false
 }
 
+// compactionSetupFamily names the five setup/assess flags in the order main.go
+// registers them, each with the one clause saying what a run that passes it is
+// asking for. It backs the diagnostic-conflict rules below, so the order is also
+// the order those problems are reported in — deterministic, because these
+// strings are printed at a terminal and asserted by a test, never assembled from
+// a map walk.
+var compactionSetupFamily = []struct {
+	flag string
+	want string
+	set  func(compactionSetupFlags) bool
+}{
+	{"-compaction-setup", "open the setup menu", func(f compactionSetupFlags) bool { return f.setup }},
+	{"-compaction-assess", "print the recommendation", func(f compactionSetupFlags) bool { return f.assess }},
+	{"-compaction-assess-json", "print that report as JSON", func(f compactionSetupFlags) bool { return f.assessJSON }},
+	{"-compaction-setup-apply", "write the plan", func(f compactionSetupFlags) bool { return f.apply }},
+	{"-compaction-setup-project-config", "write to the project layer", func(f compactionSetupFlags) bool { return f.projectConfig }},
+}
+
+// compactionEarlyDiagnostics names the three read-only compaction diagnostics that
+// main.go runs BEFORE the setup dispatch, in the order main.go reaches them,
+// each with the one clause saying what it prints before it exits.
+//
+// These three are the whole of the conflict class: they are the only flags that
+// answer a command line by printing and calling os.Exit (or returning from
+// main()) ahead of the dispatch, which is what makes pairing them with a setup
+// flag silent rather than merely odd. They are NOT judged against each other
+// here — which of them wins when two are passed is the pre-existing precedence
+// of main.go's branches, not something this rule set ever owned.
+var compactionEarlyDiagnostics = []struct {
+	flag string
+	did  string
+	set  func(compactionSetupFlags) bool
+}{
+	{"-replay-shadow", "prints the shadow-log replay table", func(f compactionSetupFlags) bool { return f.replayShadow != "" }},
+	{"-calibrate-compaction", "prints the fitted keep thresholds", func(f compactionSetupFlags) bool { return f.calibrateCompaction }},
+	{"-check-compaction", "prints the compaction preflight report", func(f compactionSetupFlags) bool { return f.checkCompaction }},
+}
+
 // validateCompactionSetupFlags returns the one-line problems with this
-// combination of setup/assess flags, or nil when the combination says exactly
-// one thing. It never repairs a combination and never guesses which flag the
-// user meant: the whole job is to name the offending flags and say what to run
-// instead, because every one of these pairs is ambiguous in a way only the
-// user can settle (which one of "ask me" and "do not ask me" did they mean?).
+// combination of setup/assess flags and compaction diagnostics, or nil when the
+// combination says exactly one thing. It never repairs a combination and never
+// guesses which flag the user meant: the whole job is to name the offending flags
+// and say what to run instead, because every one of these pairs is ambiguous in a
+// way only the user can settle (which one of "ask me" and "do not ask me" did
+// they mean?).
 //
 // The rules, and the reason each exists:
 //
@@ -137,9 +209,22 @@ func isCompactionSetupFlagName(name string) bool {
 //   - projectConfig with neither apply nor setup: it picks the file a write
 //     goes to, and this run writes nothing. Accepting it would let a
 //     read-only run advertise that it targeted the project layer.
+//   - ANY of the five setup flags with ANY of the three diagnostics, ONE
+//     PROBLEM PER CONFLICTING PAIR: the diagnostic runs first and exits, so
+//     the setup half of the command line never happens. Unlike the four rules
+//     above this one is not about meaning two things — it is about doing one
+//     thing while reporting another. -compaction-setup-apply -check-compaction
+//     exits with the PREFLIGHT's status after writing nothing, and a script
+//     that reads that 0 as "the plan was written" is wrong in the direction
+//     that costs the most: the config it believes is set is not set. A pair is
+//     reported per pair (not one line naming everything) because the advice
+//     differs per pair, and because a user who passed three flags deserves to
+//     learn which of them cost which.
 //
-// An empty set is nil, not a problem: nothing was requested, so nothing can
-// be wrong.
+// An empty set is nil, not a problem: nothing was requested, so nothing can be
+// wrong. A diagnostic-only set is nil for the same reason — a plain
+// -replay-shadow / -calibrate-compaction / -check-compaction run is exactly the
+// run it always was, and must stay byte-for-byte identical.
 func validateCompactionSetupFlags(f compactionSetupFlags) []string {
 	var problems []string
 
@@ -154,6 +239,26 @@ func validateCompactionSetupFlags(f compactionSetupFlags) []string {
 	}
 	if f.projectConfig && !f.apply && !f.setup {
 		problems = append(problems, "-compaction-setup-project-config selects the file a write lands in and this run writes nothing: pass it with -compaction-setup-apply or -compaction-setup.")
+	}
+
+	// The diagnostic conflicts. Both names must appear in the message: a user
+	// who typed eight flags has to be able to find the two this sentence is
+	// about, and the advice has to be the literal pair of commands that works.
+	// It stays one line and opens with a flag name, like every other problem.
+	if f.requested() {
+		for _, s := range compactionSetupFamily {
+			if !s.set(f) {
+				continue
+			}
+			for _, d := range compactionEarlyDiagnostics {
+				if !d.set(f) {
+					continue
+				}
+				problems = append(problems, fmt.Sprintf(
+					"%s (%s) never runs: %s %s and exits before the compaction setup flow is reached, so this command line did only the diagnostic — run %s on its own, then %s on its own.",
+					s.flag, s.want, d.flag, d.did, d.flag, s.flag))
+			}
+		}
 	}
 
 	return problems
@@ -1178,7 +1283,12 @@ func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolv
 //     line has no single meaning must not go and measure things, because the
 //     report it prints would be about a question nobody asked. 2 is the code
 //     the flag package itself uses for a bad command line, and it is what a
-//     script sees.
+//     script sees. main.go already asked this same question before its
+//     diagnostic branches could run (it must, or -compaction-setup-apply
+//     -check-compaction would exit with the preflight's status), so on every
+//     path from main() this call sees a command line the early call already
+//     accepted and prints nothing: it is here for the direct callers — the
+//     tests, and any future entry point — and it can never print twice.
 //  2. ONE door to compaction.Assess (onceCompactionAssess), on the resolved
 //     backend and mode, with the caller's maxLoss/minUsed passed verbatim
 //     (compaction.Assess reads NaN/out-of-range maxLoss and any minUsed below 1
@@ -1217,7 +1327,10 @@ func runCompactionSetupCLI(out, errOut io.Writer, env configenv.Environment, fla
 		// Nothing was asked for, so nothing is read: main.go's dispatch does not
 		// even reach this function in that state, and reading a shadow log to
 		// answer a command line that named no command would be a side effect
-		// with no owner.
+		// with no owner. Diagnostics alone (replayShadow, calibrateCompaction,
+		// checkCompaction) land here too and still return 0: they are main.go's
+		// branches to run, never this dispatch's, and their own runs print and
+		// exit long before this point.
 		return 0
 	}
 

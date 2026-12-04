@@ -183,6 +183,51 @@ func main() {
 		return
 	}
 
+	// --- the compaction setup flags are judged HERE, before anything can exit --
+	//
+	// The three diagnostics below (-replay-shadow, -calibrate-compaction, and
+	// -check-compaction further down, after the config load) each print their
+	// own report and leave the process. They used to win a command line that
+	// also asked for a compaction setup command: `late -compaction-setup-apply
+	// -check-compaction` ran the preflight, exited with the PREFLIGHT's status
+	// and wrote no plan — silently, and a CI script reading that exit code
+	// believed it had configured something. `docs/jev-compaction.md` documents
+	// exit 2 for an ambiguous command line; this is where it earns that.
+	//
+	// THE POSITION IS THE FIX. validateCompactionSetupFlags owns every rule
+	// (compaction_cli.go remains the only place combinations are judged; the
+	// dispatch block far below calls the same function again for direct
+	// callers), but a rule asked after the diagnostics have exited is a rule
+	// nobody hears — so the early call sits in the same slot as the other
+	// early flag validation (validateContinueFlags, below), ahead of every
+	// branch that can leave. TestCompactionSetupDiagnosticCheckOrderInMain
+	// pins that order, because nothing else here can: main() never runs under
+	// `go test`, so moving this call ten lines down breaks the bug's fix and
+	// every test.
+	//
+	// It is pure — no config load, no shadow-log read, nothing written — and
+	// prints NOTHING unless the command line both names a setup flag and names
+	// a diagnostic. A plain -replay-shadow / -calibrate-compaction /
+	// -check-compaction run therefore stays byte-for-byte the run it was.
+	if problems := validateCompactionSetupFlags(compactionSetupFlags{
+		setup:               *compactionSetupReq,
+		assess:              *compactionAssessReq,
+		assessJSON:          *compactionAssessJSONReq,
+		apply:               *compactionSetupApplyReq,
+		projectConfig:       *compactionSetupProjectConfigReq,
+		replayShadow:        *replayShadowReq,
+		calibrateCompaction: *calibrateReq,
+		checkCompaction:     *checkCompactionReq,
+	}); len(problems) > 0 {
+		for _, problem := range problems {
+			fmt.Fprintf(os.Stderr, "Error: %s\n", problem)
+		}
+		// 2 = the flag package's own code for a bad command line, and the code
+		// runCompactionSetupCLI returns for the same problems: one ambiguous
+		// command line, one exit status, whichever call noticed it.
+		os.Exit(2)
+	}
+
 	// -replay-shadow: read-only offline replay of the default shadow log —
 	// one kept/relocated/tokens-saved/still-missed row per given threshold
 	// (re-decided from the recorded scores, no scorer round trip) plus the
@@ -871,12 +916,22 @@ func main() {
 	// artefact. configEnv is the single configenv.Detect() result main() already
 	// measured above (Detect probes the directory with a real file, so it runs
 	// exactly once per process); this path just hands that measurement down.
+	//
+	// The three diagnostic fields ride along even though the early check at the
+	// top of main() already refused every combination that mixes them with a
+	// setup flag: runCompactionSetupCLI validates the command line it is handed,
+	// so this struct says what the command line WAS rather than what survived a
+	// filter. Nothing prints twice — reaching this call with a conflict would
+	// mean the early check had already exited.
 	setupFlags := compactionSetupFlags{
-		setup:         *compactionSetupReq,
-		assess:        *compactionAssessReq,
-		assessJSON:    *compactionAssessJSONReq,
-		apply:         *compactionSetupApplyReq,
-		projectConfig: *compactionSetupProjectConfigReq,
+		setup:               *compactionSetupReq,
+		assess:              *compactionAssessReq,
+		assessJSON:          *compactionAssessJSONReq,
+		apply:               *compactionSetupApplyReq,
+		projectConfig:       *compactionSetupProjectConfigReq,
+		replayShadow:        *replayShadowReq,
+		calibrateCompaction: *calibrateReq,
+		checkCompaction:     *checkCompactionReq,
 	}
 	if setupFlags.requested() {
 		// The snapshot buildPlan reads. Everything that is a pure function of

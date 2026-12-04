@@ -75,13 +75,16 @@ func setupFlagsDesc(f compactionSetupFlags) string {
 		{"compaction-assess-json", f.assessJSON},
 		{"compaction-setup-apply", f.apply},
 		{"compaction-setup-project-config", f.projectConfig},
+		{"replay-shadow", f.replayShadow != ""},
+		{"calibrate-compaction", f.calibrateCompaction},
+		{"check-compaction", f.checkCompaction},
 	} {
 		if c.set {
 			on = append(on, "-"+c.name)
 		}
 	}
 	if len(on) == 0 {
-		return "(no compaction setup flags)"
+		return "(no compaction setup or diagnostic flags)"
 	}
 	return strings.Join(on, " ")
 }
@@ -233,7 +236,9 @@ func namesAll(msg string, names []string) bool {
 }
 
 // namesAnySetFlag reports whether msg names at least one of the flags that is
-// true in f.
+// true in f. The three diagnostics are in the list because a problem may now be
+// about one of them — but a problem that named ONLY a diagnostic would still
+// fail this, because every message opens with the setup flag it is refusing.
 func namesAnySetFlag(msg string, f compactionSetupFlags) bool {
 	for _, c := range []struct {
 		label string
@@ -244,6 +249,9 @@ func namesAnySetFlag(msg string, f compactionSetupFlags) bool {
 		{"-compaction-assess-json", f.assessJSON},
 		{"-compaction-setup", f.setup},
 		{"-compaction-assess", f.assess},
+		{"-replay-shadow", f.replayShadow != ""},
+		{"-calibrate-compaction", f.calibrateCompaction},
+		{"-check-compaction", f.checkCompaction},
 	} {
 		if c.set && strings.Contains(msg, c.label) {
 			return true
@@ -252,7 +260,329 @@ func namesAnySetFlag(msg string, f compactionSetupFlags) bool {
 	return false
 }
 
-// TestCompactionSetupFlagsGroupedUnderCompaction pins the help side: all five
+// --- setup flag × diagnostic -------------------------------------------------
+//
+// compactionSetupSelections and compactionDiagnosticSelections restate by hand
+// the two sides of the diagnostic-exclusion rule: the five flags that ask a run
+// to DO something with the compaction setup flow, and the three read-only
+// diagnostics that print their own report and leave the process before that flow
+// is ever reached. They are written here rather than derived from
+// compaction_cli.go's own lists for the same reason compactionSetupRules restates
+// the older four exclusions: a table generated FROM the production list cannot
+// notice the day that list quietly drops an entry, and the whole value of this
+// rule is that 5 × 3 = 15 combinations are all refused.
+var compactionSetupSelections = []struct {
+	name string
+	flag string
+	set  func(*compactionSetupFlags)
+}{
+	{"setup", "-compaction-setup", func(f *compactionSetupFlags) { f.setup = true }},
+	{"assess", "-compaction-assess", func(f *compactionSetupFlags) { f.assess = true }},
+	{"assess-json", "-compaction-assess-json", func(f *compactionSetupFlags) { f.assessJSON = true }},
+	{"apply", "-compaction-setup-apply", func(f *compactionSetupFlags) { f.apply = true }},
+	{"project-config", "-compaction-setup-project-config", func(f *compactionSetupFlags) { f.projectConfig = true }},
+}
+
+var compactionDiagnosticSelections = []struct {
+	name string
+	flag string
+	set  func(*compactionSetupFlags)
+}{
+	{"replay-shadow", "-replay-shadow", func(f *compactionSetupFlags) { f.replayShadow = "0.10,0.35" }},
+	{"calibrate-compaction", "-calibrate-compaction", func(f *compactionSetupFlags) { f.calibrateCompaction = true }},
+	{"check-compaction", "-check-compaction", func(f *compactionSetupFlags) { f.checkCompaction = true }},
+}
+
+// TestValidateCompactionSetupFlagsConflictsWithDiagnostics is the table of those
+// 15 pairs. Each must be refused with ONE message that names BOTH flags, is one
+// line, says the true reason (the diagnostic prints and exits first, so the setup
+// half of the command line never happens) and says what to run instead; each must
+// be exit-worthy (runCompactionSetupCLI returns 2, prints one Error line per
+// problem, prints no report and reads no shadow log); and each must ADD exactly
+// that one problem to whatever the setup flag alone already produced — which is
+// how the four pre-existing rules are covered against regression on this axis.
+//
+// The silent half of the bug is the reason this test exists: before the rule,
+// `late -compaction-setup-apply -check-compaction` ran the preflight, exited with
+// the preflight's status, and wrote no plan. A script read that 0 as success.
+func TestValidateCompactionSetupFlagsConflictsWithDiagnostics(t *testing.T) {
+	// Non-vacuity of the tables: five setup flags and three diagnostics, so the
+	// loop below really does enumerate the 15 pairs and not a shrunk set.
+	if len(compactionSetupSelections) != 5 || len(compactionDiagnosticSelections) != 3 {
+		t.Fatalf("want 5 setup selections × 3 diagnostics, got %d × %d", len(compactionSetupSelections), len(compactionDiagnosticSelections))
+	}
+
+	forceCompactionSetupTTY(t, false)
+	counter := stubCompactionAssess(t, noChangeAssessment(), nil)
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.environment(configenv.ReadOnlyMount, true)
+
+	for _, s := range compactionSetupSelections {
+		for _, d := range compactionDiagnosticSelections {
+			t.Run(s.name+"+"+d.name, func(t *testing.T) {
+				var bare compactionSetupFlags
+				s.set(&bare)
+				combined := bare
+				d.set(&combined)
+
+				// What the SAME setup flag produced with no diagnostic on the
+				// command line, so "exactly one problem added, nothing changed" is
+				// measured against the old rules instead of asserted from prose.
+				before := validateCompactionSetupFlags(bare)
+				problems := validateCompactionSetupFlags(combined)
+
+				var pair []string
+				var rest []string
+				for _, p := range problems {
+					if strings.Contains(p, s.flag) && strings.Contains(p, d.flag) {
+						pair = append(pair, p)
+						continue
+					}
+					rest = append(rest, p)
+				}
+				if len(pair) != 1 {
+					t.Fatalf("the %s + %s pair must produce exactly one problem naming both flags, got %d of %q", s.flag, d.flag, len(pair), problems)
+				}
+				if !slices.Equal(rest, before) {
+					t.Errorf("adding %s to %s must add exactly the conflict problem and leave the existing rules' output alone: before %q, after %q", d.flag, s.flag, before, problems)
+				}
+
+				msg := pair[0]
+				if strings.ContainsAny(msg, "\n\r") {
+					t.Errorf("problem must be one line, got %q", msg)
+				}
+				if !strings.HasPrefix(msg, s.flag) {
+					t.Errorf("problem must open by naming the setup flag the run passed (%s), got %q", s.flag, msg)
+				}
+				// Each flag named at least twice: once in the complaint, once in the
+				// advice. A message that blames both but tells the user to run only
+				// one of them is not yet a fix.
+				if n := strings.Count(msg, s.flag); n < 2 {
+					t.Errorf("%s must appear in the complaint AND the advice (found %d): %q", s.flag, n, msg)
+				}
+				if n := strings.Count(msg, d.flag); n < 2 {
+					t.Errorf("%s must appear in the complaint AND the advice (found %d): %q", d.flag, n, msg)
+				}
+				if !strings.Contains(msg, "exits") {
+					t.Errorf("problem must say WHY the pair is refused (the diagnostic prints and exits first): %q", msg)
+				}
+				if !strings.Contains(msg, "run "+d.flag) || !strings.Contains(msg, "on its own") {
+					t.Errorf("problem must say what to run instead, as runnable flags: %q", msg)
+				}
+
+				// Exit-worthy, through the one dispatch: 2, one line per problem, no
+				// report, and not one measurement taken for a command line that has
+				// no single meaning.
+				var out, errOut bytes.Buffer
+				calls := counter.calls
+				code := runCompactionSetupCLI(&out, &errOut, env, combined, shadowResolved(), math.NaN(), 0)
+				if code != 2 {
+					t.Errorf("%s %s: exit code = %d, want 2 (usage)", s.flag, d.flag, code)
+				}
+				if out.String() != "" {
+					t.Errorf("%s %s: an ambiguous command line must print no report, got:\n%s", s.flag, d.flag, out.String())
+				}
+				lines := setupProblemLines(t, errOut.String())
+				if len(lines) != len(problems) {
+					t.Errorf("%s %s: printed %d problem line(s), want %d:\n%s", s.flag, d.flag, len(lines), len(problems), errOut.String())
+				}
+				for _, line := range lines {
+					if !namesAnySetFlag(line, combined) {
+						t.Errorf("%s %s: problem %q names no flag that was passed", s.flag, d.flag, line)
+					}
+				}
+				if counter.calls != calls {
+					t.Fatalf("%s %s: the assessment ran %d time(s); a refused command line must be answered before anything is measured", s.flag, d.flag, counter.calls-calls)
+				}
+			})
+		}
+	}
+
+	// The other half: NO other combination produces a message. Every subset of the
+	// three diagnostics, with no setup flag on the command line, is the plain
+	// read-only run it always was — and must not even count as a compaction-setup
+	// request, or main.go's dispatch would wake up for a bare -replay-shadow.
+	//
+	// Diagnostics against EACH OTHER are deliberately absent: which of
+	// -replay-shadow, -calibrate-compaction and -check-compaction wins is the
+	// pre-existing precedence of main.go's own branches, and this rule set never
+	// owned it.
+	t.Run("diagnostics alone stay silent", func(t *testing.T) {
+		for mask := 0; mask < 1<<len(compactionDiagnosticSelections); mask++ {
+			var f2 compactionSetupFlags
+			var names []string
+			for i, d := range compactionDiagnosticSelections {
+				if mask&(1<<i) != 0 {
+					d.set(&f2)
+					names = append(names, d.flag)
+				}
+			}
+			label := "no flags at all"
+			if len(names) > 0 {
+				label = strings.Join(names, " ")
+			}
+			t.Run(label, func(t *testing.T) {
+				if problems := validateCompactionSetupFlags(f2); problems != nil {
+					t.Errorf("%s: a run that asks for no compaction setup command must produce no problem, got %q", label, problems)
+				}
+				if f2.requested() {
+					t.Errorf("%s: requested() = true, so main.go would enter the compaction setup dispatch for a diagnostic-only command line", label)
+				}
+				var out, errOut bytes.Buffer
+				calls := counter.calls
+				if code := runCompactionSetupCLI(&out, &errOut, env, f2, shadowResolved(), math.NaN(), 0); code != 0 || out.String() != "" || errOut.String() != "" {
+					t.Errorf("%s: the dispatch must be a silent no-op for a diagnostic-only command line, got code %d, stdout %q, stderr %q", label, code, out.String(), errOut.String())
+				}
+				if counter.calls != calls {
+					t.Errorf("%s: the dispatch read the shadow log %d time(s) for a command line that named no setup command", label, counter.calls-calls)
+				}
+			})
+		}
+	})
+
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestCompactionSetupDiagnosticCheckOrderInMain pins the position of the early
+// validateCompactionSetupFlags call, and on its own it is the whole fix: the
+// validator has ALWAYS said what to do about these combinations, and main() never
+// asked it before -replay-shadow / -calibrate-compaction could print and exit, so
+// the rule existed only in prose. The check placed where the compaction setup
+// DISPATCH block lives — the natural place, and the other call site — would still
+// lose every time, because both diagnostics (and -check-compaction further down)
+// leave the process before that block runs.
+//
+// main() never runs under `go test`, so the position can only be pinned from the
+// source, the way TestCompactionSetupDispatchOrderInMain pins the dispatch block's
+// position for the opposite reason (that one must come AFTER the knobs are
+// resolved; this one must come BEFORE anything exits).
+func TestCompactionSetupDiagnosticCheckOrderInMain(t *testing.T) {
+	src := mustReadFile(t, "main.go")
+
+	// The early call, located by the shape it is written in: a guard on
+	// validateCompactionSetupFlags that exits 2.
+	if n := strings.Count(src, "validateCompactionSetupFlags("); n != 1 {
+		t.Errorf("main.go must judge the command line with validateCompactionSetupFlags exactly once (found %d): a second, hand-written rule is what this file exists to prevent", n)
+	}
+	check := strings.Index(src, "if problems := validateCompactionSetupFlags(compactionSetupFlags{")
+	if check < 0 {
+		t.Fatal(`main.go must validate the compaction setup command line early as ` + "`if problems := validateCompactionSetupFlags(compactionSetupFlags{…}); len(problems) > 0 {…}`")
+	}
+
+	// AFTER flag.Parse (nothing is known before it) …
+	parse := strings.Index(src, "flag.Parse()")
+	if parse < 0 {
+		t.Fatal("main.go's flag.Parse() is gone — update this test's anchor")
+	}
+	if parse > check {
+		t.Errorf("the command-line check (offset %d) must come after flag.Parse() (offset %d)", check, parse)
+	}
+
+	// … and BEFORE every branch that can print and leave. Losing any one of these
+	// re-opens the silent-skip bug for that flag.
+	for _, tc := range []struct{ what, anchor string }{
+		{"the -replay-shadow branch", `if *replayShadowReq != "" {`},
+		{"the -calibrate-compaction branch", "if *calibrateReq {"},
+		{"the -check-compaction branch", "if *checkCompactionReq {"},
+		{"the compaction setup dispatch", "os.Exit(runCompactionSetupCLI("},
+		{"the compaction pipeline block", "if compactionMode != appconfig.CompactionModeOff {"},
+	} {
+		idx := strings.Index(src, tc.anchor)
+		if idx < 0 {
+			t.Fatalf("main.go's %s (%s) is gone — update this test's anchor", tc.what, tc.anchor)
+		}
+		if check > idx {
+			t.Errorf("the command-line check (offset %d) must come BEFORE %s (offset %d): that branch prints its own report and exits, so a rule asked after it is a rule nobody hears", check, tc.what, idx)
+		}
+	}
+
+	// The block itself: it exits 2, prints to stderr, prints ONLY when there is a
+	// problem, and takes no input from a disk or a config — the plain
+	// -replay-shadow / -calibrate-compaction / -check-compaction runs stay exactly
+	// as they were, byte for byte (verified against the pre-change binary as well:
+	// identical stdout, stderr and exit status for each of the three alone).
+	end := strings.Index(src[check:], "\n\t}\n")
+	if end < 0 {
+		t.Fatal("could not isolate the early command-line check to inspect it")
+	}
+	block := src[check : check+end]
+	var code strings.Builder
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		code.WriteString(line)
+		code.WriteString("\n")
+	}
+	body := code.String()
+	for _, want := range []string{"os.Exit(2)", "os.Stderr", "len(problems) > 0"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the early check must contain %s:\n%s", want, body)
+		}
+	}
+	for _, banned := range []string{"appconfig.LoadConfig", "runReplayShadow", "runCalibrate(", "runCompactionCheck", "compactionAssess(", "onceCompactionAssess", "configenv.Detect"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("the early check must not %s — it answers a command line, and must not load config or read a shadow log to do it:\n%s", banned, body)
+		}
+	}
+
+	// Both call sites must see the SAME command line: every field of
+	// compactionSetupFlags is wired into both literals, so a fourth diagnostic or a
+	// sixth setup flag cannot be registered in main.go and go unnoticed by the
+	// guard. The field list comes from the struct itself by reflection — the one
+	// list that cannot drift from itself.
+	typ := reflect.TypeOf(compactionSetupFlags{})
+	for _, tc := range []struct{ where, anchor string }{
+		{"the early command-line check", "if problems := validateCompactionSetupFlags(compactionSetupFlags{"},
+		{"the setup dispatch block", "setupFlags := compactionSetupFlags{"},
+	} {
+		lit := setupFlagsLiteralIn(t, src, tc.anchor)
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			if !strings.Contains(lit, field.Name+":") {
+				t.Errorf("%s does not pass %s to validateCompactionSetupFlags, so it is blind to it", tc.where, field.Name)
+			}
+		}
+	}
+
+	// The guard's own wiring, spelled out: the diagnostics must come from the
+	// parsed flags, not from a literal true or a leftover variable.
+	guard := setupFlagsLiteralIn(t, src, "if problems := validateCompactionSetupFlags(compactionSetupFlags{")
+	for _, want := range []struct{ field, expr string }{
+		{"replayShadow", "*replayShadowReq"},
+		{"calibrateCompaction", "*calibrateReq"},
+		{"checkCompaction", "*checkCompactionReq"},
+	} {
+		if !strings.Contains(compactSpace(guard), want.field+":"+want.expr) {
+			t.Errorf("the early check must wire %s to %s, got:\n%s", want.field, want.expr, guard)
+		}
+	}
+}
+
+// setupFlagsLiteralIn returns the text of the compactionSetupFlags{…} literal
+// opened at anchor, up to the line that closes it. It is how the two call sites
+// in main.go are inspected without running main().
+func setupFlagsLiteralIn(t *testing.T, src, anchor string) string {
+	t.Helper()
+	start := strings.Index(src, anchor)
+	if start < 0 {
+		t.Fatalf("main.go no longer contains %q — update this test's anchor", anchor)
+	}
+	open := start + strings.Index(src[start:], "compactionSetupFlags{")
+	rest := src[open:]
+	end := strings.Index(rest, "\n\t}")
+	if end < 0 {
+		t.Fatalf("could not find the end of the literal opened by %q", anchor)
+	}
+	return rest[:end]
+}
+
+// compactSpace removes every run of whitespace, so a field assignment can be
+// matched without depending on how gofmt happened to align the literal.
+func compactSpace(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
 // names are in help.go's "Context compaction" group table, the render path
 // places each of them inside that group's block, and the whole mirror still
 // renders with no "Other:" section — the assertion that fails the moment a
