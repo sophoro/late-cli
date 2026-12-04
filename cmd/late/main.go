@@ -10,6 +10,7 @@ import (
 	"late/internal/executor"
 	"late/internal/git"
 	"late/internal/orchestrator"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,15 +150,17 @@ func main() {
 	calibrateMinUsedReq := flag.Int("calibrate-min-used", 10, "With -calibrate-compaction: fewest used samples a group needs for its own threshold; thinner groups inherit. Default 10.")
 	calibrateCurveReq := flag.Bool("calibrate-curve", false, "With -calibrate-compaction: also print the per-group elided/lost curves behind the fit.")
 	// Compaction setup flow (assess -> plan -> apply, see compaction_plan.go).
-	// The flags are declared now so -h and the CLI surface are honest about
-	// them; the dispatch that consumes them lands immediately before
-	// -check-compaction below, so until then each registration is assigned to
-	// the blank identifier (an unused local would not compile).
-	_ = flag.Bool("compaction-setup", false, "Open the interactive config/compaction menu: judge the shadow log, propose the compaction settings for the resolved backend, confirm, then write them. Needs a terminal; the TUI does not start.")
-	_ = flag.Bool("compaction-assess", false, "Judge the default shadow log and print the recommendation — the suggested mode and thresholds, why, and the plan that would be written — then exit. Read-only; the TUI does not start.")
-	_ = flag.Bool("compaction-assess-json", false, "With -compaction-assess: print the same report as machine-readable JSON (schema_version 1) instead of the text table. A format, not a mode. Read-only; the TUI does not start.")
-	_ = flag.Bool("compaction-setup-apply", false, "Non-interactive: build the compaction setup plan from the same evidence and write it to config.json, overriding the keys it proposes, printing what changed, then exit. The write is REFUSED — and nothing at all is written — when the destination cannot persist it (a read-only mount or a container copy). The TUI does not start.")
-	_ = flag.Bool("compaction-setup-project-config", false, "With -compaction-setup-apply or -compaction-setup: write the plan to the PROJECT config layer instead of the user layer — it selects the write destination, it does not change the plan. The write is REFUSED when that layer cannot persist it (a read-only mount or a container copy). The TUI does not start.")
+	// The dispatch that consumes them is the single block below the last
+	// compaction knob resolution (search for runCompactionSetupCLI), which is
+	// deliberately AFTER every knob is resolved and OUTSIDE the
+	// compaction-mode != off pipeline check: -compaction-assess is the command
+	// a fresh install runs, and a run that turned compaction off is exactly the
+	// run asking what to set it to.
+	compactionSetupReq := flag.Bool("compaction-setup", false, "Open the interactive config/compaction menu: judge the shadow log, propose the compaction settings for the resolved backend, confirm, then write them. Needs a terminal; the TUI does not start.")
+	compactionAssessReq := flag.Bool("compaction-assess", false, "Judge the default shadow log and print the recommendation — the suggested mode and thresholds, why, and the plan that would be written — then exit. Read-only; the TUI does not start.")
+	compactionAssessJSONReq := flag.Bool("compaction-assess-json", false, "With -compaction-assess: print the same report as machine-readable JSON (schema_version 1) instead of the text table. A format, not a mode. Read-only; the TUI does not start.")
+	compactionSetupApplyReq := flag.Bool("compaction-setup-apply", false, "Non-interactive: build the compaction setup plan from the same evidence and write it to config.json, overriding the keys it proposes, printing what changed, then exit. The write is REFUSED — and nothing at all is written — when the destination cannot persist it (a read-only mount or a container copy). The TUI does not start.")
+	compactionSetupProjectConfigReq := flag.Bool("compaction-setup-project-config", false, "With -compaction-setup-apply or -compaction-setup: write the plan to the PROJECT config layer instead of the user layer — it selects the write destination, it does not change the plan. The write is REFUSED when that layer cannot persist it (a read-only mount or a container copy). The TUI does not start.")
 	checkCompactionReq := flag.Bool("check-compaction", false, "Run the compaction preflight against the resolved System One backend — real requests checking (1) decisions answers and parse, (2) the gate relocates something from a real tool output, (3) a pointer expands back byte for byte — print the per-stage report and exit (0 pass, 1 fail; the TUI does not start). Pairs with -compaction-mode. With config.json compaction-backend \"offline\" the same three stages run against the deterministic local scripted scorer: no key, no network.")
 	maxAsyncSubagentsReq := flag.Int("max-async-subagents", 0, "Maximum number of concurrent subagents (default: 1, or from config)")
 
@@ -837,6 +840,86 @@ func main() {
 	compactionProtectedFloorPercent, protectedFloorWarning := appconfig.ResolveCompactionProtectedFloor(appConfig)
 	if protectedFloorWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", protectedFloorWarning)
+	}
+
+	// --- the compaction setup flow: -compaction-assess / -compaction-setup /
+	// -compaction-setup-apply (and their two modifiers) ----------------------
+	//
+	// ONE dispatch block for all five flags, calling ONE function
+	// (runCompactionSetupCLI, compaction_cli.go), so the whole flow — usage
+	// errors, the single assessment, the three modes — is testable without
+	// running main(). TestCompactionSetupDispatchOrderInMain pins where this
+	// sits, because the position IS the behaviour:
+	//
+	//   - AFTER the last compaction knob is resolved, so the plan describes
+	//     exactly what this command line resolves. Nothing here re-resolves or
+	//     re-defaults a knob: that is the drift compaction_plan.go exists to
+	//     prevent, and a plan that disagrees with the run that printed it is
+	//     worse than no plan.
+	//   - BEFORE, and OUTSIDE, the compaction-mode != off pipeline check below.
+	//     -compaction-assess must work when mode is "off": a fresh install has
+	//     nothing scored and still needs the actionable report, and the run that
+	//     turned compaction off is precisely the run asking what to set it to.
+	//     The pipeline is nothing this path wants anyway — an assessment reads a
+	//     log file and scores nothing.
+	//
+	// It does not call appconfig.LoadConfig (the config was loaded above and
+	// every knob came from it; the runners read their destination BY HAND so a
+	// read-only assess cannot materialise the file it came to inspect), it does
+	// not start the TUI, and it does not print a banner before the report —
+	// -compaction-assess -compaction-assess-json is a machine-readable
+	// artefact. configEnv is the single configenv.Detect() result main() already
+	// measured above (Detect probes the directory with a real file, so it runs
+	// exactly once per process); this path just hands that measurement down.
+	setupFlags := compactionSetupFlags{
+		setup:         *compactionSetupReq,
+		assess:        *compactionAssessReq,
+		assessJSON:    *compactionAssessJSONReq,
+		apply:         *compactionSetupApplyReq,
+		projectConfig: *compactionSetupProjectConfigReq,
+	}
+	if setupFlags.requested() {
+		// The snapshot buildPlan reads: every knob exactly as the lines above
+		// resolved it, plus the two facts buildPlan cannot derive from a
+		// resolver — which knobs a flag took out of config.json's hands, and
+		// whether the backend this environment resolves is usable at all.
+		setupResolved := resolvedCompactionKnobs{
+			mode:             compactionMode,
+			backend:          compactionBackendName,
+			gateOn:           compactionGateOn,
+			threshold:        compactionThreshold,
+			thresholds:       compactionThresholds,
+			maxElide:         compactionMaxElidePercent,
+			protectedFloor:   compactionProtectedFloorPercent,
+			injectionPercent: compactionInjectionPercent,
+			retrieval:        compactionRetrieval,
+			profile:          compactionProfile,
+			flagOverrides:    compactionFlagOverrides(),
+			backendErr:       compactionSetupBackendErr(compactionBackendName),
+		}
+
+		// The fit's two inputs are the SAME flags -calibrate-compaction uses,
+		// and they are taken from the command line ONLY when explicitly passed:
+		// unset maxLoss is math.NaN(), which is compaction.Assess' own spelling
+		// for "no value" (assess.go treats NaN and anything outside [0,1] as
+		// unset). It cannot be 0, because a max-loss budget of 0 is a real
+		// request — "not one used segment may be elided" — and silently
+		// presenting that as the default would fit against a budget nobody
+		// chose. minUsed follows the engine's other rule: below 1 is unset.
+		setupMaxLoss := math.NaN()
+		setupMinUsed := 0
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "calibrate-max-loss":
+				setupMaxLoss = *calibrateMaxLossReq
+			case "calibrate-min-used":
+				setupMinUsed = *calibrateMinUsedReq
+			}
+		})
+
+		// runCompactionSetupCLI never calls os.Exit; main() owns the process
+		// exit, so the same code path runs under a test.
+		os.Exit(runCompactionSetupCLI(os.Stdout, os.Stderr, configEnv, setupFlags, setupResolved, setupMaxLoss, setupMinUsed))
 	}
 
 	// The TUI's /jev-compact-context command and auto-trigger reuse this
@@ -1562,6 +1645,57 @@ func main() {
 		fmt.Printf("Unspecified error: %v", err)
 		os.Exit(1)
 	}
+}
+
+// compactionFlagOverrides names the compaction KNOBS this run took out of
+// config.json's hands: every explicitly-passed flag whose name starts with
+// "compaction-", which is the same flag.Visit signal the threshold resolution
+// above uses for -compaction-threshold (flag.Parse already ran, and Visit walks
+// the flags that were actually set, in lexicographic name order, so two runs of
+// the same command line list the same names in the same order).
+//
+// The five setup/assess flags are excluded on purpose (isCompactionSetupFlagName):
+// they say what the run DOES — judge the log, open the menu, write the plan,
+// pick the layer — and none of them holds a value config.json holds. buildPlan
+// renders one advisory per name here ("flag -X was passed on the command line,
+// so it overrides config.json for this run"), so listing -compaction-assess
+// would put a sentence about a flag that overrides nothing into a report whose
+// whole job is to be believed.
+func compactionFlagOverrides() []string {
+	var names []string
+	flag.Visit(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "compaction-") || isCompactionSetupFlagName(f.Name) {
+			return
+		}
+		names = append(names, f.Name)
+	})
+	return names
+}
+
+// compactionSetupBackendErr answers, for a setup run, the question the pipeline
+// block below answers for a session: is a scoring backend actually usable here?
+// It mirrors that block's own branch rather than inventing a rule — with
+// config.json compaction-backend "offline" nothing is resolved at all (the
+// scripted scorer needs no key and no network, so there is no error to report),
+// and otherwise the SAME compaction.ResolveBackendEnv("") call main() makes
+// below decides.
+//
+// This path never reaches that later call: it exits before the pipeline block,
+// and mode is deliberately not gated on `!= off` either (an "off" run is the one
+// asking what to turn on). buildPlan still needs the answer, because proposing
+// to persist a mode this environment cannot support would write a config the
+// very next run would downgrade with a warning. The resolved backend VALUE is
+// thrown away on purpose — resolving reads env vars and a key file and dials
+// nothing, and an assessment names the backend the caller resolved, not a
+// provider it inferred.
+func compactionSetupBackendErr(backendName string) error {
+	if backendName == appconfig.CompactionBackendOffline {
+		return nil
+	}
+	if _, err := compaction.ResolveBackendEnv(""); err != nil {
+		return err
+	}
+	return nil
 }
 
 // compactionCheckTimeout bounds the whole -check-compaction preflight (three

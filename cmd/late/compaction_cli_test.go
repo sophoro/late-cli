@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1686,4 +1689,447 @@ func TestRunCompactionAssessWritesNothing(t *testing.T) {
 		}
 		f.assertNothingTouchedDisk(t)
 	})
+}
+
+// --- the dispatch: runCompactionSetupCLI + runCompactionSetup ---------------
+//
+// main() never runs under `go test`, so everything the compaction setup flags
+// mean is decided behind runCompactionSetupCLI and pinned here: that an invalid
+// combination is answered before anything is read, that the three modes print
+// what they promise, that the log is read ONCE per run, and — in
+// TestCompactionSetupDispatchOrderInMain, which reads main.go the way
+// TestCompactionSetupFlagsDeclaredInMain reads its registrations — that main's
+// ONE dispatch block sits where the behaviour depends on it sitting.
+
+// stubCompactionAssess swaps the compactionAssess seam for a counting wrapper
+// that returns `a` and never touches a disk or a home directory. Tests restore
+// the seam through t.Cleanup, so a leaked counter cannot poison a later case.
+func stubCompactionAssess(t *testing.T, a compaction.Assessment, err error) *struct{ calls int } {
+	t.Helper()
+	counter := &struct{ calls int }{}
+	original := compactionAssess
+	compactionAssess = func(shadowPath, backendName, currentMode string, candidates []float64, maxLoss float64, minUsed int) (compaction.Assessment, error) {
+		counter.calls++
+		return a, err
+	}
+	t.Cleanup(func() { compactionAssess = original })
+	return counter
+}
+
+// forceCompactionSetupTTY pins the terminal probe for one test, since `go test`
+// runs with pipes on both ends and the suite must cover both answers.
+func forceCompactionSetupTTY(t *testing.T, tty bool) {
+	t.Helper()
+	original := compactionSetupTTY
+	compactionSetupTTY = func() bool { return tty }
+	t.Cleanup(func() { compactionSetupTTY = original })
+}
+
+// setupProblemLines returns the "Error: " lines a usage refusal printed.
+func setupProblemLines(t *testing.T, stderr string) []string {
+	t.Helper()
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "Error: ") {
+			t.Errorf("a usage problem must be printed as one \"Error: …\" line, got %q", line)
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// TestRunCompactionSetupCLIUsageErrorsIsExit2 walks all 32 combinations of the
+// five flags: every one the validator rejects returns 2 with one Error line per
+// problem (each naming a flag the run actually passed), prints no report, and
+// never reads the shadow log — an ambiguous command line has no measurement to
+// make. Every combination the validator accepts returns something other than 2.
+func TestRunCompactionSetupCLIUsageErrorsIsExit2(t *testing.T) {
+	forceCompactionSetupTTY(t, false)
+	counter := stubCompactionAssess(t, noChangeAssessment(), nil)
+
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.environment(configenv.ReadOnlyMount, true)
+
+	for bits := 0; bits < 32; bits++ {
+		flags := setupFlagsFor(bits)
+		label := setupFlagsLabel(bits)
+		if !flags.requested() {
+			continue // the empty set is main.go's cue not to call at all
+		}
+
+		var out, errOut bytes.Buffer
+		before := counter.calls
+		code := runCompactionSetupCLI(&out, &errOut, env, flags, shadowResolved(), math.NaN(), 0)
+		problems := validateCompactionSetupFlags(flags)
+
+		if len(problems) > 0 {
+			if code != 2 {
+				t.Errorf("%s: exit code = %d, want 2 (usage)", label, code)
+			}
+			if out.String() != "" {
+				t.Errorf("%s: an invalid command line must print no report, got:\n%s", label, out.String())
+			}
+			lines := setupProblemLines(t, errOut.String())
+			if len(lines) != len(problems) {
+				t.Errorf("%s: printed %d problem line(s), want %d:\n%s", label, len(lines), len(problems), errOut.String())
+			}
+			for _, line := range lines {
+				if !namesAnySetFlag(line, flags) {
+					t.Errorf("%s: problem %q names no flag that was passed", label, line)
+				}
+			}
+			if counter.calls != before {
+				t.Fatalf("%s: the assessment ran %d time(s) for this combination; an ambiguous command line must be answered BEFORE anything is measured", label, counter.calls-before)
+			}
+			continue
+		}
+
+		if code == 2 {
+			t.Errorf("%s: a valid combination returned 2 (usage); stderr:\n%s", label, errOut.String())
+		}
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestRunCompactionSetupCLIRoutesTheThreeModes pins each route against a REAL
+// destination fixture: the report, the refusal, and the terminal note are the
+// three things a user of these flags can observe, and each one is checked
+// together with "and the disk is exactly as it was" wherever the mode owes
+// nothing to it.
+func TestRunCompactionSetupCLIRoutesTheThreeModes(t *testing.T) {
+	stub := func(t *testing.T) {
+		t.Helper()
+		stubCompactionAssess(t, setupApplyAssessment(), nil)
+	}
+
+	t.Run("assess prints the report and the plan, exits 0, writes nothing", func(t *testing.T) {
+		stub(t)
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35,"compaction-retrieval":true}`)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{assess: true}, shadowResolved(), math.NaN(), 0)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing", errOut.String())
+		}
+		if !strings.HasPrefix(out.String(), "COMPACTION ASSESSMENT\nbackend: gateway\ncurrent mode: shadow\n") {
+			t.Errorf("assess must print the assess header, got:\n%s", out.String())
+		}
+		for _, heading := range assessReportHeadings {
+			if !strings.Contains(out.String(), heading+"\n") {
+				t.Errorf("missing report section %q in:\n%s", heading, out.String())
+			}
+		}
+		if !strings.Contains(out.String(), "WOULD CHANGE") || !strings.Contains(out.String(), "read-only: nothing was written") {
+			t.Errorf("assess must print the plan it would write and say it wrote nothing:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("assess-json prints the document alone", func(t *testing.T) {
+		stub(t)
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{assess: true, assessJSON: true}, shadowResolved(), math.NaN(), 0)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		// Parsing ALL of stdout proves the JSON flag rode along: the report
+		// alone is the artefact, so a stray banner would make it unparseable.
+		if top := assessJSONTop(t, out.String()); top["schema_version"] == nil {
+			t.Errorf("no schema_version in:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("apply against a destination that cannot persist exits 1 and touches nothing", func(t *testing.T) {
+		stub(t)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		probe := filepath.Join(f.configDir, "probe-is-writable")
+		if err := os.WriteFile(probe, []byte("writable"), 0o600); err != nil {
+			t.Fatalf("the fixture's config dir is not writable, so the refusal below would prove nothing: %v", err)
+		}
+		if err := os.Remove(probe); err != nil {
+			t.Fatalf("Remove(%s): %v", probe, err)
+		}
+
+		env := f.environment(configenv.ReadOnlyMount, true)
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{apply: true}, shadowResolved(), math.NaN(), 0)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (the destination cannot keep the bytes)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "refused:") {
+			t.Errorf("stderr must say the write was refused, got %q", errOut.String())
+		}
+		// The apply route, not the assess route: the plan is printed and the
+		// run says nothing about being read-only.
+		if !strings.Contains(out.String(), "13 change(s)") {
+			t.Errorf("the plan must be printed before the refusal, got:\n%s", out.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("setup without a terminal says so and prints the assess report", func(t *testing.T) {
+		stub(t)
+		forceCompactionSetupTTY(t, false)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{setup: true}, shadowResolved(), math.NaN(), 0)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (nothing was asked for and nothing could fail)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, "terminal") {
+			t.Errorf("the run must say plainly that the menu needs a terminal, got:\n%s", stdout)
+		}
+		for _, command := range []string{"-compaction-assess", "-compaction-setup-apply"} {
+			if !strings.Contains(stdout, command) {
+				t.Errorf("the note must name the command that does the work today (%s), got:\n%s", command, stdout)
+			}
+		}
+		// And it still delivers the half of -compaction-setup that exists.
+		if !strings.Contains(stdout, "COMPACTION ASSESSMENT") || !strings.Contains(stdout, "WOULD CHANGE") {
+			t.Errorf("setup must fall back to the read-only assess report, got:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "wrote ") || strings.Contains(stdout, "backup:") {
+			t.Errorf("setup must not claim a write, got:\n%s", stdout)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("setup with a terminal does not claim a menu that does not exist", func(t *testing.T) {
+		stub(t)
+		forceCompactionSetupTTY(t, true)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{setup: true}, shadowResolved(), math.NaN(), 0)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		// A terminal is not a menu. Until steps N14-N17 land, the honest
+		// sentence is the one that says the menu is not wired up yet.
+		if !strings.Contains(stdout, "not wired up yet") {
+			t.Errorf("with a terminal the run must say the menu does not exist yet rather than implying it ran, got:\n%s", stdout)
+		}
+		for _, forbidden := range []string{"wrote ", "backup:", "confirmed"} {
+			if strings.Contains(stdout, forbidden) {
+				t.Errorf("setup must claim no write and no confirmation (%q):\n%s", forbidden, stdout)
+			}
+		}
+		if !strings.Contains(stdout, "COMPACTION ASSESSMENT") {
+			t.Errorf("the assess report must still be printed, got:\n%s", stdout)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("an assessment that cannot be computed exits 1 and prints no report", func(t *testing.T) {
+		stubCompactionAssess(t, compaction.Assessment{}, errors.New("stat /tmp/x: permission denied"))
+		forceCompactionSetupTTY(t, false)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{assess: true}, shadowResolved(), math.NaN(), 0)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (every section would otherwise print zeros that read like findings)", code)
+		}
+		if out.String() != "" {
+			t.Errorf("no report may be printed without an assessment, got:\n%s", out.String())
+		}
+		if !strings.Contains(errOut.String(), "assessment") || !strings.Contains(errOut.String(), "permission denied") {
+			t.Errorf("stderr must name the failure verbatim, got %q", errOut.String())
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestRunCompactionSetupCLIAssessesExactlyOnce is the single-measurement pin:
+// the dispatch reads the shadow log once per run and prints the report once, so
+// the three modes cannot disagree about a number and one run never costs two
+// full reads of a log that can be hundreds of megabytes.
+func TestRunCompactionSetupCLIAssessesExactlyOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// marker is a string exactly ONE report carries: the text section in
+		// the human format, the schema line in the JSON one. An assessment
+		// computed twice would print either of them twice.
+		marker string
+		flags  compactionSetupFlags
+	}{
+		{"assess", "SCORER HEALTH", compactionSetupFlags{assess: true}},
+		{"assess-json", `"schema_version": 1`, compactionSetupFlags{assess: true, assessJSON: true}},
+		{"setup", "SCORER HEALTH", compactionSetupFlags{setup: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forceCompactionSetupTTY(t, false)
+			counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
+			f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+			env := f.durableHost()
+			var out, errOut bytes.Buffer
+
+			if code := runCompactionSetupCLI(&out, &errOut, env, tc.flags, shadowResolved(), math.NaN(), 0); code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, errOut.String())
+			}
+			if counter.calls != 1 {
+				t.Errorf("compactionAssess called %d time(s), want exactly 1", counter.calls)
+			}
+			if n := strings.Count(out.String(), tc.marker); n != 1 {
+				t.Errorf("the report appeared %d time(s) (marker %q), want 1:\n%s", n, tc.marker, out.String())
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+
+	t.Run("apply also assesses once", func(t *testing.T) {
+		counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		var out, errOut bytes.Buffer
+
+		if code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{apply: true}, shadowResolved(), math.NaN(), 0); code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, errOut.String())
+		}
+		if counter.calls != 1 {
+			t.Errorf("compactionAssess called %d time(s), want exactly 1", counter.calls)
+		}
+	})
+}
+
+// TestCompactionSetupDispatchOrderInMain is the ordering guard, and it is the
+// reason it exists: main() never runs under `go test`, so NOTHING here would
+// notice a future edit lifting the dispatch block above the knob resolutions —
+// the one move that silently turns every plan row back into a default. It reads
+// main.go's source the way TestCompactionSetupFlagsDeclaredInMain reads the
+// registrations, and pins four things:
+//
+//  1. the block calls runCompactionSetupCLI once, from ONE block;
+//  2. it sits AFTER the last compaction knob is resolved
+//     (compactionProtectedFloorPercent) so the plan is built from resolved
+//     values and not from re-resolved or re-defaulted ones;
+//  3. it sits BEFORE `if compactionMode != appconfig.CompactionModeOff {`, so
+//     -compaction-assess works when mode is "off" (a fresh install has nothing
+//     scored and still needs the actionable report);
+//  4. the five flags are named variables now, and the block reads no config
+//     through appconfig.LoadConfig.
+func TestCompactionSetupDispatchOrderInMain(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	src := string(raw)
+
+	// (4a) The five registrations are named variables: a `_ = flag.Bool(...)`
+	// placeholder means nothing reads the flag, i.e. the dispatch went missing.
+	for _, tc := range []struct{ variable, name string }{
+		{"compactionSetupReq", "compaction-setup"},
+		{"compactionAssessReq", "compaction-assess"},
+		{"compactionAssessJSONReq", "compaction-assess-json"},
+		{"compactionSetupApplyReq", "compaction-setup-apply"},
+		{"compactionSetupProjectConfigReq", "compaction-setup-project-config"},
+	} {
+		if n := strings.Count(src, tc.variable+" := flag.Bool(\""+tc.name+"\", false, "); n != 1 {
+			t.Errorf(`main.go must declare the flag -%s exactly once as %s := flag.Bool("%s", false, …) (found %d)`, tc.name, tc.variable, tc.name, n)
+		}
+		if n := strings.Count(src, "_ = flag.Bool(\""+tc.name+"\""); n != 0 {
+			t.Errorf("main.go still assigns -%s to the blank identifier %d time(s): the dispatch that reads it is not wired up", tc.name, n)
+		}
+	}
+
+	// (1) Exactly one dispatch call, and it is the one that exits the process.
+	if n := strings.Count(src, "runCompactionSetupCLI("); n != 1 {
+		t.Errorf("main.go must call runCompactionSetupCLI exactly once (found %d)", n)
+	}
+	callIdx := strings.Index(src, "os.Exit(runCompactionSetupCLI(")
+	if callIdx < 0 {
+		t.Fatal("main.go must os.Exit(runCompactionSetupCLI(…)): the dispatch's exit code is the process's")
+	}
+
+	// (2) After the last knob. The anchor is the LAST compaction resolution in
+	// main(), so a block that crept upward is caught even if the other knobs
+	// move around.
+	lastKnob := strings.Index(src, "compactionProtectedFloorPercent, protectedFloorWarning := appconfig.ResolveCompactionProtectedFloor(appConfig)")
+	if lastKnob < 0 {
+		t.Fatal(`main.go no longer resolves compactionProtectedFloorPercent — update this test's anchor`)
+	}
+	if guard := strings.Index(src, "setupFlags := compactionSetupFlags{"); guard < 0 {
+		t.Fatal("main.go must build the compactionSetupFlags struct for the dispatch")
+	} else if guard < lastKnob {
+		t.Errorf("the dispatch block (offset %d) must come AFTER the last compaction knob is resolved (offset %d): a plan built before the knobs are resolved is a plan of defaults", guard, lastKnob)
+	}
+	if callIdx < lastKnob {
+		t.Errorf("the dispatch call (offset %d) must come after the knob resolutions (offset %d)", callIdx, lastKnob)
+	}
+
+	// (3) Before — and therefore outside — the pipeline block.
+	pipeline := strings.Index(src, "if compactionMode != appconfig.CompactionModeOff {")
+	if pipeline < 0 {
+		t.Fatal("main.go's compaction pipeline block (`if compactionMode != appconfig.CompactionModeOff {`) is the dispatch's lower bound and is gone")
+	}
+	if callIdx > pipeline {
+		t.Errorf("the dispatch call (offset %d) must come BEFORE `if compactionMode != appconfig.CompactionModeOff {` (offset %d): -compaction-assess has to work when mode is off", callIdx, pipeline)
+	}
+
+	// (4b) The block's CODE never loads config or re-resolves a knob. Its extent
+	// is the comment that opens the block through the os.Exit call, and comment
+	// lines are dropped first: the block's prose SAYS it must not call
+	// LoadConfig, and a guard that tripped on that sentence would be a guard
+	// nobody trusts (and that nobody would bother to keep).
+	blockStart := strings.LastIndex(src[:callIdx], "\n\n\t// --- the compaction setup flow")
+	if blockStart < 0 || callIdx-blockStart < 100 {
+		t.Fatalf("could not isolate the dispatch block to inspect it (start %d, call %d)", blockStart, callIdx)
+	}
+	var codeLines []string
+	for _, line := range strings.Split(src[blockStart:callIdx], "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		codeLines = append(codeLines, line)
+	}
+	code := strings.Join(codeLines, "\n")
+	if strings.Contains(code, "appconfig.LoadConfig") {
+		t.Errorf("the dispatch block must not call appconfig.LoadConfig: it CREATES a config.json a read-only assess must not materialise\n%s", code)
+	}
+	for _, knob := range []string{"appconfig.ResolveCompactionMode(", "appconfig.ResolveCompactionScoreThreshold(", "appconfig.ResolveCompactionBackend(", "appconfig.ResolveCompactionProtectedFloor("} {
+		if strings.Contains(code, knob) {
+			t.Errorf("the dispatch block must not re-resolve a knob (%s): the snapshot is the invariant\n%s", knob, code)
+		}
+	}
+
+	// (5) The flagOverrides exclusion list still matches the flags that exist.
+	// main.go's compactionFlagOverrides takes every explicitly-passed
+	// "compaction-*" flag except the five setup flags, so a sixth setup flag
+	// registered without updating isCompactionSetupFlagName would earn the
+	// advisory "flag -X overrides config.json for this run" — a sentence about a
+	// flag that overrides nothing. Every registered compaction flag must
+	// therefore be in exactly one of the two lists.
+	for _, kind := range []string{"flag.Bool(\"", "flag.String(\"", "flag.Float64(\"", "flag.Int(\""} {
+		for _, line := range strings.Split(src, "\n") {
+			at := strings.Index(line, kind+"compaction-")
+			if at < 0 {
+				continue
+			}
+			rest := line[at+len(kind):]
+			name := rest[:strings.Index(rest, `"`)]
+			if isCompactionSetupFlagName(name) != slices.Contains(compactionSetupFlagNames, name) {
+				t.Errorf("flag -%s is registered in main.go but the setup/knob classification disagrees: isCompactionSetupFlagName says %t, compactionSetupFlagNames says %t",
+					name, isCompactionSetupFlagName(name), slices.Contains(compactionSetupFlagNames, name))
+			}
+		}
+	}
 }

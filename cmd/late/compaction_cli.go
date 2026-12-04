@@ -22,17 +22,24 @@
 // without running main(), and what keeps -h rendering single-sourced with the
 // registrations themselves.
 //
-// THE ONE EXCEPTION is at the bottom of the file: runCompactionAssess and
-// runCompactionSetupApply, the two runners that dispatch calls. They are the
-// only code here that touches a filesystem, and they touch exactly one file —
-// the destination they are about to print or write — through
-// readCompactionDestination, which reads it BY HAND (configenv.RawLayerValues
-// plus config_sync.go's loadSyncDestinationDocument) precisely because
-// appconfig.LoadConfig CREATES a default config.json when the file is missing:
-// a read-only assess, or an apply that is about to refuse, must never
-// materialise the file it came to inspect. The shadow log is read by the caller
-// (main.go), so both runners take an already-computed compaction.Assessment and
-// everything above them stays pure.
+// THE ONE EXCEPTION is the block at the bottom of the file: the dispatch
+// (runCompactionSetupCLI) and the three runners it routes to. They are the only
+// code here that touches a filesystem, and between them they touch exactly two
+// files:
+//
+//   - THE SHADOW LOG, read exactly once by the dispatch through the
+//     compactionAssess seam and never by a runner — main.go hands over no
+//     assessment of its own, but it also reads nothing: every runner takes a
+//     computed compaction.Assessment, so "assess wrote nothing" stays a property
+//     of the code and the single-read contract stays countable from a test.
+//   - THE DESTINATION it is about to print or write, through
+//     readCompactionDestination, which reads it BY HAND (configenv.RawLayerValues
+//     plus config_sync.go's loadSyncDestinationDocument) precisely because
+//     appconfig.LoadConfig CREATES a default config.json when the file is
+//     missing: a read-only assess, or an apply that is about to refuse, must
+//     never materialise the file it came to inspect.
+//
+// Everything above that block stays pure.
 package main
 
 import (
@@ -49,6 +56,8 @@ import (
 	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
+
+	"golang.org/x/term"
 )
 
 // compactionSetupFlags is the five setup/assess booleans exactly as parsed —
@@ -71,6 +80,38 @@ type compactionSetupFlags struct {
 	// instead of the user layer. A destination selector, never a mode: with no
 	// write in the run it selects nothing.
 	projectConfig bool
+}
+
+// requested reports whether this run named ANY of the five flags. main.go's
+// dispatch branch uses it as its single entry condition, and it deliberately
+// includes the two modifiers (assessJSON, projectConfig) that name no mode of
+// their own: `-compaction-assess-json` on its own must reach
+// validateCompactionSetupFlags and get the one sentence that explains it, not a
+// silent no-op and not a second, slightly different rule written inline in
+// main(). Two rules for one surface is how a CLI ends up accepting from the
+// flags what the menu refuses, which is exactly what this file exists to
+// prevent.
+func (f compactionSetupFlags) requested() bool {
+	return f.setup || f.assess || f.assessJSON || f.apply || f.projectConfig
+}
+
+// isCompactionSetupFlagName reports whether a flag name is one of the five
+// setup/assess flags. It is the exclusion list for main.go's flag.Visit walk of
+// the compaction KNOBS (compaction_plan.go's resolved.flagOverrides): these
+// five say what the run DOES — open the menu, judge the log, write the plan,
+// pick the layer — and none of them is a value config.json holds, so listing
+// one as a flag override would print the plan advisory "flag -compaction-assess
+// was passed on the command line, so it overrides config.json for this run"
+// about a flag that overrides nothing. The names are asserted against main.go's
+// registrations in compaction_cli_test.go, so a sixth flag cannot be added
+// without noticing it belongs here too.
+func isCompactionSetupFlagName(name string) bool {
+	switch name {
+	case "compaction-setup", "compaction-assess", "compaction-assess-json",
+		"compaction-setup-apply", "compaction-setup-project-config":
+		return true
+	}
+	return false
 }
 
 // validateCompactionSetupFlags returns the one-line problems with this
@@ -919,4 +960,146 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 	}
 	fmt.Fprintln(out, applyScopeFooter(env, written, layer))
 	return 0
+}
+
+// --- the dispatch -----------------------------------------------------------
+//
+// main.go parses the five flags, resolves the knobs, and then calls exactly ONE
+// function: runCompactionSetupCLI. Everything that decides what a compaction
+// setup run does lives behind that call, so the whole surface is exercisable
+// from a test — including the two properties nobody can check by reading a
+// branch in main(): that an invalid combination is answered WITHOUT reading the
+// shadow log, and that a valid one reads it exactly once.
+//
+// Two seams make that testable, and both are package vars for no other reason:
+//
+//   - compactionAssess is the single call site of compaction.Assess, swappable
+//     for a counting wrapper (internal/compaction/assess.go uses the same trick
+//     for its own single-read rule).
+//   - compactionSetupTTY is the terminal probe, so a test can drive both the
+//     piped run and the interactive one without inventing a pty.
+
+// compactionAssess is compaction.Assess itself, held in a variable so the
+// "one assessment per run" claim is countable rather than argued. Nothing here
+// wraps or re-interprets it: the shadow path is "" (the documented default log,
+// which is the only log this flow judges), the candidates are nil (the engine's
+// own DefaultCandidateThresholds sweep), and the resolved backend and mode are
+// the ones main.go already resolved — the engine reads no config, so passing
+// anything else would have the report disagree with the session it describes.
+var compactionAssess = compaction.Assess
+
+// compactionSetupTTY reports whether this run can actually ask a question: both
+// ends have to be a terminal, because the menu reads an answer AND draws a
+// table, and a pipe on either side means one half of the conversation is
+// somewhere nobody is looking. It is a package var so tests can force either
+// state; nothing else may call it at render time (the answer cannot change
+// during a run, and term.IsTerminal is a syscall).
+var compactionSetupTTY = func() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+// runCompactionSetup is `-compaction-setup`.
+//
+// THE INTERACTIVE MENU DOES NOT EXIST YET — steps N14-N17 build it — so this
+// function's whole job is to be true in the meantime. It never claims to have
+// offered a menu, never reads an answer and never pretends a choice was made:
+// it says plainly that the menu needs a terminal (or, with one, that the menu is
+// not wired up yet), and then it prints the read-only assess report, because
+// that is the part of -compaction-setup that CAN be delivered today and it is
+// the part the menu would open with. The two commands that really do write are
+// named, so a reader who wants the effect is not left hunting for it.
+//
+// It writes nothing to disk: the fallback is runCompactionAssess, which reads
+// the destination by hand and has no write path at all. The exit code is that
+// report's — 0 whenever the report was produced, 1 only when the destination
+// could not be read or the output could not be written — because the report is
+// what this run actually did, and a run that could not read the file it came to
+// describe is not a success just because the menu was missing anyway.
+func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment) int {
+	if compactionSetupTTY() {
+		fmt.Fprintln(out, "COMPACTION SETUP")
+		fmt.Fprintln(out, "the interactive compaction setup menu is not wired up yet, so this run asks no questions and writes nothing.")
+		fmt.Fprintln(out, "the two setup commands that work today are -compaction-assess (the read-only report, printed below) and -compaction-setup-apply (the plan, written).")
+	} else {
+		fmt.Fprintln(out, "COMPACTION SETUP")
+		fmt.Fprintln(out, "the interactive compaction setup menu needs a terminal on stdin AND stdout, and this run does not have both, so it cannot ask what you want and writes nothing.")
+		fmt.Fprintln(out, "the read-only assessment follows; -compaction-setup-apply is the command that writes this plan today, and -compaction-assess prints it without the note above.")
+	}
+	fmt.Fprintln(out)
+	return runCompactionAssess(out, errOut, env, a, resolved, false)
+}
+
+// runCompactionSetupCLI is the one dispatch for the whole compaction setup
+// flow: main.go's block hands over the parsed flags, the knobs it already
+// resolved and the two calibration inputs, and this decides what runs.
+//
+// THE ORDER IS THE CONTRACT:
+//
+//  1. validateCompactionSetupFlags FIRST, always. An ambiguous combination is
+//     answered by printing every problem to errOut and returning 2 (usage)
+//     WITHOUT reading the shadow log or the destination: a run whose command
+//     line has no single meaning must not go and measure things, because the
+//     report it prints would be about a question nobody asked. 2 is the code
+//     the flag package itself uses for a bad command line, and it is what a
+//     script sees.
+//  2. ONE compaction.Assess call, on the resolved backend and mode, with the
+//     caller's maxLoss/minUsed passed verbatim (compaction.Assess reads
+//     NaN/out-of-range maxLoss and any minUsed below 1 as "unset" — main.go
+//     passes math.NaN()/0 for exactly that, because a maxLoss of 0 is a REAL
+//     budget, not an absent one). Doing it here rather than in each runner is
+//     what makes "the three modes describe one measurement" structural: assess
+//     and apply cannot disagree about a number, and one run never reads one
+//     log file twice.
+//  3. Route: assess -> runCompactionAssess (flags.assessJSON picks the format),
+//     apply -> runCompactionSetupApply (flags.projectConfig picks the layer),
+//     setup -> runCompactionSetup. The validator guarantees at most one of
+//     those three is reachable, so this switch has no precedence rule of its
+//     own — it never has to, and it never will while both live here.
+//
+// An assessment that fails to compute at all is an error, not an empty report:
+// it goes to errOut with exit 1, because every section of the report would
+// otherwise print zeros that read like findings.
+//
+// THIS FUNCTION NEVER CALLS os.Exit. main() turns the returned int into the
+// process exit code; a dispatch that exited could not be driven from a test,
+// and a test is the only proof that a refused write refused.
+func runCompactionSetupCLI(out, errOut io.Writer, env configenv.Environment, flags compactionSetupFlags, resolved resolvedCompactionKnobs, maxLoss float64, minUsed int) int {
+	if problems := validateCompactionSetupFlags(flags); len(problems) > 0 {
+		for _, problem := range problems {
+			fmt.Fprintf(errOut, "Error: %s\n", problem)
+		}
+		return 2
+	}
+	if !flags.requested() {
+		// Nothing was asked for, so nothing is read: main.go's dispatch does not
+		// even reach this function in that state, and reading a shadow log to
+		// answer a command line that named no command would be a side effect
+		// with no owner.
+		return 0
+	}
+
+	// THE one read. Shadow path "" is the default log, candidates nil is the
+	// engine's documented sweep.
+	a, err := compactionAssess("", resolved.backend, resolved.mode, nil, maxLoss, minUsed)
+	if err != nil {
+		fmt.Fprintf(errOut, "Error: the compaction assessment could not be computed: %v\n", err)
+		return 1
+	}
+
+	switch {
+	case flags.assess:
+		return runCompactionAssess(out, errOut, env, a, resolved, flags.assessJSON)
+	case flags.apply:
+		return runCompactionSetupApply(out, errOut, env, resolved, a, flags.projectConfig)
+	case flags.setup:
+		return runCompactionSetup(out, errOut, env, resolved, a)
+	}
+
+	// Reachable only with the two modifiers alone, and those are refused by the
+	// validator above: a format with no report and a destination with no write
+	// are exactly the combinations validateCompactionSetupFlags exists to turn
+	// away. Landing here means that function grew a hole, so this says which
+	// flag is missing rather than exiting 0 about a run that did nothing.
+	fmt.Fprintln(errOut, "Error: no compaction setup mode was selected: pass -compaction-assess, -compaction-setup or -compaction-setup-apply.")
+	return 2
 }
