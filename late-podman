@@ -268,20 +268,31 @@ state_dir="$workspace/.late/podman"
 config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}
 
 podman_config=""
+# Which branch below decided $podman_config, recorded by that branch itself and
+# never re-derived afterwards, so the label cannot drift from the precedence
+# that actually ran. It is reporting only: see the provenance block near the
+# other -e arguments for why nothing here may act on it.
+# The default is the layer a container gets when no config file was resolved at
+# all: the host's $config_home/late directory, mounted as a directory or not.
+podman_config_origin="host-config-dir"
 if [[ -n "$cli_config" ]]; then
     [[ -f "$cli_config" ]] || die "--config file not found: $cli_config"
     [[ -r "$cli_config" ]] || die "--config file is not readable: $cli_config"
     podman_config=$(readlink -f "$cli_config")
+    podman_config_origin=override
 elif [[ -n "${LATE_PODMAN_CONFIG:-}" ]]; then
     [[ -f "$LATE_PODMAN_CONFIG" ]] || die "LATE_PODMAN_CONFIG file not found: $LATE_PODMAN_CONFIG"
     [[ -r "$LATE_PODMAN_CONFIG" ]] || die "LATE_PODMAN_CONFIG file is not readable: $LATE_PODMAN_CONFIG"
     podman_config=$(readlink -f "$LATE_PODMAN_CONFIG")
+    podman_config_origin=override
 elif [[ -f "$workspace/.late/podman-config.json" ]]; then
     [[ -r "$workspace/.late/podman-config.json" ]] || die "podman config file is not readable: $workspace/.late/podman-config.json"
     podman_config=$(readlink -f "$workspace/.late/podman-config.json")
+    podman_config_origin=workspace-project
 elif [[ -f "$config_home/late/podman-config.json" ]]; then
     [[ -r "$config_home/late/podman-config.json" ]] || die "podman config file is not readable: $config_home/late/podman-config.json"
     podman_config=$(readlink -f "$config_home/late/podman-config.json")
+    podman_config_origin=host-config-dir
 fi
 
 has_config_dir=false
@@ -1111,6 +1122,43 @@ for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_U
         warn_localhost "$variable" "${!variable}"
     fi
 done
+
+# Launcher provenance: which workspace was mounted, and which config file the
+# precedence chain above resolved, so a bug report written inside a run can say
+# where its configuration came from.
+#
+# DEBUGGING OUTPUT ONLY — it must never steer the launcher.
+# internal/configenv reads LATE_PODMAN_WORKSPACE as evidence of a launcher run,
+# and reads ORIGIN/SOURCE only as sanitized description (of the four tokens,
+# only "override" is trusted to outrank a project file; the others merely say
+# how the staged file was chosen). What the config of a run IS remains a
+# measurement: that package decides durability by probing the staging marker
+# and the write path, never by trusting this string — a value set here can
+# contradict what the process measures (the environment may say staged-copy
+# while the probe finds a read-only mount), and then two surfaces would tell
+# the user two different stories about the same file. Hence no mount, no
+# ro=true, no sync and no precedence below or above depends on these three.
+#
+# When two labels could apply, the more specific one wins: --config and
+# LATE_PODMAN_CONFIG name the operator's own choice and
+# <workspace>/.late/podman-config.json names the project file, so both outrank
+# the generic statement "the file reached the container as a staged copy under
+# /late-podman/". Only the host config directory's own podman-config.json — the
+# branch with no name of its own — is upgraded, and only when the bind branch
+# above really staged it (config_shared_all && has_podman_config is the exact
+# condition that mounts $podman_config at /late-podman/config.json for the
+# container script to copy). A remote run stages into the config volume at
+# /root/.config/late instead, which is not a /late-podman/ copy, so there the
+# branch label stands.
+config_origin=$podman_config_origin
+if $config_shared_all && $has_podman_config && [[ "$config_origin" == "host-config-dir" ]]; then
+    config_origin=staged-copy
+fi
+run_args+=(
+    -e "LATE_PODMAN_WORKSPACE=$workspace"
+    -e "LATE_PODMAN_CONFIG_ORIGIN=$config_origin"
+    -e "LATE_PODMAN_CONFIG_SOURCE=$podman_config"
+)
 
 container_script='set -e
 git_setup=$1

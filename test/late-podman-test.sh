@@ -906,4 +906,159 @@ grep -Fx -- '{"podman":true}' "$stage_test/root/.config/late/config.json" >/dev/
     exit 1
 }
 
+# Test 16: Launcher provenance env (LATE_PODMAN_WORKSPACE,
+# LATE_PODMAN_CONFIG_ORIGIN, LATE_PODMAN_CONFIG_SOURCE). These are debugging
+# output only, so every case below also re-asserts the config mount it runs
+# under: adding the variables must not have weakened ro=true or the precedence.
+mkdir -p "$TEST_ROOT/dbg-xdg/late" "$TEST_ROOT/dbg-project/.late" "$TEST_ROOT/dbg-explicit"
+printf '%s\n' 'registry.example/dbg:1' > "$TEST_ROOT/dbg-project/.late/podman-image"
+printf '{"openai_model":"dbg-host-model"}\n' > "$TEST_ROOT/dbg-xdg/late/config.json"
+printf '{"openai_model":"dbg-override-model"}\n' > "$TEST_ROOT/dbg-explicit/other.json"
+
+# 16a: No config file resolved: all three variables are still forwarded, SOURCE
+# set-but-empty, and the origin is the host config directory the container sees.
+(
+    cd "$TEST_ROOT/dbg-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-dir" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-dir" > "$TEST_ROOT/args-dbg-dir"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-project" "$TEST_ROOT/args-dbg-dir"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=host-config-dir' "$TEST_ROOT/args-dbg-dir"
+assert_arg 'LATE_PODMAN_CONFIG_SOURCE=' "$TEST_ROOT/args-dbg-dir"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-xdg/late,target=/root/.config/late,ro=true" "$TEST_ROOT/args-dbg-dir"
+
+# 16b: A workspace project file is the more specific origin: workspace-project,
+# and SOURCE is that file, which is still bind-mounted ro=true.
+printf '{"openai_model":"dbg-project-model"}\n' > "$TEST_ROOT/dbg-project/.late/podman-config.json"
+(
+    cd "$TEST_ROOT/dbg-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-project" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-project" > "$TEST_ROOT/args-dbg-project"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-project" "$TEST_ROOT/args-dbg-project"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=workspace-project' "$TEST_ROOT/args-dbg-project"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-project/.late/podman-config.json" "$TEST_ROOT/args-dbg-project"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-project/.late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-project"
+
+# 16c: LATE_PODMAN_CONFIG wins precedence, so the label is override and the
+# project file is neither named nor mounted (it exists in this workspace).
+(
+    cd "$TEST_ROOT/dbg-project"
+    LATE_PODMAN_CONFIG="$TEST_ROOT/dbg-explicit/other.json" \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-env" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-env" > "$TEST_ROOT/args-dbg-env"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-project" "$TEST_ROOT/args-dbg-env"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=override' "$TEST_ROOT/args-dbg-env"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-explicit/other.json" "$TEST_ROOT/args-dbg-env"
+refute_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-project/.late/podman-config.json" "$TEST_ROOT/args-dbg-env"
+refute_arg "type=bind,src=$TEST_ROOT/dbg-project/.late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-env"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-explicit/other.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-env"
+
+# 16d: --config outranks LATE_PODMAN_CONFIG and is also override; the label
+# follows the branch that decided the file, not the variable that was set.
+printf '{"openai_model":"dbg-cli-model"}\n' > "$TEST_ROOT/dbg-project/cli-podman.json"
+(
+    cd "$TEST_ROOT/dbg-project"
+    LATE_PODMAN_CONFIG="$TEST_ROOT/dbg-explicit/other.json" \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-cli" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --config ./cli-podman.json
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-cli" > "$TEST_ROOT/args-dbg-cli"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-project" "$TEST_ROOT/args-dbg-cli"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=override' "$TEST_ROOT/args-dbg-cli"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-project/cli-podman.json" "$TEST_ROOT/args-dbg-cli"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-project/cli-podman.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-cli"
+
+# 16e: The host config directory's own podman-config.json has no name of its
+# own, so the more specific staged-copy label applies: it is bind-staged under
+# /late-podman/ for the container script to copy. Both mounts stay ro=true.
+printf '{"openai_model":"dbg-user-podman-model"}\n' > "$TEST_ROOT/dbg-xdg/late/podman-config.json"
+mkdir -p "$TEST_ROOT/dbg-plain-project/.late"
+printf '%s\n' 'registry.example/dbg:1' > "$TEST_ROOT/dbg-plain-project/.late/podman-image"
+(
+    cd "$TEST_ROOT/dbg-plain-project"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-staged" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-staged" > "$TEST_ROOT/args-dbg-staged"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-plain-project" "$TEST_ROOT/args-dbg-staged"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=staged-copy' "$TEST_ROOT/args-dbg-staged"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-xdg/late/podman-config.json" "$TEST_ROOT/args-dbg-staged"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-xdg/late,target=/late-podman/host-config,ro=true" "$TEST_ROOT/args-dbg-staged"
+assert_arg "type=bind,src=$TEST_ROOT/dbg-xdg/late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-staged"
+
+# 16f: Remote mode stages into the config volume at /root/.config/late, which
+# is not a copy under /late-podman/, so the branch label still says
+# workspace-project. The volume mount stays ro=true.
+mkdir -p "$TEST_ROOT/dbg-remote-project/.late"
+printf '%s\n' 'registry.example/dbg:1' > "$TEST_ROOT/dbg-remote-project/.late/podman-image"
+printf '{"openai_model":"dbg-remote-model"}\n' > "$TEST_ROOT/dbg-remote-project/.late/podman-config.json"
+(
+    cd "$TEST_ROOT/dbg-remote-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-remote-last" \
+        PODMAN_RUN_CAPTURE="$TEST_ROOT/capture-dbg-remote" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-remote" > "$TEST_ROOT/args-dbg-remote"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg-remote-project" "$TEST_ROOT/args-dbg-remote"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=workspace-project' "$TEST_ROOT/args-dbg-remote"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg-remote-project/.late/podman-config.json" "$TEST_ROOT/args-dbg-remote"
+assert_arg 'type=volume,source=late-podman-config-dbg-remote-project,target=/root/.config/late,ro=true' "$TEST_ROOT/args-dbg-remote"
+
+# 16g: Quoting: a workspace and a config path containing spaces must arrive as
+# one argument each, and must still mount.
+mkdir -p "$TEST_ROOT/dbg space/.late"
+printf '%s\n' 'registry.example/dbg:1' > "$TEST_ROOT/dbg space/.late/podman-image"
+printf '{"openai_model":"dbg-space-model"}\n' > "$TEST_ROOT/dbg space/.late/podman-config.json"
+(
+    cd "$TEST_ROOT/dbg space"
+    env -u LATE_PODMAN_CONFIG \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/dbg-space-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-dbg-space" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-dbg-space" > "$TEST_ROOT/args-dbg-space"
+assert_arg "LATE_PODMAN_WORKSPACE=$TEST_ROOT/dbg space" "$TEST_ROOT/args-dbg-space"
+assert_arg 'LATE_PODMAN_CONFIG_ORIGIN=workspace-project' "$TEST_ROOT/args-dbg-space"
+assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg space/.late/podman-config.json" "$TEST_ROOT/args-dbg-space"
+assert_arg "type=bind,src=$TEST_ROOT/dbg space,target=/workspace" "$TEST_ROOT/args-dbg-space"
+assert_arg "type=bind,src=$TEST_ROOT/dbg space/.late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-space"
+
 echo 'late-podman tests passed'
