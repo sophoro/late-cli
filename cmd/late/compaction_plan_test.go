@@ -647,8 +647,9 @@ func assertAdvisories(t *testing.T, advisories []string, wantLen int, mustContai
 // gets the flag's value again, so only the advisory explains that the written value
 // is waiting for the flag to go away.
 func TestBuildPlanFlagOverridesAreAdvisories(t *testing.T) {
-	// The names are what flag.Visit reports in the caller (main.go:809-813 plus
-	// the -compaction-mode branch): bare flag names, no leading dash.
+	// The names are what flag.Visit reports in the caller (flag.Visit over
+	// -compaction-threshold plus the -compaction-mode override in main.go): bare
+	// flag names, no leading dash.
 	t.Run("one advisory per overridden flag", func(t *testing.T) {
 		cfg, raw, assess := healthyPlanFixture(t)
 		plan := buildPlan(cfg, raw, assess, resolvedCompactionKnobs{

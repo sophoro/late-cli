@@ -19,10 +19,12 @@
 // global, never names the flag package, and reaches outside itself only for
 // values passed in — the compaction types it renders, the tabwriter that
 // aligns them, and (for the JSON envelope) the configenv types it describes a
-// destination with plus the two shared helpers that already own the facts it
+// destination with plus the shared helpers that already own the facts it
 // restates: configMaskedValue, so a value cannot be masked in one surface and
-// unmasked in another, and syncDestinationFate, so the envelope cannot claim a
-// write would persist where applySetupPlan refuses to write. main.go owns
+// unmasked in another; syncDestinationFate, so the envelope cannot claim a
+// write would persist where applySetupPlan refuses to write; and
+// configDurabilityWords, so the human `writes to:` line states the fate of a
+// destination in the same words `/config` uses. main.go owns
 // flag.CommandLine and the order of the dispatch branches, so it parses the
 // flags and hands the selection over — the five setup booleans plus which
 // diagnostics the same command line asked for; that is what makes the rules
@@ -929,6 +931,38 @@ func assessMaskDisplay(key, display string) string {
 	return configMaskedValue(key, planRawDisplay(display))
 }
 
+// fateLayerOf translates a compaction surface's layer word into configenv's.
+// "effective" is config_diff.go's word for the file this run loaded, and the
+// file it names IS the user file, so its fate is the user layer's; every other
+// word is already configenv's own and passes through unchanged. The translation
+// lives here rather than at each question so the two questions below — "how
+// durable is a write here" and "can this file be written at all" — can never be
+// answered about two different layers.
+func fateLayerOf(layer string) string {
+	if layer == configLayerEffective {
+		return string(configenv.LayerUser)
+	}
+	return layer
+}
+
+// destinationDurability answers, for one layer word, what a write to THAT
+// layer's file would be worth. It is asked of syncDestinationFate rather than
+// read off env.Durability because durability is a property of the destination:
+// inside a throwaway run the loaded path evaporates while the workspace file in
+// the same run is perfectly durable.
+//
+// The ONE place this question is asked. The JSON `target.durability` and the
+// human `writes to:` line both call it, so the word a script reads and the word
+// a user reads before deciding to apply are the same configenv string by
+// construction, and neither surface has its own vocabulary for the fate of a
+// file. It reads no filesystem state — syncDestinationFate reads the
+// measurements configenv.Detect already gathered — which is what keeps
+// buildAssessJSON pure.
+func destinationDurability(env configenv.Environment, layer string) configenv.Durability {
+	durability, _ := syncDestinationFate(env, fateLayerOf(layer))
+	return durability
+}
+
 // assessJSONTargetFor reports the destination's fate. It asks the question
 // applySetupPlan asks — syncDestinationFate, per LAYER rather than
 // env.Durability, because inside a throwaway run the loaded path evaporates
@@ -938,14 +972,8 @@ func assessMaskDisplay(key, display string) string {
 // Environment.Layer read the measurements configenv.Detect already gathered,
 // which is what keeps buildAssessJSON pure.
 func assessJSONTargetFor(env configenv.Environment, layer, destPath string) assessJSONTarget {
-	// "effective" (config_diff.go's word for the file this run loaded) names
-	// the user file, so its fate is the user layer's; every other word is
-	// configenv's own and is passed through.
-	fateLayer := layer
-	if layer == configLayerEffective {
-		fateLayer = string(configenv.LayerUser)
-	}
-	durability, _ := syncDestinationFate(env, fateLayer)
+	fateLayer := fateLayerOf(layer)
+	durability := destinationDurability(env, layer)
 
 	writable := env.Writable // the config directory, the honest default
 	if info, ok := env.Layer(configenv.Layer(fateLayer)); ok {
@@ -1019,14 +1047,25 @@ func renderAssessJSON(w io.Writer, e assessJSONEnvelope) error {
 
 // compactionChangesFromLabel names the left side of a setup plan's change
 // table. A plan is not a diff between two files — it is the difference between
-// what this run RESOLVED and what the destination file would hold after the
+// what this run RECOMMENDS and what the destination file would hold after the
 // write — so it borrows neither layer word, and the header line
-// `changes: resolved -> user (/path/config.json)` still names the file the rows
-// land in without pretending the resolved knobs are one. It is a constant
-// because assess and apply print through the same call: the preview is the
-// promise, and a promise re-worded between the preview and the write is a
-// different promise.
-const compactionChangesFromLabel = "resolved"
+// `changes: recommended -> user (/path/config.json)` says what the rows are
+// without pretending the recommended knobs are a config layer.
+//
+// It used to read "resolved", which was true of the mechanism and misleading on
+// the screen: `user`, `project` and `container` ARE layer names, so a reader
+// scanning `changes: resolved -> user (…)` looked for a fourth layer in the
+// precedence chain instead of reading the left side as this run's recommendation
+// — and the one place that mattered was a container, where the right-hand path
+// is a file that will not keep the write. renderChanges is shared with
+// `late config diff` and `late config sync`, which pass real layer words and
+// therefore print exactly what they printed before: only what the compaction
+// surfaces pass moved here.
+//
+// It is a constant because assess and apply print through the same call: the
+// preview is the promise, and a promise re-worded between the preview and the
+// write is a different promise.
+const compactionChangesFromLabel = "recommended"
 
 // readCompactionDestination reads the file a setup run targets and returns the
 // two views buildPlan and applySetupPlan need, neither of which a decoded
@@ -1071,12 +1110,71 @@ func readCompactionDestination(path string) (*appconfig.Config, map[string]json.
 	return cfg, raw, nil
 }
 
+// compactionWritesToLine is the one line a human reads BEFORE deciding to write:
+// which file this plan would land in, what a write there would actually be
+// worth, and how far the settings would reach. Plan Step 12 specifies it as
+// `writes to: <path> — <durability, scope>`, and every piece of it is REUSED
+// rather than re-spelled here, because this is the surface a user trusts with a
+// decision and it must not invent vocabulary for it:
+//
+//   - the durability WORD is destinationDurability's — the same configenv string
+//     the JSON `target.durability` carries and `late config where` prints, so
+//     "container-copy" greps identically in the document and on the terminal;
+//   - the clause in parentheses is configDurabilityWords — the sentence the
+//     `/config` overview prints — which is what makes the consequence
+//     unmistakable rather than a word to guess at. That matters most for the two
+//     answers that are not "yes/no": `container-copy` is where a write SUCCEEDS,
+//     reports success, and is gone when the container exits, and `read-only` is
+//     where it cannot be written at all. Neither is guessable from a path, and
+//     the reader is one command away from `-compaction-setup-apply`. (For
+//     `durable` and `read-only` that sentence happens to open with the same word
+//     this line just printed. Printing it twice is the cheaper option: eliding it
+//     would mean a rule about how another file's sentence happens to start, and
+//     the day that sentence is re-worded the rule would silently drop
+//     configenv's word from the line that exists to carry it.)
+//   - the scope tail is assessJSONScope, the wording the JSON `apply.scope`
+//     carries and the footer's subject: which file reaches which runs.
+//
+// A destination that could not be resolved is said to have no destination at
+// all: compactionDestination legitimately returns "" when there is no config
+// directory and no workspace, and the durability of a file that does not exist
+// would be a fact about nothing.
+func compactionWritesToLine(env configenv.Environment, layer, dest string) string {
+	if dest == "" {
+		return "writes to: nowhere — no config directory or workspace could be resolved, so this plan has no file to write"
+	}
+	durability := destinationDurability(env, layer)
+	return fmt.Sprintf("writes to: %s — %s (%s); %s",
+		dest, durability, configDurabilityWords(durability), assessJSONScope(layer))
+}
+
+// renderSetupPlanBlockWithDestination prints the whole block a human surface
+// shows for one plan: the `writes to:` line and then the plan itself through
+// renderSetupPlanBlock. `-compaction-assess` and `-compaction-setup-apply` call
+// THIS and nothing else, so the preview a user reads while deciding and the
+// preview printed immediately above the write are byte-identical — destination
+// line included, which is the point: the line that says where the plan lands is
+// the line that must not differ between the two runs.
+//
+// The destination line sits here rather than inside renderSetupPlanBlock because
+// that renderer is shared with `late config diff`, `late config sync` and the
+// menu, none of which may gain a line they did not ask for (and the menu's
+// Compaction step calls it without an Environment). One function composes the
+// line, one function prints it, so a surface that wants it adds this call
+// instead of writing the sentence again.
+func renderSetupPlanBlockWithDestination(out io.Writer, env configenv.Environment, p setupPlan, layer, dest string) {
+	fmt.Fprintln(out, compactionWritesToLine(env, layer, dest))
+	renderSetupPlanBlock(out, p, layer, dest)
+}
+
 // renderSetupPlanBlock prints one plan: its rows through the shared
-// renderChanges, then the notes the planner collected. Both runners call this
-// and nothing else, which is what makes the `-compaction-assess` preview and
-// the `-compaction-setup-apply` that follows it print the same table byte for
-// byte — config_diff.go's rule that no third surface may "know what would
-// change" is satisfied by there being exactly one way to print a plan.
+// renderChanges, then the notes the planner collected. Every surface that prints
+// a plan prints it HERE — the two runners through
+// renderSetupPlanBlockWithDestination, the menu directly — which is what makes
+// the `-compaction-assess` preview and the `-compaction-setup-apply` that
+// follows it print the same table byte for byte — config_diff.go's rule that no
+// third surface may "know what would change" is satisfied by there being exactly
+// one way to print a plan, and one way to print a plan's destination above it.
 //
 // Advisories and refusals are printed, not dropped, and prefixed rather than
 // re-worded: they are already single-line sentences written by the planner
@@ -1101,7 +1199,11 @@ func renderSetupPlanBlock(out io.Writer, p setupPlan, layer, dest string) {
 // still does not know what would change about their config, and the gap between
 // "the data says 0.42" and "so config.json would gain thirteen keys" is exactly
 // where a rollout stalls. So the human path prints the report and then a WOULD
-// CHANGE block built from the same plan the applying path prints.
+// CHANGE block built from the same plan the applying path prints — and that
+// block opens with compactionWritesToLine, the destination, its durability and
+// its scope, because "which file would this land in, and would it still be
+// there next run" is the question a reader in a container has to answer BEFORE
+// typing -compaction-setup-apply, and a path alone cannot answer it.
 //
 // The header carries Backend and CurrentMode because both are fields of the
 // Assessment and neither appears in its body: the report describes the log, and
@@ -1155,7 +1257,7 @@ func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a com
 		return 1
 	}
 	fmt.Fprint(out, "\nWOULD CHANGE\n")
-	renderSetupPlanBlock(out, plan, layer, dest)
+	renderSetupPlanBlockWithDestination(out, env, plan, layer, dest)
 	fmt.Fprintln(out, "read-only: nothing was written — -compaction-setup-apply is what commits this plan, and it refuses when the destination cannot persist the write.")
 	return 0
 }
@@ -1206,6 +1308,12 @@ func compactionDestination(env configenv.Environment, useProject bool) (layer, d
 // most needs to know what was almost changed. (`asJSON` keeps the same promise
 // in a different medium: the rows are in the document, which is rendered after
 // the write precisely so it can also say whether they landed.)
+//
+// The plan is printed through renderSetupPlanBlockWithDestination, so the FIRST
+// line of an applying run's output is the `writes to:` line the assess preview
+// printed: the same bytes, naming the same file, with the same durability and
+// scope — the sentence a user reads while deciding is the sentence they read
+// again above the write, not a summary of it.
 //
 // A DESTINATION THAT CANNOT BE READ is a loadErr handed to applySetupPlan, not
 // an error message here: its first refusal rule is "never write over a file
@@ -1293,7 +1401,7 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 	// put two descriptions of one plan on stdout with only one of them
 	// parseable.
 	if !asJSON {
-		renderSetupPlanBlock(out, plan, layer, dest)
+		renderSetupPlanBlockWithDestination(out, env, plan, layer, dest)
 	}
 
 	written, backup, err := applySetupPlan(cfg, plan, loadErr, env, useProject)

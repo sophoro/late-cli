@@ -2680,6 +2680,393 @@ func TestRunCompactionAssessWritesNothing(t *testing.T) {
 	})
 }
 
+// --- the `writes to:` destination line ---------------------------------------
+//
+// A plan table says WHAT would change and never said WHERE the change lands,
+// which is the question a user in a `late-podman` run actually needs answered:
+// the path they see is a copy that `run --rm` discards. These tests pin the line
+// that answers it — for every durability configenv can report, for both
+// destinations, in configenv's own words (asserted against the package's
+// strings, never against a paraphrase typed into this file) — plus the two
+// properties the line exists to protect: a throwaway destination says out loud
+// that the write is lost, and the assess preview and the apply run print the
+// same block byte for byte.
+//
+// Everything here drives the runners directly with a CONSTRUCTED
+// configenv.Environment (the planWriteFixture's own convention): the suite runs
+// as root in a container that is neither of the two cases, so handing over the
+// durability is the only way ReadOnlyMount and EphemeralCopy exist at all.
+
+// writesToLineOf returns the single `writes to:` line of a text report, failing
+// the test if there is not exactly one: zero means the line was dropped, and two
+// means a surface printed a plan twice.
+func writesToLineOf(t *testing.T, out string) string {
+	t.Helper()
+	var found []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "writes to: ") {
+			found = append(found, line)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("want exactly one `writes to:` line, got %d in:\n%s", len(found), out)
+	}
+	return found[0]
+}
+
+// writesToCase is one environment plus the durability a write to the destination
+// under test would ACTUALLY have — which is not always the durability the
+// environment reports for itself, and that difference is the reason the line
+// asks syncDestinationFate instead of printing env.Durability.
+type writesToCase struct {
+	name            string
+	envDurability   configenv.Durability
+	projectWritable bool
+	want            configenv.Durability
+}
+
+// writesToCasesFor returns the cases for one destination, and the scope sentence
+// that destination's footer uses. The list is written out rather than derived so
+// that each `want` is a decision the reader can check against
+// syncDestinationFate's rule, and so every configenv.Durability value appears for
+// both destinations (asserted by the caller, because a table that quietly covered
+// two of the three would still print green).
+func writesToCasesFor(project bool) (cases []writesToCase, scope string) {
+	if project {
+		// The project file's fate is the WORKSPACE's, so the same run can be a
+		// throwaway copy for the user layer and durable for this one — and when
+		// the workspace cannot take a write either, the reason it cannot is the
+		// run's own (a copy) or the mount's.
+		return []writesToCase{
+			{"durable host", configenv.DurableHome, true, configenv.DurableHome},
+			{"read-only config mount, writable workspace", configenv.ReadOnlyMount, true, configenv.DurableHome},
+			{"read-only config mount, read-only workspace", configenv.ReadOnlyMount, false, configenv.ReadOnlyMount},
+			{"throwaway copy, writable workspace", configenv.EphemeralCopy, true, configenv.DurableHome},
+			{"throwaway copy, read-only workspace", configenv.EphemeralCopy, false, configenv.EphemeralCopy},
+		}, string(configenv.LayerProject) + " — this workspace only"
+	}
+	return []writesToCase{
+		{"durable host", configenv.DurableHome, true, configenv.DurableHome},
+		{"read-only config mount", configenv.ReadOnlyMount, true, configenv.ReadOnlyMount},
+		{"throwaway container copy", configenv.EphemeralCopy, true, configenv.EphemeralCopy},
+	}, configScopeLine
+}
+
+// TestCompactionWritesToLineNamesTheDestinationAndItsDurability is the line a
+// user reads before deciding to apply: the destination path, configenv's own
+// durability word for THAT layer, that word's consequence, and the scope.
+func TestCompactionWritesToLineNamesTheDestinationAndItsDurability(t *testing.T) {
+	for _, dest := range []struct {
+		name       string
+		useProject bool
+		layer      string
+	}{
+		{"user destination", false, string(configenv.LayerUser)},
+		{"project destination", true, string(configenv.LayerProject)},
+	} {
+		cases, scope := writesToCasesFor(dest.useProject)
+
+		// Non-vacuity, stated as the requirement itself: each durability
+		// configenv can report has to be the answer at least once for EACH
+		// destination, or the table below proves less than it claims.
+		for _, want := range []configenv.Durability{configenv.DurableHome, configenv.ReadOnlyMount, configenv.EphemeralCopy} {
+			covered := false
+			for _, tc := range cases {
+				if tc.want == want {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				t.Errorf("%s: no case answers %s, so that durability is untested", dest.name, want)
+			}
+		}
+
+		for _, tc := range cases {
+			t.Run(dest.name+" in a "+tc.name, func(t *testing.T) {
+				f := newPlanWriteFixture(t, setupApplyOriginal)
+				env := f.environment(tc.envDurability, tc.projectWritable)
+				wantPath := f.configPath
+				if dest.useProject {
+					wantPath = f.projectPath
+				}
+
+				var out, errOut bytes.Buffer
+				if code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false, dest.useProject); code != 0 {
+					t.Fatalf("exit code = %d, want 0 (assess writes nothing, so it has nothing to refuse)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+				}
+				line := writesToLineOf(t, out.String())
+
+				// The path: the file the plan would write, named in full.
+				if !strings.HasPrefix(line, "writes to: "+wantPath) {
+					t.Errorf("the line must open with the destination it means (%s):\n%s", wantPath, line)
+				}
+				// configenv's OWN word for this layer — the same string the JSON
+				// `target.durability` carries, so one grep finds one fact.
+				if !strings.Contains(line, string(tc.want)) {
+					t.Errorf("the line must carry configenv's durability word %q:\n%s", tc.want, line)
+				}
+				// The consequence, in the words `/config` uses for it — not a
+				// compaction-side restatement of them.
+				if words := configDurabilityWords(tc.want); !strings.Contains(line, words) {
+					t.Errorf("the line must carry /config's own sentence %q for %s:\n%s", words, tc.want, line)
+				}
+				// The scope, which is the footer's subject: whose settings change.
+				if !strings.Contains(line, scope) {
+					t.Errorf("the line must carry the scope %q:\n%s", scope, line)
+				}
+				// And it sits where the user reads it: the last thing before the
+				// rows, under WOULD CHANGE.
+				lines := strings.Split(out.String(), "\n")
+				for i, l := range lines {
+					if !strings.HasPrefix(l, "writes to: ") {
+						continue
+					}
+					if i == 0 || !strings.HasPrefix(lines[i-1], "WOULD CHANGE") {
+						t.Errorf("`writes to:` must come under WOULD CHANGE, got %q above it:\n%s", lines[i-1], out.String())
+					}
+					if i+1 >= len(lines) || !strings.HasPrefix(lines[i+1], "changes: ") {
+						t.Errorf("`writes to:` must come immediately before the plan table, got %q below it:\n%s", nextLineForTest(lines, i), out.String())
+					}
+				}
+
+				// Text and document, one fact: the word on the line a human reads
+				// is the word in the `target` a script reads. Both ask
+				// destinationDurability, so this cannot drift — and this is the
+				// test that would notice if one of them started asking something
+				// else.
+				var jsonOut, jsonErr bytes.Buffer
+				if code := runCompactionAssess(&jsonOut, &jsonErr, env, setupApplyAssessment(), shadowResolved(), true, dest.useProject); code != 0 {
+					t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, jsonErr.String())
+				}
+				target := assessJSONObj(t, assessJSONTop(t, jsonOut.String())["target"], "target")
+				var jsonDurability string
+				if err := json.Unmarshal(target["durability"], &jsonDurability); err != nil {
+					t.Fatalf("target.durability is not a string: %v\n%s", err, target["durability"])
+				}
+				if jsonDurability != string(tc.want) {
+					t.Errorf("target.durability = %q, want %q (the same word the text line carries)", jsonDurability, tc.want)
+				}
+
+				f.assertNothingTouchedDisk(t)
+			})
+		}
+	}
+}
+
+// nextLineForTest renders the line after index i for a failure message, so a
+// mis-ordered block is reported with the line that actually followed.
+func nextLineForTest(lines []string, i int) string {
+	if i+1 >= len(lines) {
+		return "<end of output>"
+	}
+	return lines[i+1]
+}
+
+// TestCompactionWritesToLineSpellsOutWhatAWriteIsWorth is the requirement the
+// machine word alone cannot meet: a reader deciding whether to run
+// `-compaction-setup-apply` must not have to know that "container-copy" means
+// "this write will be thrown away", or that "read-only" means "this write will
+// not happen at all". Each consequence is asserted in the words the line carries,
+// and the durable case is asserted too — scaring a user whose write DOES persist
+// is the same failure pointed the other way.
+func TestCompactionWritesToLineSpellsOutWhatAWriteIsWorth(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		durability configenv.Durability
+		mustSay    []string
+		mustNotSay []string
+	}{
+		{
+			// The expensive case: the write succeeds, reports success, and the
+			// container takes the file with it.
+			name:       "a container copy says the write is lost with the container",
+			durability: configenv.EphemeralCopy,
+			mustSay:    []string{"lost", "container", "exit"},
+			mustNotSay: []string{"survives", "persists"},
+		},
+		{
+			// The other case: nothing lands, so nothing can be lost — but the
+			// user has to know the command will not do what they typed.
+			name:       "a read-only destination says it cannot be written",
+			durability: configenv.ReadOnlyMount,
+			mustSay:    []string{"fail"},
+			mustNotSay: []string{"survives", "persists"},
+		},
+		{
+			name:       "a durable destination says the write persists",
+			durability: configenv.DurableHome,
+			mustSay:    []string{"survives"},
+			mustNotSay: []string{"lost", "fails"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanWriteFixture(t, setupApplyOriginal)
+			env := f.environment(tc.durability, true)
+			var out, errOut bytes.Buffer
+			if code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false, false); code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+			}
+			line := writesToLineOf(t, out.String())
+			got := strings.ToLower(line)
+			for _, want := range tc.mustSay {
+				if !strings.Contains(got, want) {
+					t.Errorf("the %s line must say %q — a durability word is not a consequence:\n%s", tc.durability, want, line)
+				}
+			}
+			for _, notWant := range tc.mustNotSay {
+				if strings.Contains(got, notWant) {
+					t.Errorf("the %s line must not say %q:\n%s", tc.durability, notWant, line)
+				}
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+}
+
+// TestCompactionPlanHeaderSaysRecommendedAndLeavesDiffAndSyncAlone pins both
+// halves of the label fix. renderChanges is shared with `late config diff` and
+// `late config sync`, so the fix had to be to what the COMPACTION surfaces pass
+// it — and the proof of that is two-sided: the compaction output no longer reads
+// like a layer named "resolved", and the two config verbs still print the bytes
+// they printed before, including their own layer words on the same header line.
+func TestCompactionPlanHeaderSaysRecommendedAndLeavesDiffAndSyncAlone(t *testing.T) {
+	t.Run("assess and apply no longer print `resolved ->`", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+
+		var assessOut, assessErr bytes.Buffer
+		if code := runCompactionAssess(&assessOut, &assessErr, env, setupApplyAssessment(), shadowResolved(), false, false); code != 0 {
+			t.Fatalf("assess exit code = %d\nstdout:\n%s\nstderr:\n%s", code, assessOut.String(), assessErr.String())
+		}
+		f.assertNothingTouchedDisk(t)
+
+		var applyOut, applyErr bytes.Buffer
+		if code := runCompactionSetupApply(&applyOut, &applyErr, env, shadowResolved(), setupApplyAssessment(), false, false); code != 0 {
+			t.Fatalf("apply exit code = %d\nstdout:\n%s\nstderr:\n%s", code, applyOut.String(), applyErr.String())
+		}
+
+		for name, out := range map[string]string{"assess": assessOut.String(), "apply": applyOut.String()} {
+			if strings.Contains(out, "resolved ->") {
+				t.Errorf("%s still prints the fake layer name:\n%s", name, out)
+			}
+			// The literal, not the constant: pinning `recommended` here is what
+			// makes re-naming the label back to a layer-shaped word a test
+			// failure instead of a silent re-read of the header.
+			want := "changes: recommended -> " + string(configenv.LayerUser) + " (" + f.configPath + ")"
+			if !strings.Contains(out, want) {
+				t.Errorf("%s must print the header %q:\n%s", name, want, out)
+			}
+		}
+	})
+
+	t.Run("`late config diff` prints exactly what it printed before", func(t *testing.T) {
+		_, projectPath := syncFixture(t,
+			`{"enabled_tools":{"bash":true},"compaction-mode":"enabled","theme":"gruvbox"}`,
+			`{"enabled_tools":{"bash":true},"compaction-mode":"shadow","theme":"gruvbox"}`)
+
+		// Pinned whole, with the layer words spelled out here rather than read
+		// from any constant: diff's own header names TWO REAL LAYERS and gains
+		// neither the compaction label nor the destination line.
+		const wantFormat = "changes: user -> project (%[1]s)\n" +
+			"  compaction-mode  shadow  ->  enabled  # change\n" +
+			"1 change(s)\n"
+		want := fmt.Sprintf(wantFormat, projectPath)
+		result := runConfigOK(t, "diff")
+		if result.stdout != want {
+			t.Errorf("`config diff` output changed.\n got:\n%s\nwant:\n%s", result.stdout, fmt.Sprintf(want, projectPath))
+		}
+		if strings.Contains(result.stdout, "recommended") || strings.Contains(result.stdout, "writes to:") {
+			t.Errorf("the compaction surface's vocabulary leaked into `config diff`:\n%s", result.stdout)
+		}
+	})
+
+	t.Run("`late config sync` prints exactly what it printed before", func(t *testing.T) {
+		_, projectPath := syncFixture(t,
+			`{"enabled_tools":{"bash":true},"compaction-mode":"enabled","theme":"gruvbox"}`,
+			`{"enabled_tools":{"bash":true},"compaction-mode":"shadow","theme":"gruvbox"}`)
+
+		// sync's preview IS diff's table plus sync's own two lines, and it keeps
+		// its OWN destination line — `destination:`, which the compaction
+		// `writes to:` line is modelled on and must not replace.
+		const wantFormat = "changes: user -> project (%[1]s)\n" +
+			"  compaction-mode  shadow  ->  enabled  # change\n" +
+			"1 change(s)\n" +
+			"destination: %[1]s (durable)\n" +
+			"git: NOT ignored — add it to .git/info/exclude: echo '.late/podman-config.json' >> .git/info/exclude\n" +
+			"re-run with --apply to write\n"
+		want := fmt.Sprintf(wantFormat, projectPath)
+		result := runConfigOK(t, "sync")
+		if result.stdout != want {
+			t.Errorf("`config sync` output changed.\n got:\n%s\nwant:\n%s", result.stdout, fmt.Sprintf(want, projectPath))
+		}
+		if strings.Contains(result.stdout, "recommended") {
+			t.Errorf("the compaction surface's vocabulary leaked into `config sync`:\n%s", result.stdout)
+		}
+	})
+}
+
+// TestCompactionAssessAndApplyPrintIdenticalPlanBlocks is the no-drift rule,
+// asserted as bytes rather than as a shared-call claim: the block assess prints
+// while the user is still deciding is the block apply prints above the write,
+// destination line included. They run against ONE fixture — assess first, which
+// is then proven to have left the tree alone, so the plan apply prints and writes
+// is provably the plan assess described.
+func TestCompactionAssessAndApplyPrintIdenticalPlanBlocks(t *testing.T) {
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.durableHost()
+
+	var assessOut, assessErr bytes.Buffer
+	if code := runCompactionAssess(&assessOut, &assessErr, env, setupApplyAssessment(), shadowResolved(), false, false); code != 0 {
+		t.Fatalf("assess exit code = %d\nstdout:\n%s\nstderr:\n%s", code, assessOut.String(), assessErr.String())
+	}
+	f.assertNothingTouchedDisk(t)
+
+	var applyOut, applyErr bytes.Buffer
+	if code := runCompactionSetupApply(&applyOut, &applyErr, env, shadowResolved(), setupApplyAssessment(), false, false); code != 0 {
+		t.Fatalf("apply exit code = %d\nstdout:\n%s\nstderr:\n%s", code, applyOut.String(), applyErr.String())
+	}
+
+	assessBlock := planBlockOfAssess(t, assessOut.String())
+	applyBlock := planBlockOfApply(t, applyOut.String())
+
+	if !strings.HasPrefix(assessBlock, "writes to: ") || !strings.HasPrefix(applyBlock, "writes to: ") {
+		t.Errorf("both blocks must OPEN with the destination line:\nassess:\n%s\napply:\n%s", assessBlock, applyBlock)
+	}
+	if assessBlock != applyBlock {
+		t.Errorf("the assess preview and the apply preview must be byte-identical.\nassess:\n%s\napply:\n%s", assessBlock, applyBlock)
+	}
+}
+
+// planBlockOfAssess cuts the plan block out of an assess report: from the
+// destination line to the "read-only:" sentence that closes the report.
+func planBlockOfAssess(t *testing.T, out string) string {
+	t.Helper()
+	start := strings.Index(out, "writes to: ")
+	if start < 0 {
+		t.Fatalf("no `writes to:` line in:\n%s", out)
+	}
+	end := strings.Index(out, "read-only: nothing was written")
+	if end < start {
+		t.Fatalf("the report does not end with its read-only sentence:\n%s", out)
+	}
+	return out[start:end]
+}
+
+// planBlockOfApply cuts the same block out of an apply run: everything up to the
+// first sentence about the write, which by rule comes after the plan.
+func planBlockOfApply(t *testing.T, out string) string {
+	t.Helper()
+	if !strings.HasPrefix(out, "writes to: ") {
+		t.Fatalf("an apply must open with the destination line:\n%s", out)
+	}
+	end := strings.Index(out, "wrote 13 change(s) to ")
+	if end < 0 {
+		t.Fatalf("no write line in:\n%s", out)
+	}
+	return out[:end]
+}
+
 // --- the dispatch: runCompactionSetupCLI + runCompactionSetup ---------------
 //
 // main() never runs under `go test`, so everything the compaction setup flags
