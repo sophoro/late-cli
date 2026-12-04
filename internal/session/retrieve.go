@@ -39,7 +39,7 @@ func (s *Session) InjectRetrieved(ctx context.Context, p *compaction.Pipeline, s
 		s.setRetrievedBlock("")
 		return 0, nil
 	}
-	task := compactionTask(s.History)
+	task := s.CompactionTask()
 	records, err := p.Retrieve(ctx, task, store, k, budget, threshold)
 	if err != nil {
 		s.setRetrievedBlock("")

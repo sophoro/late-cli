@@ -214,3 +214,44 @@ func TestSupersedeNoteWithoutTurn(t *testing.T) {
 		t.Error("no relation, no note")
 	}
 }
+
+func TestPipelineIsSuperseded(t *testing.T) {
+	var nilPipeline *Pipeline
+	if nilPipeline.IsSuperseded("c1") {
+		t.Error("nil pipeline must report false")
+	}
+
+	p := &Pipeline{}
+	if p.IsSuperseded("") || p.IsSuperseded("c1") {
+		t.Error("fresh pipeline must report false")
+	}
+
+	// Editing a viewed file marks it stale, NOT superseded.
+	p.ObserveToolCall("read_stale", "read_file", `{"path":"foo.go"}`)
+	p.ObserveToolCall("write_1", "edit_file", `{"path":"foo.go"}`)
+	if p.IsSuperseded("read_stale") {
+		t.Error("stale-only file view must not report IsSuperseded=true")
+	}
+	if note := p.SupersedeNote("read_stale"); note == "" {
+		t.Error("stale file view should still produce a SupersedeNote")
+	}
+
+	// Re-reading the same file (or re-running the same command) supersedes the
+	// earlier call without superseding the newer call.
+	p.ObserveToolCall("read_new", "read_file", `{"path":"foo.go"}`)
+	if !p.IsSuperseded("read_stale") {
+		t.Error("re-read must mark earlier view as IsSuperseded=true")
+	}
+	if p.IsSuperseded("read_new") {
+		t.Error("latest view must not report IsSuperseded=true")
+	}
+
+	p.ObserveToolCall("bash_1", "bash", `{"command":"go test ./..."}`)
+	p.ObserveToolCall("bash_2", "bash", `{"command":"go test ./..."}`)
+	if !p.IsSuperseded("bash_1") {
+		t.Error("re-running the same command must mark earlier bash call superseded")
+	}
+	if p.IsSuperseded("bash_2") {
+		t.Error("latest bash call must not be superseded")
+	}
+}

@@ -11,7 +11,9 @@ import (
 
 	"late/internal/client"
 	"late/internal/compaction"
+	"late/internal/executor"
 	"late/internal/session"
+	"late/internal/tui"
 )
 
 // fakeHistoryScorer scores every segment with one fixed score, standing in
@@ -289,5 +291,290 @@ func TestHistoryCompactionRunnerThreadsGate(t *testing.T) {
 	}
 	if entries[1].Type != compaction.EntryTypeHistoryRun {
 		t.Errorf("entry[1] Type = %q, want the run summary", entries[1].Type)
+	}
+}
+
+func TestExecutorContextCompactorTargetsSubagentSession(t *testing.T) {
+	rootPath := filepath.Join(t.TempDir(), "root-history.json")
+	rootSess := compactionTestSession(t, rootPath)
+	rootOrig := rootSess.History[1].Content.Text
+
+	subSess := session.NewSubagentSession(nil, "", []client.ChatMessage{
+		{Role: "user", Content: client.TextContent("Analyze subagent output.")},
+		{
+			Role:      "assistant",
+			Content:   client.TextContent(strings.Repeat("subagent verbose trace ", 200)),
+			ToolCalls: []client.ToolCall{{Index: 0, ID: "call_sub", Type: "function", Function: client.FunctionCall{Name: "Bash", Arguments: `{"cmd":"ls"}`}}},
+		},
+	}, "subagent prompt")
+
+	store := compaction.NewStore()
+	facts := tui.CompactionFacts{FrozenPrefix: 9}
+	push := func(mut func(*tui.CompactionFacts)) { mut(&facts) }
+
+	compactor := newExecutorContextCompactor(
+		rootSess,
+		fakeHistoryScorer{score: 0},
+		store,
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		nil,
+		0,
+		nil,
+		push,
+	)
+
+	report, err := compactor(context.Background(), executor.ContextCompactionRequest{
+		Session:   subSess,
+		Emergency: false,
+	})
+	if err != nil {
+		t.Fatalf("compactor(subSess) error = %v", err)
+	}
+	if report.TokensSaved <= 0 || report.MessagesCompacted != 1 {
+		t.Fatalf("compactor(subSess) report = %+v, want compacted subagent message", report)
+	}
+	if !strings.Contains(subSess.History[1].Content.Text, "[[elided") {
+		t.Fatal("subagent history must be compacted")
+	}
+	if rootSess.History[1].Content.Text != rootOrig {
+		t.Fatal("root history must remain untouched when subagent compacts")
+	}
+	if facts.Runs != 1 || facts.TokensSaved <= 0 || facts.StoreSize <= 0 {
+		t.Errorf("footer facts not updated after subagent compaction: %+v", facts)
+	}
+	if facts.FrozenPrefix != 9 {
+		t.Errorf("FrozenPrefix = %d, want 9 (subagent compaction must not overwrite root's FrozenPrefix)", facts.FrozenPrefix)
+	}
+
+	// Compaction for rootSess compacts root history and updates FrozenPrefix.
+	rootReport, err := compactor(context.Background(), executor.ContextCompactionRequest{
+		Session:   rootSess,
+		Emergency: false,
+	})
+	if err != nil {
+		t.Fatalf("compactor(rootSess) error = %v", err)
+	}
+	if rootReport.TokensSaved <= 0 || rootReport.MessagesCompacted != 1 {
+		t.Fatalf("compactor(rootSess) report = %+v, want compacted root message", rootReport)
+	}
+	if !strings.Contains(rootSess.History[1].Content.Text, "[[elided") {
+		t.Fatal("root history must be compacted when target is rootSess")
+	}
+	if facts.Runs != 2 || facts.FrozenPrefix != 1 {
+		t.Errorf("footer facts after root compaction = %+v, want Runs=2 and FrozenPrefix=1", facts)
+	}
+}
+
+func TestExecutorContextCompactorEmergencyBypassesTripwire(t *testing.T) {
+	gate := compaction.DefaultGateConfig()
+	gate.KeepThreshold = compaction.DefaultRelocationThreshold
+	gate.MaxElideFraction = 0.5
+
+	// Non-emergency predictive run honors the tripwire (elides nothing).
+	sessNormal := compactionTestSession(t, filepath.Join(t.TempDir(), "normal.json"))
+	factsNormal := tui.CompactionFacts{}
+	compNormal := newExecutorContextCompactor(
+		sessNormal,
+		fakeHistoryScorer{score: 0},
+		compaction.NewStore(),
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		&gate,
+		0,
+		nil,
+		func(mut func(*tui.CompactionFacts)) { mut(&factsNormal) },
+	)
+	repNormal, err := compNormal(context.Background(), executor.ContextCompactionRequest{
+		Session:   sessNormal,
+		Emergency: false,
+	})
+	if err != nil {
+		t.Fatalf("non-emergency compactor error = %v", err)
+	}
+	if repNormal.TokensSaved != 0 || repNormal.MessagesCompacted != 0 {
+		t.Errorf("non-emergency run should tripwire to zero savings, got %+v", repNormal)
+	}
+	if strings.Contains(sessNormal.History[1].Content.Text, "[[elided") {
+		t.Fatal("non-emergency tripwire must keep message untouched")
+	}
+	if factsNormal.Tripwires != 1 {
+		t.Errorf("factsNormal.Tripwires = %d, want 1", factsNormal.Tripwires)
+	}
+
+	// Emergency recovery run bypasses the tripwire so context overflow can recover.
+	sessEmergency := compactionTestSession(t, filepath.Join(t.TempDir(), "emergency.json"))
+	factsEmergency := tui.CompactionFacts{}
+	compEmergency := newExecutorContextCompactor(
+		sessEmergency,
+		fakeHistoryScorer{score: 0},
+		compaction.NewStore(),
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		&gate,
+		0,
+		nil,
+		func(mut func(*tui.CompactionFacts)) { mut(&factsEmergency) },
+	)
+	repEmergency, err := compEmergency(context.Background(), executor.ContextCompactionRequest{
+		Session:   sessEmergency,
+		Emergency: true,
+	})
+	if err != nil {
+		t.Fatalf("emergency compactor error = %v", err)
+	}
+	if repEmergency.TokensSaved <= 0 || repEmergency.MessagesCompacted != 1 {
+		t.Errorf("emergency run must compact past the tripwire, got %+v", repEmergency)
+	}
+	if !strings.Contains(sessEmergency.History[1].Content.Text, "[[elided") {
+		t.Fatal("emergency run must emit pointer")
+	}
+	if factsEmergency.Tripwires != 0 {
+		t.Errorf("factsEmergency.Tripwires = %d, want 0", factsEmergency.Tripwires)
+	}
+}
+
+func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *testing.T) {
+	sess := compactionTestSession(t, filepath.Join(t.TempDir(), "frozen-rewalk.json"))
+	// Add a superseded tool call at the end of history.
+	sess.History = append(sess.History, client.ChatMessage{
+		Role:       "tool",
+		ToolCallID: "call_1",
+		Content:    client.TextContent(strings.Repeat("superseded file content ", 200)),
+	})
+	store := compaction.NewStore()
+
+	// Non-emergency predictive run keeps non-superseded index 1 (score 0.9),
+	// while IsSuperseded still elides call_1 without scoring.
+	facts := tui.CompactionFacts{}
+	compactor := newExecutorContextCompactor(
+		sess,
+		fakeHistoryScorer{score: 0.9},
+		store,
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		nil,
+		0,
+		func(callID string) bool { return callID == "call_1" },
+		func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+	)
+	if _, err := compactor(context.Background(), executor.ContextCompactionRequest{
+		Session:   sess,
+		Emergency: false,
+	}); err != nil {
+		t.Fatalf("first compactor pass error = %v", err)
+	}
+	if strings.Contains(sess.History[1].Content.Text, "[[elided") {
+		t.Fatal("non-superseded message scored 0.9 should stay uncompacted on first pass")
+	}
+	if !strings.Contains(sess.History[2].Content.Text, "[[elided") {
+		t.Fatal("superseded call_1 must elide even when scorer keeps everything")
+	}
+	if sess.CompactionHighWater() != len(sess.History) {
+		t.Fatalf("high-water = %d, want %d after first pass", sess.CompactionHighWater(), len(sess.History))
+	}
+
+	// Emergency recovery with a lower score re-walks frozen index 1.
+	emCompactor := newExecutorContextCompactor(
+		sess,
+		fakeHistoryScorer{score: 0.0},
+		store,
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		nil,
+		0,
+		nil,
+		func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+	)
+	rep, err := emCompactor(context.Background(), executor.ContextCompactionRequest{
+		Session:   sess,
+		Emergency: true,
+	})
+	if err != nil {
+		t.Fatalf("emergency rewalk compactor error = %v", err)
+	}
+	if rep.MessagesCompacted != 1 || rep.TokensSaved <= 0 {
+		t.Errorf("emergency rewalk report = %+v, want frozen index 1 compacted", rep)
+	}
+	if !strings.Contains(sess.History[1].Content.Text, "[[elided") {
+		t.Fatal("emergency rewalk must compact previously frozen message at index 1")
+	}
+}
+
+func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *testing.T) {
+	// All-prose history: JEV leaves pure-prose assistant and user messages
+	// untouched, so JEV saves 0 tokens on its own — triggering emergency
+	// oldest-turn eviction.
+	mkProseSess := func() *session.Session {
+		return session.NewSubagentSession(nil, "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent(strings.Repeat("initial prompt ", 120))},
+			{Role: "assistant", Content: client.TextContent(strings.Repeat("prose plan ", 120))},
+			{Role: "user", Content: client.TextContent("step 2")},
+			{Role: "assistant", Content: client.TextContent("latest prose")},
+		}, "sys")
+	}
+
+	// Non-emergency must NOT evict.
+	sessNonEm := mkProseSess()
+	factsNonEm := tui.CompactionFacts{}
+	compNonEm := newExecutorContextCompactor(
+		sessNonEm,
+		fakeHistoryScorer{score: 0},
+		compaction.NewStore(),
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		nil,
+		0,
+		nil,
+		func(mut func(*tui.CompactionFacts)) { mut(&factsNonEm) },
+	)
+	repNonEm, err := compNonEm(context.Background(), executor.ContextCompactionRequest{
+		Session:   sessNonEm,
+		Emergency: false,
+	})
+	if err != nil {
+		t.Fatalf("non-emergency error = %v", err)
+	}
+	if repNonEm.TokensSaved != 0 || len(sessNonEm.History) != 4 {
+		t.Errorf("non-emergency should not evict prose turns: rep=%+v len=%d", repNonEm, len(sessNonEm.History))
+	}
+
+	// Emergency with a failing scorer still recovers via EvictOldestTurns.
+	sessEm := mkProseSess()
+	store := compaction.NewStore()
+	factsEm := tui.CompactionFacts{}
+	compEm := newExecutorContextCompactor(
+		sessEm,
+		failingHistoryScorer{},
+		store,
+		false,
+		compaction.DefaultRelocationThreshold,
+		nil,
+		nil,
+		0,
+		nil,
+		func(mut func(*tui.CompactionFacts)) { mut(&factsEm) },
+	)
+	repEm, err := compEm(context.Background(), executor.ContextCompactionRequest{
+		Session:   sessEm,
+		Emergency: true,
+	})
+	if err != nil {
+		t.Fatalf("emergency fallback expected recovery without error, got %v", err)
+	}
+	if repEm.TokensSaved <= 0 || repEm.MessagesCompacted <= 0 {
+		t.Errorf("emergency eviction report = %+v, want positive savings", repEm)
+	}
+	if len(sessEm.History) >= 4 {
+		t.Errorf("history len = %d, want < 4 after eviction", len(sessEm.History))
+	}
+	if store.Len() == 0 {
+		t.Error("expected evicted turns archived in store")
 	}
 }

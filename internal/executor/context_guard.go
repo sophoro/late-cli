@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"late/internal/client"
+	"late/internal/session"
 )
 
 // Context-exhaustion safeguard (Phase B): the executor's programmatic hook
@@ -30,15 +31,22 @@ import (
 // installs a closure wrapping session.CompactContext here and the recovery
 // path lights up unchanged.
 
-// ContextCompactor runs one full-history context compaction pass. It is the
-// executor-facing face of session history compaction — the compaction PR's
-// main.go installs a closure wrapping the history runner so the executor
+// ContextCompactionRequest identifies which session's history to compact
+// (root orchestrator or a subagent) and whether the call is an emergency
+// recovery after the provider rejected or truncated the request.
+type ContextCompactionRequest struct {
+	Session   *session.Session
+	Emergency bool
+}
+
+// ContextCompactor runs one full-history context compaction pass for the
+// target session. It is the executor-facing face of session history compaction
+// — cmd/late installs a closure wrapping the history runner so the executor
 // layer never imports the compaction pipeline's scorer or store wiring. The
-// returned report tells the caller whether the pass actually freed
-// something (TokensSaved > 0 or MessagesCompacted > 0): a report-only
-// (shadow-mode) run cannot recover an over-limit request, and the executor
-// must know.
-type ContextCompactor func(ctx context.Context) (CompactionReport, error)
+// returned report tells the caller whether the pass actually freed something
+// (TokensSaved > 0 or MessagesCompacted > 0): a report-only (shadow-mode) run
+// cannot recover an over-limit request, and the executor must know.
+type ContextCompactor func(ctx context.Context, req ContextCompactionRequest) (CompactionReport, error)
 
 // CompactionReport summarizes one compaction pass for the guard: it is the
 // subset of the compaction PR's session.CompactionReport the executor
@@ -78,10 +86,10 @@ var (
 
 // SetContextCompactor installs c as the process-wide context-exhaustion
 // compactor consulted by RunLoop's safeguard. The root agent and every
-// subagent share it, mirroring SetToolResultCompactor: a single session
-// compactor closure, installed once at startup (cmd/late) with the root
-// session's history. Pass nil to disable the safeguard — RunLoop then
-// surfaces ErrContextExceeded with its recovery guidance untouched.
+// subagent call it with their own session (and Emergency flag) in
+// ContextCompactionRequest, mirroring SetToolResultCompactor's process-wide
+// hook registration. Pass nil to disable the safeguard — RunLoop then surfaces
+// ErrContextExceeded with its recovery guidance untouched.
 func SetContextCompactor(c ContextCompactor) {
 	contextCompactorMu.Lock()
 	defer contextCompactorMu.Unlock()
@@ -143,12 +151,12 @@ func (o contextCompactionOutcome) freedSomething() bool {
 // (raw stderr would paint over the TUI's alt-screen), and the outcome is
 // always surfaced to the caller — both the retry status line and the
 // terminal error carry the compaction summary verbatim.
-func runContextCompaction(ctx context.Context) contextCompactionOutcome {
+func runContextCompaction(ctx context.Context, req ContextCompactionRequest) contextCompactionOutcome {
 	c := getContextCompactor()
 	if c == nil {
 		return contextCompactionOutcome{err: ErrCompactionUnavailable}
 	}
-	report, err := c(ctx)
+	report, err := c(ctx, req)
 	return contextCompactionOutcome{report: report, err: err}
 }
 

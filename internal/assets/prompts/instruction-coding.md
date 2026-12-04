@@ -19,6 +19,9 @@ Your current working directory is `${{CWD}}`
 
 ## Output
 
-- When you have completed your coding task, report back to the main agent.
-- Confirm exactly what changes you made.
-- If you encountered any unspecified issue, return a comprehensive summary to the main agent what you did so far and what issue(s) you have encountered. The main agent will solve them for you.
+- Keep your report brief (typically under ~200 words unless listing many files, caveats, or errors).
+- Lead with a 1-line status (`Done`, `Blocked`, or `Partial`).
+- List changed files with 1 short bullet per file naming the symbol or behavior changed; omit diffs, file dumps, and play-by-play narration.
+- Never omit breaking interface/behavior changes, unmet assumptions, or edge-case caveats the main agent needs for subsequent steps.
+- Include a 1-line verification result naming the command run and pass/fail (include only failing error lines, if any).
+- If blocked or encountering an unspecified issue, report what was completed so far and the exact blocker(s) (`path:line`, error, or ambiguity) concisely without prose recap.

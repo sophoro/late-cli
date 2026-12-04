@@ -266,6 +266,18 @@ func (s *Session) PersistHistory() error {
 	return s.persistHistorySnapshot(snapshot, gen)
 }
 
+// EstimatedTokens returns the BPE-estimated token count for the current
+// history, system prompt, and tool definitions using a locked snapshot of
+// History.
+func (s *Session) EstimatedTokens() int {
+	s.historyMu.Lock()
+	snapshot := make([]client.ChatMessage, len(s.History))
+	copy(snapshot, s.History)
+	systemPrompt := s.systemPrompt
+	s.historyMu.Unlock()
+	return common.CalculateHistoryTokens(snapshot, systemPrompt, s.GetToolDefinitions())
+}
+
 // appendMessage is the single path every Add* helper uses to record a
 // message: it stamps the message's receive time (RFC3339) unless the caller
 // supplied one, appends to history under historyMu, bumps the persistence

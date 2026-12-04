@@ -535,7 +535,7 @@ func RunLoop(
 					}
 					if predictedHistoryTokens > ctxSize*95/100 {
 						predictiveCompactionDone = true
-						runContextCompaction(ctx)
+						runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: false})
 					}
 				}
 			}
@@ -586,7 +586,7 @@ func RunLoop(
 			// No backoff: nothing about the failure is transient.
 			if isContextExceeded(err) && contextRounds < maxContextCompactionRounds {
 				contextRounds++
-				outcome := runContextCompaction(ctx)
+				outcome := runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: true})
 				// A run that freed something rewrote history: the cached
 				// per-turn estimate is stale (too high), so drop it — the
 				// next predictive check re-estimates against the shrunken
