@@ -879,24 +879,21 @@ func main() {
 		projectConfig: *compactionSetupProjectConfigReq,
 	}
 	if setupFlags.requested() {
-		// The snapshot buildPlan reads: every knob exactly as the lines above
-		// resolved it, plus the two facts buildPlan cannot derive from a
-		// resolver — which knobs a flag took out of config.json's hands, and
-		// whether the backend this environment resolves is usable at all.
-		setupResolved := resolvedCompactionKnobs{
-			mode:             compactionMode,
-			backend:          compactionBackendName,
-			gateOn:           compactionGateOn,
-			threshold:        compactionThreshold,
-			thresholds:       compactionThresholds,
-			maxElide:         compactionMaxElidePercent,
-			protectedFloor:   compactionProtectedFloorPercent,
-			injectionPercent: compactionInjectionPercent,
-			retrieval:        compactionRetrieval,
-			profile:          compactionProfile,
-			flagOverrides:    compactionFlagOverrides(),
-			backendErr:       compactionSetupBackendErr(compactionBackendName),
-		}
+		// The snapshot buildPlan reads. Everything that is a pure function of
+		// config comes from resolveCompactionKnobsFrom (compaction_plan.go) —
+		// the SAME call the interactive `late config` menu makes, so the plan
+		// and the menu cannot drift from this command line's own answers, and
+		// neither can re-type a default. On top of it go ONLY the four facts a
+		// config cannot supply: the mode this command line forced, the threshold
+		// flag value the lines above folded into compactionThreshold, the knob
+		// names flag.Visit says were passed, and whether this environment can
+		// score at all. Nothing else is re-derived here, and nothing here
+		// re-resolves or re-defaults a knob.
+		setupResolved := resolveCompactionKnobsFrom(appConfig)
+		setupResolved.mode = compactionMode           // includes the -compaction-mode flag override above
+		setupResolved.threshold = compactionThreshold // includes the -compaction-threshold flag value above
+		setupResolved.flagOverrides = compactionFlagOverrides()
+		setupResolved.backendErr = compactionSetupBackendErr(setupResolved.backend)
 
 		// The fit's two inputs are the SAME flags -calibrate-compaction uses,
 		// and they are taken from the command line ONLY when explicitly passed:

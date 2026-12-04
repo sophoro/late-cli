@@ -4,19 +4,30 @@ package main
 // messages, View read back as a string — because the menu's contract is the
 // same as every other surface in this package: what it answers, what it refuses
 // to answer, and what it must never do (start a program with no terminal,
-// disagree with `late config show`, quit on a stray keystroke).
+// disagree with `late config show`, quit on a stray keystroke, write a config
+// before the key that means "write it").
 //
 // A real pty is deliberately not involved: the terminal question is asked
 // through the single shared seam (interactiveTerminalAvailable), so both states
-// are reachable from `go test`, which always has pipes on both ends.
+// are reachable from `go test`, which always has pipes on both ends. For the
+// same reason `runConfigMenu` is never called here — it would only refuse. The
+// steps' I/O is reached the way Bubble Tea reaches it: take the tea.Cmd a key
+// returns, INVOKE it, and feed the message it produces back through Update.
+// Nothing in a step happens otherwise.
 
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
+	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
 
@@ -355,4 +366,777 @@ func TestConfigMenuTTYGuardAndRouting(t *testing.T) {
 		t.Errorf("`late config` with no verb must still print the where report and the verb list:\n%s", noArgs.stdout)
 	}
 	assertNoConfigWritten(t, root)
+}
+
+// --- N15/N16: the steps that read, and the two keys that write -------------
+//
+// These drive the model exactly as Bubble Tea does: hand it a key, take back the
+// tea.Cmd, INVOKE it, and feed the message it produces back through Update.
+// Invoking it is the point — all of the menu's I/O lives in that command, so a
+// test that only sent keys would prove nothing about what a step reads, what it
+// passes to its runner, or what it refuses to write.
+
+// menuRunnerStub is the seam the Diff and Sync steps run through. It records
+// EVERY argument list the menu passed, in order, and prints canned streams.
+//
+// It exists because the claims under test are about a CALL and a PASS-THROUGH:
+// "the preview carried no --apply and the confirmation did" is only observable
+// from inside the runner, and "the sync refusal reached the user verbatim" is
+// only provable by printing a refusal here and finding the same bytes in the
+// body. The real runners would have to be made to refuse for real, which means
+// writing a config to a destination that cannot persist it — the very thing the
+// preview must not do.
+type menuRunnerStub struct {
+	calls   [][]string
+	replies []menuReply
+}
+
+// menuReply is one stubbed run: what went to stdout, what went to stderr (the
+// menu captures BOTH into one body, exactly as a terminal interleaves them), and
+// the exit code.
+type menuReply struct {
+	stdout string
+	stderr string
+	code   int
+}
+
+func (s *menuRunnerStub) run(out, errOut io.Writer, args []string) int {
+	call := len(s.calls)
+	s.calls = append(s.calls, append([]string(nil), args...))
+	reply := menuReply{}
+	switch {
+	case call < len(s.replies):
+		reply = s.replies[call]
+	case len(s.replies) > 0:
+		reply = s.replies[len(s.replies)-1]
+	}
+	fmt.Fprint(out, reply.stdout)
+	fmt.Fprint(errOut, reply.stderr)
+	return reply.code
+}
+
+// stubMenuRunners pins both captured runners to one recorder for one test and
+// restores them afterwards, so a leaked stub cannot make a later case pass by
+// printing something the real runner never would.
+func stubMenuRunners(t *testing.T, replies ...menuReply) *menuRunnerStub {
+	t.Helper()
+	stub := &menuRunnerStub{replies: replies}
+	diffOriginal, syncOriginal := configMenuDiffRunner, configMenuSyncRunner
+	configMenuDiffRunner = stub.run
+	configMenuSyncRunner = stub.run
+	t.Cleanup(func() {
+		configMenuDiffRunner = diffOriginal
+		configMenuSyncRunner = syncOriginal
+	})
+	return stub
+}
+
+// runMenuCmd invokes the command a key produced and returns its message, failing
+// rather than nil-dereferencing when a step handed back nothing.
+func runMenuCmd(t *testing.T, cmd tea.Cmd) tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("the step returned no command")
+	}
+	return cmd()
+}
+
+// mustReadFile is the fixture reader, and it fails on a missing file rather than
+// returning "": "nothing was written" must never pass because the file was never
+// there to begin with.
+func mustReadFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	return string(raw)
+}
+
+// footerOf returns the last non-empty line of a rendered screen — the footer, by
+// construction, because content() writes it after the body.
+func footerOf(view string) string {
+	lines := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return lines[i]
+		}
+	}
+	return ""
+}
+
+// TestConfigMenuAllRowsAreSelectable pins the N15/N16 flip: every row is one
+// enter can open, and the three steps that need to read something hand back a
+// command instead of doing the read inside Update.
+func TestConfigMenuAllRowsAreSelectable(t *testing.T) {
+	configSandbox(t)
+	env := configenv.Detect()
+	stub := stubMenuRunners(t, menuReply{stdout: "stub output\n"})
+
+	for i, entry := range configMenuSteps {
+		if !entry.available {
+			t.Errorf("row %q is still marked %q; N15/N16 opened every step", entry.title, configMenuNotAvailable)
+			continue
+		}
+		m := configMenuModel{env: env, cursor: i}
+		after, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
+		if after.step != entry.step {
+			t.Fatalf("enter on %q opened step %d, want %d", entry.title, after.step, entry.step)
+		}
+
+		switch entry.step {
+		case configStepDiff, configStepSync, configStepCompaction:
+			if cmd == nil {
+				t.Errorf("enter on %q returned no command; its I/O must run in a Cmd, not in Update", entry.title)
+				continue
+			}
+			if !after.busy {
+				t.Errorf("enter on %q did not mark the model busy, so a second key could start a second run", entry.title)
+			}
+			if len(stub.calls) != 0 {
+				t.Errorf("enter on %q ran its runner inside Update (%d call(s))", entry.title, len(stub.calls))
+			}
+			// The wait has to be on screen: an empty frame under a header reads
+			// as an empty report, not as work in progress.
+			if view := after.View().Content; !strings.Contains(view, "keys are ignored") {
+				t.Errorf("enter on %q shows no running state:\n%s", entry.title, view)
+			}
+		default:
+			// Overview and Keys draw from env, so there is nothing to capture; a
+			// command here would be a second read of state the step already has.
+			if cmd != nil {
+				t.Errorf("enter on %q returned a command; that step captures nothing", entry.title)
+			}
+		}
+	}
+
+	// The marker is gone from the menu, and all five rows are still listed.
+	menu := configMenuModel{env: env}.View().Content
+	if strings.Contains(menu, configMenuNotAvailable) {
+		t.Errorf("the menu still advertises %q:\n%s", configMenuNotAvailable, menu)
+	}
+	for _, entry := range configMenuSteps {
+		if !strings.Contains(menu, entry.title) {
+			t.Errorf("the menu no longer lists %q:\n%s", entry.title, menu)
+		}
+	}
+}
+
+// TestConfigMenuDiffStepShowsCapturedRunnerOutput is the reuse contract: what the
+// Diff step prints IS what `late config diff` prints, because it is the same
+// function, called with the verb's own default pair.
+func TestConfigMenuDiffStepShowsCapturedRunnerOutput(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+	workspace := t.TempDir()
+	configSandboxWorkspace(t, workspace)
+	writeConfigFile(t, loadedPath, `{"theme":"gruvbox","compaction-mode":"enabled","compaction-threshold":0.2}`)
+	project := filepath.Join(workspace, ".late", "podman-config.json")
+	writeConfigFile(t, project, `{"theme":"gruvbox"}`)
+	env := configenv.Detect()
+
+	m := configMenuModel{env: env, cursor: configMenuRow(configStepDiff)}
+	after, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
+	ran := sendMenu(t, after, runMenuCmd(t, cmd))
+
+	if ran.busy {
+		t.Error("the step is still busy after its message landed")
+	}
+	// VERBATIM, and asserted against the verb's own output rather than a copy of
+	// its rules: if either surface changes how a diff is printed they move
+	// together or this fails.
+	want := runConfigOK(t, "diff").stdout
+	if want == "" {
+		t.Fatal("`late config diff` printed nothing for this fixture")
+	}
+	if ran.body != want {
+		t.Errorf("the Diff step's body is not `late config diff`'s own output:\nmenu:\n%s\nverb:\n%s", ran.body, want)
+	}
+	// The fixture's changed keys and the runner's own header are on screen.
+	for _, want := range []string{"changes: user -> project (" + project + ")", "compaction-mode", "compaction-threshold"} {
+		if !strings.Contains(ran.body, want) {
+			t.Errorf("the captured diff is missing %q:\n%s", want, ran.body)
+		}
+	}
+	view := ran.View().Content
+	if !strings.Contains(view, "late config — Diff") || !strings.Contains(view, "changes: user -> project") {
+		t.Errorf("the Diff screen must show the captured report under its own header:\n%s", view)
+	}
+	if ran.exitCode != 0 {
+		t.Errorf("a successful diff's exit code = %d, want 0", ran.exitCode)
+	}
+
+	// `r` re-captures: a second run of the SAME command, not a redraw of the old
+	// body. The seam's call count is the proof.
+	stub := stubMenuRunners(t, menuReply{stdout: "re-captured\n"})
+	reloaded, reloadCmd := sendMenuCmd(t, ran, menuPress('r'))
+	if reloadCmd == nil {
+		t.Fatal("r must re-run the step's command")
+	}
+	if !reloaded.busy {
+		t.Error("r did not mark the step busy while it re-runs")
+	}
+	again := sendMenu(t, reloaded, runMenuCmd(t, reloadCmd))
+	if len(stub.calls) != 1 {
+		t.Fatalf("r ran the runner %d time(s), want exactly 1", len(stub.calls))
+	}
+	if again.body != "re-captured\n" {
+		t.Errorf("r did not replace the body with the new capture:\n%s", again.body)
+	}
+}
+
+// TestConfigMenuCapturedBodyIsClippedAndScrolls is the frame rule: a 300-line
+// diff must never produce a 300-line View, and the footer's numbers are how the
+// user knows how much of the report is still unread.
+func TestConfigMenuCapturedBodyIsClippedAndScrolls(t *testing.T) {
+	configSandbox(t)
+	env := configenv.Detect()
+
+	const total, height = 300, 24
+	var long strings.Builder
+	for i := 1; i <= total; i++ {
+		fmt.Fprintf(&long, "line %03d\n", i)
+	}
+	stubMenuRunners(t, menuReply{stdout: long.String()})
+
+	m := sendMenu(t, configMenuModel{env: env, step: configStepDiff}, tea.WindowSizeMsg{Width: 80, Height: height})
+	_, cmd := sendMenuCmd(t, m, menuPress('r'))
+	ran := sendMenu(t, m, runMenuCmd(t, cmd))
+
+	if len(ran.bodyLines()) != total {
+		t.Fatalf("the captured body is %d lines, want %d", len(ran.bodyLines()), total)
+	}
+	view := ran.View().Content
+	lines := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
+	if len(lines) > height {
+		t.Errorf("a %d-line diff produced %d rendered lines in a %d-row frame:\n%s", total, len(lines), height, view)
+	}
+	// One header line and one footer line, so the body gets height-2.
+	if !strings.Contains(view, fmt.Sprintf("lines 1-%d of %d", height-2, total)) {
+		t.Errorf("the footer must report the window it is showing (the frame allows %d body rows):\n%s", height-2, view)
+	}
+	if strings.Contains(view, "line 300") {
+		t.Errorf("the clipped view shows the END of a %d-line body:\n%s", total, view)
+	}
+
+	// up/down scroll BY LINE, and the footer's numbers move with the window —
+	// otherwise a scroll is indistinguishable from a redraw that lost the plot.
+	before := footerOf(view)
+	down := sendMenu(t, ran, menuSpecial(tea.KeyDown))
+	if footerOf(down.View().Content) == before {
+		t.Errorf("down did not change the footer: %q", before)
+	}
+	if !strings.Contains(down.View().Content, fmt.Sprintf("lines 2-%d of %d", height-1, total)) {
+		t.Errorf("after one down the footer should read lines 2-%d of %d:\n%s", height-1, total, down.View().Content)
+	}
+	if !strings.Contains(down.View().Content, "line 002") || strings.Contains(down.View().Content, "line 001\n") {
+		t.Errorf("after one down the window should start at line 002:\n%s", down.View().Content)
+	}
+	// And it cannot scroll off the end: the clamp is the last page.
+	tail := ran
+	for i := 0; i < 2*total; i++ {
+		tail = sendMenu(t, tail, menuSpecial(tea.KeyDown))
+	}
+	if !strings.Contains(tail.View().Content, fmt.Sprintf("lines %d-%d of %d", total-height+3, total, total)) {
+		t.Errorf("down never clamped to the last page:\n%s", tail.View().Content)
+	}
+	back := sendMenu(t, tail, menuSpecial(tea.KeyUp))
+	if !strings.Contains(back.View().Content, fmt.Sprintf("lines %d-%d of %d", total-height+2, total-1, total)) {
+		t.Errorf("up from the last page did not move the window:\n%s", back.View().Content)
+	}
+
+	// esc goes back AND clears: the next screen must not inherit a body.
+	cleared := sendMenu(t, tail, menuSpecial(tea.KeyEscape))
+	if cleared.step != configStepMenu || cleared.body != "" || cleared.scroll != 0 {
+		t.Errorf("esc left step %d with %d byte(s) of body and scroll %d", cleared.step, len(cleared.body), cleared.scroll)
+	}
+}
+
+// TestConfigMenuBusyGuard: while a command is in flight no other key may start a
+// second one. Two diff runs writing one body is a report nobody can attribute,
+// and a second `y` is a second write.
+func TestConfigMenuBusyGuard(t *testing.T) {
+	configSandbox(t)
+	env := configenv.Detect()
+	stub := stubMenuRunners(t, menuReply{stdout: "one run\n"})
+
+	for _, step := range []configMenuStep{configStepDiff, configStepSync, configStepCompaction} {
+		// Every count below is relative to HERE: the previous iteration
+		// deliberately ran its pending command at the bottom of the loop, and an
+		// absolute count would read that as a keystroke starting a run.
+		callsBefore := len(stub.calls)
+		m := configMenuModel{env: env, cursor: configMenuRow(step)}
+		after, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
+		if cmd == nil {
+			t.Fatalf("enter on step %d returned no command", step)
+		}
+		if len(stub.calls) != callsBefore {
+			t.Fatalf("enter on step %d ran its runner inside Update", step)
+		}
+
+		for _, key := range []tea.KeyPressMsg{
+			menuPress('r'), menuPress('y'), menuPress('a'), menuPress('n'), menuSpecial(tea.KeyEnter),
+		} {
+			got, gotCmd := sendMenuCmd(t, after, key)
+			if gotCmd != nil {
+				t.Errorf("%q while step %d was busy returned a second command", key.String(), step)
+			}
+			if got.busy != after.busy || got.step != after.step || got.body != after.body || got.scroll != after.scroll {
+				t.Errorf("%q while step %d was busy changed the model: %+v vs %+v", key.String(), step, got, after)
+			}
+		}
+		if len(stub.calls) != callsBefore {
+			t.Errorf("keys started %d runner call(s) while the first run was still in flight", len(stub.calls)-callsBefore)
+		}
+
+		// ctrl+c is the one key that stays live: it is how a user leaves a run
+		// that is not finishing, and it writes nothing.
+		if _, quit := sendMenuCmd(t, after, menuCtrl('c')); !isQuit(quit) {
+			t.Errorf("ctrl+c while step %d was busy must still quit", step)
+		}
+
+		// The pending run's message still lands, and clears the busy state.
+		done := sendMenu(t, after, runMenuCmd(t, cmd))
+		if done.busy || done.body == "" {
+			t.Errorf("step %d is still busy or empty after its message landed (busy=%t, body=%q)", step, done.busy, done.body)
+		}
+	}
+}
+
+// TestConfigMenuSyncPreviewThenApply is the N15 write contract: opening the step
+// shows a PREVIEW and writes nothing, `a` is the only thing that reaches the
+// runner as --apply, and a refusal comes back to the screen whole.
+//
+// Part (a) uses the REAL sync runner, so "the preview wrote nothing" is a fact
+// about a dry run rather than about a stub. Part (b) uses the seam, because the
+// argument list is only observable from inside the runner — and because a
+// destination that cannot persist a write is not something `go test` can arrange
+// for real (the suite runs as root, so a chmod'd directory still takes bytes;
+// the same reason compaction_plan_test.go hands durability as a value).
+func TestConfigMenuSyncPreviewThenApply(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+	workspace := t.TempDir()
+	configSandboxWorkspace(t, workspace)
+	writeConfigFile(t, loadedPath, `{"compaction-mode":"enabled","theme":"gruvbox"}`)
+	project := filepath.Join(workspace, ".late", "podman-config.json")
+	writeConfigFile(t, project, `{"theme":"gruvbox"}`)
+	before := mustReadFile(t, project)
+	env := configenv.Detect()
+
+	// --- (a) the real runner: a dry run is a dry run ----------------------
+	m := configMenuModel{env: env, cursor: configMenuRow(configStepSync)}
+	entered, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
+	ran := sendMenu(t, entered, runMenuCmd(t, cmd))
+
+	if got := mustReadFile(t, project); got != before {
+		t.Errorf("opening the Sync step wrote the destination:\nbefore: %s\nafter:  %s", before, got)
+	}
+	if _, err := os.Stat(project + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the preview produced a backup (%s.bak); a dry run backs up nothing", project)
+	}
+	// The body IS `late config sync`'s own output for the same default pair.
+	verb := runConfigCommand(t, "sync")
+	if verb.code != 0 {
+		t.Fatalf("`late config sync` exit code = %d, want 0\n%s", verb.code, verb.combined())
+	}
+	if ran.body != verb.stdout+verb.stderr {
+		t.Errorf("the Sync step is not the verb's own preview:\nmenu:\n%s\nverb:\n%s", ran.body, verb.combined())
+	}
+	// And the pending state is stated, not implied.
+	if view := ran.View().Content; !strings.Contains(view, "NOTHING HAS BEEN WRITTEN") {
+		t.Errorf("before `a` the footer must say the write has NOT happened:\n%s", view)
+	}
+
+	// --- (b) the seam: what the menu asked for, and what it showed back ---
+	refusal := syncRefusal(env, configLayerDefaultFrom, configLayerDefaultTo, configenv.ReadOnlyMount)
+	stub := stubMenuRunners(t,
+		menuReply{stdout: "changes: user -> project (" + project + ")\n  theme  gruvbox  ->  gruvbox  # change\n1 change(s)\n"},
+		menuReply{stderr: "Error: " + refusal, code: 1},
+	)
+
+	fresh := configMenuModel{env: env, cursor: configMenuRow(configStepSync)}
+	previewed, previewCmd := sendMenuCmd(t, fresh, menuSpecial(tea.KeyEnter))
+	done := sendMenu(t, previewed, runMenuCmd(t, previewCmd))
+
+	afterA, applyCmd := sendMenuCmd(t, done, menuPress('a'))
+	if applyCmd == nil {
+		t.Fatal("`a` on the Sync step must re-run the same runner with --apply")
+	}
+	if !afterA.busy || !afterA.busyWrite {
+		t.Error("`a` must mark the step busy with a WRITE in flight, so esc cannot walk away from its outcome")
+	}
+	if _, second := sendMenuCmd(t, afterA, menuPress('a')); second != nil {
+		t.Error("a second `a` started a second write")
+	}
+	applied := sendMenu(t, afterA, runMenuCmd(t, applyCmd))
+
+	if len(stub.calls) != 2 {
+		t.Fatalf("the runner ran %d time(s), want 2 (preview then apply)", len(stub.calls))
+	}
+	previewArgs, applyArgs := strings.Join(stub.calls[0], " "), strings.Join(stub.calls[1], " ")
+	if want := "--from " + configLayerDefaultFrom + " --to " + configLayerDefaultTo; previewArgs != want {
+		t.Errorf("the Sync step must ask for the verb's own default pair %q, got %q", want, previewArgs)
+	}
+	if strings.Contains(previewArgs, "--apply") {
+		t.Errorf("opening the step must not ask for a write: %q", previewArgs)
+	}
+	if !strings.HasSuffix(applyArgs, "--apply") {
+		t.Errorf("`a` must reach the runner as --apply on the same pair, got %q", applyArgs)
+	}
+	// VERBATIM: the refusal is the runner's sentence, prefix and all, because its
+	// whole content is the fix the user has to read.
+	if !strings.Contains(applied.body, refusal) {
+		t.Errorf("the sync refusal did not reach the menu verbatim:\n%s", applied.body)
+	}
+	if applied.exitCode != 1 {
+		t.Errorf("the step must carry the runner's exit code, got %d", applied.exitCode)
+	}
+	if view := applied.View().Content; !strings.Contains(view, "exit 1") {
+		t.Errorf("the footer must show that the run refused:\n%s", view)
+	}
+	if got := mustReadFile(t, project); got != before {
+		t.Errorf("the destination changed even though the runner refused:\n%s", got)
+	}
+}
+
+// --- N16: assess -> plan -> confirm -> apply -------------------------------
+//
+// Both cases use a real temp tree (planWriteFixture) rather than a stub
+// destination, because the claim is about BYTES: entering the step, reading the
+// log, drawing the plan and scrolling it must leave the config file exactly as it
+// was, down to not creating a directory or a backup.
+
+// openCompactionStep drives the menu from the chooser into the Compaction step
+// and delivers the assessment, returning the model with the plan on screen.
+func openCompactionStep(t *testing.T, env configenv.Environment) configMenuModel {
+	t.Helper()
+	m := configMenuModel{env: env, cursor: configMenuRow(configStepCompaction)}
+	after, cmd := sendMenuCmd(t, m, menuSpecial(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatal("enter on Compaction returned no command")
+	}
+	if view := after.View().Content; !strings.Contains(view, "assessing the shadow log") {
+		t.Errorf("the step must say it is assessing the shadow log while it runs:\n%s", view)
+	}
+	return sendMenu(t, after, runMenuCmd(t, cmd))
+}
+
+// TestConfigMenuCompactionWritesNothingUntilY is N16's central promise: everything
+// up to `y` is a read. The step renders the assess report and the plan, and every
+// key except `y` — including `r`, which re-reads — leaves the destination file
+// byte-identical and the tree otherwise untouched.
+func TestConfigMenuCompactionWritesNothingUntilY(t *testing.T) {
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.durableHost()
+	counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
+
+	ran := openCompactionStep(t, env)
+	if counter.calls != 1 {
+		t.Fatalf("compaction.Assess called %d time(s) for one assess, want 1", counter.calls)
+	}
+
+	// The report is the CLI's own: the assess report, then the WOULD CHANGE plan
+	// block through renderSetupPlanBlock (so the plan's advisories and refusals
+	// are in it too, prefixed rather than re-worded).
+	body := ran.body
+	for _, want := range []string{
+		"COMPACTION ASSESSMENT",
+		"POPULATION",
+		"WOULD CHANGE",
+		"changes: " + compactionChangesFromLabel + " -> " + string(configenv.LayerUser) + " (" + f.configPath + ")",
+		planKeyMode,
+		"13 change(s)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the Compaction step's report is missing %q:\n%s", want, body)
+		}
+	}
+	// The confirmation is on the screen the user reads BEFORE deciding.
+	if line := footerOf(ran.View().Content); !strings.Contains(line, "[y] apply  [n] back") {
+		t.Errorf("the Compaction footer must offer [y] apply  [n] back:\n%s", line)
+	}
+
+	// Every key except y. `r` re-assesses (a read), and its command is invoked
+	// like the event loop would; the others are scroll, help and navigation.
+	steps := []tea.KeyPressMsg{
+		menuSpecial(tea.KeyDown), menuSpecial(tea.KeyUp), menuPress('?'), menuSpecial(tea.KeyPgDown),
+	}
+	current := ran
+	for _, key := range steps {
+		next, cmd := sendMenuCmd(t, current, key)
+		if cmd != nil {
+			t.Errorf("%q on the Compaction step started a command: %v", key.String(), cmd)
+		}
+		current = next
+	}
+	// `r` really does re-read, and really does not write.
+	reloaded, reload := sendMenuCmd(t, current, menuPress('r'))
+	ran = sendMenu(t, reloaded, runMenuCmd(t, reload))
+	if counter.calls != 2 {
+		t.Errorf("r re-assessed %d time(s), want 1 more call", counter.calls-1)
+	}
+	// `n` and `esc` leave without writing.
+	if left := sendMenu(t, ran, menuPress('n')); left.step != configStepMenu {
+		t.Errorf("n left step %d, want the menu", left.step)
+	}
+	again := openCompactionStep(t, env)
+	if left := sendMenu(t, again, menuSpecial(tea.KeyEscape)); left.step != configStepMenu {
+		t.Errorf("esc left step %d, want the menu", left.step)
+	}
+
+	// The whole point: not one byte, backup or directory.
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestConfigMenuCompactionApply is the other half of `y`: on a destination that
+// CAN keep the write the file changes and the screen names the file and the
+// backup; on one that cannot, the screen shows applySetupPlan's refusal and the
+// file is untouched. The refusal is reached through `y`, never by the key being
+// disabled — a hidden key teaches the user nothing about their mount.
+func TestConfigMenuCompactionApply(t *testing.T) {
+	const refusalWantsBackup = "backup:"
+
+	t.Run("a durable destination is written and backed up", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		stubCompactionAssess(t, setupApplyAssessment(), nil)
+
+		ran := openCompactionStep(t, env)
+		after, apply := sendMenuCmd(t, ran, menuPress('y'))
+		if apply == nil {
+			t.Fatal("y on the Compaction step must run applySetupPlan in a command")
+		}
+		if !after.busy || !after.busyWrite {
+			t.Error("y must mark the step busy with a WRITE in flight")
+		}
+		// No second write while the first is running.
+		if _, second := sendMenuCmd(t, after, menuPress('y')); second != nil {
+			t.Error("a second y started a second write")
+		}
+		// And esc cannot walk away from a write in flight: its outcome has to be
+		// read, so the key is inert here even though it works for a preview.
+		if escaped, cmd := sendMenuCmd(t, after, menuSpecial(tea.KeyEscape)); cmd != nil || escaped.step != configStepCompaction {
+			t.Error("esc left the step while a write was in flight")
+		}
+
+		done := sendMenu(t, after, runMenuCmd(t, apply))
+		content := done.View().Content
+
+		// The file changed, and it reloads as the plan that was on screen
+		// (checked through the resolver rather than against a byte pattern: the
+		// writer pretty-prints, and a claim about the CONFIG is the claim here).
+		now := mustReadFile(t, f.configPath)
+		if now == setupApplyOriginal {
+			t.Errorf("y wrote nothing; %s still holds %s", f.configPath, now)
+		}
+		written, _, err := readCompactionDestination(f.configPath)
+		if err != nil {
+			t.Fatalf("the written config does not reload: %v", err)
+		}
+		if resolved := resolveCompactionKnobsFrom(written); resolved.mode != appconfig.CompactionModeEnabled || resolved.threshold != 0.42 {
+			t.Errorf("the destination reloads as mode %q threshold %s, want enabled at 0.42:\n%s",
+				resolved.mode, planFormatFloat(resolved.threshold), now)
+		}
+		// The backup holds the bytes that were there before.
+		backupPath := f.configPath + ".bak"
+		if got := mustReadFile(t, backupPath); got != setupApplyOriginal {
+			t.Errorf("the backup holds %q, want the previous file %q", got, setupApplyOriginal)
+		}
+		// The footer names BOTH paths, in the CLI apply runner's own words.
+		for _, want := range []string{
+			"wrote 13 change(s) to " + f.configPath,
+			refusalWantsBackup + " " + backupPath,
+			applyScopeFooter(env, f.configPath, string(configenv.LayerUser)),
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("the apply outcome must say %q:\n%s", want, content)
+			}
+		}
+		if !done.outcomeShown {
+			t.Error("a finished apply must wait for an acknowledgement before redrawing the menu")
+		}
+		// Any key goes back to the chooser — and the captured plan goes with it.
+		back := sendMenu(t, done, menuPress('x'))
+		if back.step != configStepMenu {
+			t.Errorf("any key after the outcome should return to the menu, stayed on step %d", back.step)
+		}
+		if back.plan.Summary != "" || back.planCfg != nil {
+			t.Error("the applied plan survived leaving the step; a stale plan is a write aimed at a moved-on config")
+		}
+	})
+
+	t.Run("a read-only destination shows the refusal and writes nothing", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.environment(configenv.ReadOnlyMount, false)
+		stubCompactionAssess(t, setupApplyAssessment(), nil)
+
+		ran := openCompactionStep(t, env)
+		after, apply := sendMenuCmd(t, ran, menuPress('y'))
+		if apply == nil {
+			t.Fatal("the key must stay live on a destination that cannot persist, so the refusal is shown rather than hidden")
+		}
+		done := sendMenu(t, after, runMenuCmd(t, apply))
+		content := done.View().Content
+
+		if !strings.Contains(content, "refused:") {
+			t.Errorf("a refused write must be reported as a refusal:\n%s", content)
+		}
+		if !strings.Contains(content, "refusing to write the compaction setup plan to the user layer") {
+			t.Errorf("applySetupPlan's own refusal sentence must reach the screen verbatim:\n%s", content)
+		}
+		if !strings.Contains(content, "Nothing was written") {
+			t.Errorf("the refusal must say nothing was written:\n%s", content)
+		}
+		if done.exitCode == 0 {
+			t.Error("a refused apply must carry a non-zero exit code in the footer")
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a failed assessment says there is nothing to write, and writes nothing", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		stubCompactionAssess(t, compaction.Assessment{}, errors.New("the shadow log is unreadable"))
+
+		ran := openCompactionStep(t, env)
+		if !strings.Contains(ran.body, "the compaction assessment could not be computed") {
+			t.Errorf("a failed assessment must be the report, not a blank screen:\n%s", ran.body)
+		}
+		if ran.exitCode == 0 {
+			t.Error("a failed assessment must carry a non-zero exit code")
+		}
+		line := footerOf(ran.View().Content)
+		if !strings.Contains(line, "no plan") {
+			t.Errorf("the footer must say there is no plan rather than advertise a write:\n%s", line)
+		}
+		// `y` is not disabled — it runs, and applySetupPlan refuses the empty
+		// plan it is handed. The user is told, not blocked silently.
+		after, apply := sendMenuCmd(t, ran, menuPress('y'))
+		if apply == nil {
+			t.Fatal("y must still run, so the refusal is shown rather than hidden")
+		}
+		done := sendMenu(t, after, runMenuCmd(t, apply))
+		if !strings.Contains(done.View().Content, "nothing to apply") {
+			t.Errorf("an empty plan must be refused in applySetupPlan's own words:\n%s", done.View().Content)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestResolveCompactionKnobsFromMatchesMain is the drift guard that justifies
+// step 1. The menu plans from a code path where no compaction flag was ever
+// parsed, so it builds its knobs with resolveCompactionKnobsFrom; main.go builds
+// the same struct for the same config and puts only the flag- and environment-
+// derived facts on top. Both halves are pinned: the values (the helper must call
+// the resolvers, never re-type a default) and the shape of main's block (only
+// four fields may be assigned over it).
+func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
+	_, loadedPath := configSandbox(t)
+	// Every knob is set to something OTHER than its default, so a helper that
+	// re-typed a default instead of calling the resolver cannot pass.
+	writeConfigFile(t, loadedPath, `{
+		"compaction-mode": "enabled",
+		"compaction-threshold": 0.21,
+		"compaction-thresholds": {"tool:read": 0.11},
+		"compaction-gate-on": "keep",
+		"compaction-max-elide-percent": 55,
+		"compaction-protected-floor": 7,
+		"compaction-injection-threshold-percent": 66,
+		"compaction-retrieval": true,
+		"compaction-profile": true,
+		"compaction-backend": "offline"
+	}`)
+
+	cfg, _, err := readCompactionDestination(loadedPath)
+	if err != nil {
+		t.Fatalf("readCompactionDestination(%s): %v", loadedPath, err)
+	}
+	got := resolveCompactionKnobsFrom(cfg)
+
+	mode, _ := appconfig.ResolveCompactionMode(cfg)
+	backend, _ := appconfig.ResolveCompactionBackend(cfg)
+	gateOn, _ := appconfig.ResolveCompactionGateOn(cfg)
+	threshold, _ := appconfig.ResolveCompactionScoreThreshold(cfg, 0)
+	thresholds, _ := appconfig.ResolveCompactionThresholds(cfg)
+	maxElide, _ := appconfig.ResolveCompactionMaxElidePercent(cfg)
+	protectedFloor, _ := appconfig.ResolveCompactionProtectedFloor(cfg)
+	injection, _ := appconfig.ResolveCompactionInjectionThresholdPercent(cfg)
+	retrieval, _ := appconfig.ResolveCompactionRetrieval(cfg)
+	profile, _ := appconfig.ResolveCompactionProfile(cfg)
+
+	for _, tc := range []struct {
+		field string
+		got   any
+		want  any
+	}{
+		{"mode", got.mode, mode},
+		{"backend", got.backend, backend},
+		{"gateOn", got.gateOn, gateOn},
+		{"threshold", got.threshold, threshold},
+		{"thresholds", got.thresholds, thresholds},
+		{"maxElide", got.maxElide, maxElide},
+		{"protectedFloor", got.protectedFloor, protectedFloor},
+		{"injectionPercent", got.injectionPercent, injection},
+		{"retrieval", got.retrieval, retrieval},
+		{"profile", got.profile, profile},
+	} {
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("resolveCompactionKnobsFrom's %s = %#v, but %s says %#v", tc.field, tc.got, "appconfig.Resolve*", tc.want)
+		}
+	}
+	// Non-vacuity: the fixture really moved these knobs off their defaults.
+	if got.mode != appconfig.CompactionModeEnabled || got.threshold != 0.21 || got.maxElide != 55 ||
+		got.protectedFloor != 7 || got.injectionPercent != 66 || !got.retrieval || !got.profile ||
+		got.backend != appconfig.CompactionBackendOffline || got.gateOn != "keep" || got.thresholds["tool:read"] != 0.11 {
+		t.Errorf("the fixture did not resolve to the settings it declares: %+v", got)
+	}
+	// The two fields the menu leaves alone are the two it cannot know: it parsed
+	// no flags and asks no backend question. main.go fills both in.
+	if got.flagOverrides != nil {
+		t.Errorf("flagOverrides = %#v; a run that resolved no flags must report none", got.flagOverrides)
+	}
+	if got.backendErr != nil {
+		t.Errorf("backendErr = %v; the resolver reads no environment", got.backendErr)
+	}
+
+	// --- the shape of main.go's block --------------------------------------
+	//
+	// main() never runs under `go test`, so the only way to catch a future edit
+	// hand-resolving a fifth knob in main (and re-opening the drift this helper
+	// closed) is to read the source, the way TestCompactionSetupDispatchOrderIn-
+	// Main reads the block's position.
+	src := mustReadFile(t, "main.go")
+	start := strings.Index(src, "setupResolved := resolveCompactionKnobsFrom(")
+	if start < 0 {
+		t.Fatal("main.go must build its snapshot with resolveCompactionKnobsFrom(appConfig): the menu builds the same struct, and two lists of resolvers is what that prevents")
+	}
+	call := strings.Index(src[start:], "os.Exit(runCompactionSetupCLI(")
+	if call < 0 {
+		t.Fatal("could not find the dispatch call after the snapshot")
+	}
+	block := src[start : start+call]
+
+	var assigned []string
+	for _, line := range strings.Split(block, "\n") {
+		line = strings.TrimSpace(line)
+		const prefix = "setupResolved."
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		field := strings.TrimSpace(strings.SplitN(strings.TrimPrefix(line, prefix), "=", 2)[0])
+		if field == "" {
+			continue
+		}
+		assigned = append(assigned, field)
+		if strings.Contains(line, "appconfig.Resolve") {
+			t.Errorf("main.go re-resolves %s inside the dispatch block: the snapshot is the invariant\n%s", field, line)
+		}
+	}
+	sort.Strings(assigned)
+	want := []string{"backendErr", "flagOverrides", "mode", "threshold"}
+	if !reflect.DeepEqual(assigned, want) {
+		t.Errorf("main.go may only put the flag- and environment-derived fields on top of the shared snapshot (%s); it assigns %v", want, assigned)
+	}
+	if strings.Contains(src, "setupResolved := resolvedCompactionKnobs{") {
+		t.Error("main.go hand-builds resolvedCompactionKnobs again; that is the second copy of the resolver list this test exists to stop")
+	}
 }

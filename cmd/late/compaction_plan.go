@@ -98,6 +98,71 @@ type resolvedCompactionKnobs struct {
 	backendErr error
 }
 
+// resolveCompactionKnobsFrom resolves every knob that is a PURE function of a
+// config, through the same appconfig.Resolve* calls main.go makes, in main.go's
+// order, and nothing else.
+//
+// It exists because there is now a SECOND caller of buildPlan: the interactive
+// `late config` menu (config_menu.go) plans from a code path where no
+// compaction flag was ever parsed, so it cannot borrow main()'s local
+// variables. Re-writing the resolver list there is how a planner drifts from the
+// runtime — a default typed twice is a default that changes in one file only —
+// so both callers go through this function and main.go layers on top of it ONLY
+// what a config cannot know:
+//
+//   - the -compaction-mode flag override,
+//   - the explicitly-passed -compaction-threshold value,
+//   - flagOverrides (which knobs flag.Visit says this command line took out of
+//     config.json's hands),
+//   - backendErr (whether THIS environment can score at all).
+//
+// The warnings the resolvers return are dropped on purpose: this function
+// returns a snapshot, not a report, and it has no writer. The surfaces that may
+// warn are the ones that own a terminal — main()'s startup path prints each one
+// as it resolves, and the menu's Keys step prints the same warning in the row it
+// qualifies (configShowEntries). Silence here is what keeps a menu redraw from
+// printing the same warning six times.
+//
+// cfg may be nil, meaning "no config file was read": every resolver is nil-safe
+// and answers with its documented default, which is exactly what a fresh install
+// resolves to — and what the menu plans for when its destination does not exist
+// yet.
+func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
+	// The order below is main.go's order (mode, retrieval, profile, injection,
+	// gate, thresholds, backend, threshold, max-elide, protected-floor), kept so
+	// that reading the two side by side is the check that neither drifted.
+	mode, _ := appconfig.ResolveCompactionMode(cfg)
+	retrieval, _ := appconfig.ResolveCompactionRetrieval(cfg)
+	profile, _ := appconfig.ResolveCompactionProfile(cfg)
+	injectionPercent, _ := appconfig.ResolveCompactionInjectionThresholdPercent(cfg)
+	gateOn, _ := appconfig.ResolveCompactionGateOn(cfg)
+	thresholds, _ := appconfig.ResolveCompactionThresholds(cfg)
+	backend, _ := appconfig.ResolveCompactionBackend(cfg)
+	// 0 is "no flag value was passed", the spelling ResolveCompactionScore-
+	// Threshold documents for letting config.json win over the flag's built-in
+	// default. main.go replaces this field with the flag-aware value.
+	threshold, _ := appconfig.ResolveCompactionScoreThreshold(cfg, 0)
+	maxElide, _ := appconfig.ResolveCompactionMaxElidePercent(cfg)
+	protectedFloor, _ := appconfig.ResolveCompactionProtectedFloor(cfg)
+
+	return resolvedCompactionKnobs{
+		mode:             mode,
+		backend:          backend,
+		gateOn:           gateOn,
+		threshold:        threshold,
+		thresholds:       thresholds,
+		maxElide:         maxElide,
+		protectedFloor:   protectedFloor,
+		injectionPercent: injectionPercent,
+		retrieval:        retrieval,
+		profile:          profile,
+		// flagOverrides and backendErr are NOT this function's to know: one is
+		// the command line's, the other the environment's. A caller that leaves
+		// them nil is saying "this run passed no compaction flags and asks no
+		// backend question", which is exactly the menu's state.
+	}
+}
+
 // The config keys the core rules can propose an edit for. Named once here
 // because a Refusal has to cite the key it refuses to write, and because
 // `config show` resolves exactly these three (config_cmd.go's resolver table).

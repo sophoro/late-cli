@@ -20,12 +20,49 @@
 //     configMaskedValue). The menu therefore cannot advertise a value `show`
 //     denies, which is the failure mode TestConfigMenuViewAgreesWithShow exists
 //     to catch: it compares the two surfaces' own output, line for line.
+//   - Diff and Sync steps call the SAME runners the verbs run — runConfigDiff and
+//     runConfigSync, with the verbs' own default layer pair — and show exactly
+//     what those runners printed. TestConfigMenuDiffStepShowsCapturedRunnerOutput
+//     pins it by comparing the step's body to `late config diff`'s own stdout.
+//   - Compaction runs the same chain as the flags: readCompactionDestination →
+//     compaction.Assess → buildPlan → applySetupPlan, rendered through
+//     renderAssessReport and renderSetupPlanBlock. There is no third wording of a
+//     plan row, an advisory or a refusal anywhere in this file.
 //
-// WHAT IS NOT HERE: a write path. Diff, Sync and Compaction appear in the menu
-// as rows marked "not available yet" and enter on them does nothing, so the
-// menu is an honest index of this build rather than a list of dead options
-// (N15 adds Diff/Sync on top of the existing runners; N16 adds Compaction, and
-// N17 makes -compaction-setup open the menu at that step).
+// THE FRAME IS THE LIMIT: a captured report is clipped to the terminal's height
+// and scrolled a line at a time, with a footer saying which lines of how many are
+// on screen. A 300-line diff renders 22 of its lines and says so; it never
+// produces a 300-line View, because a report that scrolls its own footer off the
+// top of the terminal has lost the keys that read it.
+//
+// THE WRITE PATH. Sync and Compaction can write, and each writes only behind a
+// key the user presses on purpose: `a` on the Sync step re-runs the same runner
+// WITH --apply (so the menu makes --apply the opt-in exactly as the CLI does),
+// and `y` on the Compaction step applies the plan that is on screen. Everything
+// else, including every view the menu opens by default, is a preview. The rules
+// that make that trustworthy are structural rather than polite:
+//
+//   - ALL I/O lives in a tea.Cmd. Update and View never open a file, never run a
+//     runner and never assess a shadow log; the command does the work and hands
+//     the result back as a message. A redraw therefore cannot re-read anything,
+//     and a test can drive every step by invoking the command itself — which is
+//     what it must do, because under `go test` both stdio ends are pipes and
+//     runConfigMenu would only refuse.
+//   - What a step shows is its runner's OWN wording, captured into a buffer
+//     (both streams, in the order the runner wrote them) and printed clipped to
+//     the frame. Nothing here re-formats, summarises or paraphrases: a sync
+//     refusal's whole content is the fix the user has to read, and Compaction
+//     prints the assess report and the plan through the very renderers
+//     -compaction-assess uses.
+//   - The Compaction step plans with resolveCompactionKnobsFrom
+//     (compaction_plan.go), the same resolver call main.go makes, so the menu
+//     cannot plan against different knobs than the runtime honoured.
+//   - A write that has to be refused is SHOWN as a refusal, not hidden behind a
+//     disabled key: applySetupPlan already refuses a destination that cannot
+//     persist, and its sentence is what reaches the screen.
+//
+// WHAT IS STILL NOT HERE: opening this menu from -compaction-setup, which is
+// N17.
 //
 // THE TERMINAL, defined once: interactiveTerminalAvailable below is the only
 // "is there a terminal" in this package — compaction_cli.go's setup flow uses
@@ -35,8 +72,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -86,7 +125,9 @@ type configMenuEntry struct {
 	summary string
 	// available is the honest switch. false means: render the row, mark it
 	// "not available yet", never move the cursor onto it, and do nothing on
-	// enter. N15/N16 flip the last three rows to true when their steps exist.
+	// enter. Every row is true now that Diff, Sync and Compaction exist; the
+	// switch stays because the honest way to lose a step is to mark it, not to
+	// delete the row and leave the user looking for a verb that vanished.
 	available bool
 }
 
@@ -94,9 +135,9 @@ type configMenuEntry struct {
 var configMenuSteps = []configMenuEntry{
 	{configStepOverview, "Overview", "which config file is loaded, which layer is in force, where to edit", true},
 	{configStepKeys, "Keys", "effective value and source layer for every config key (secrets masked)", true},
-	{configStepDiff, "Diff", "compare two config layers (the sync preview)", false},
-	{configStepSync, "Sync", "copy settings between config layers (dry run unless applied)", false},
-	{configStepCompaction, "Compaction", "assess the shadow log, confirm, write the recommended plan", false},
+	{configStepDiff, "Diff", "compare two config layers (the sync preview)", true},
+	{configStepSync, "Sync", "copy settings between config layers (dry run unless applied)", true},
+	{configStepCompaction, "Compaction", "assess the shadow log, confirm, write the recommended plan", true},
 }
 
 // configMenuEntryFor looks a step up in the table. ok=false means this build
@@ -138,10 +179,12 @@ func configMenuMove(row, delta int) int {
 	return row
 }
 
-// configMenuModel is the Bubble Tea model of the whole surface: the chooser
-// plus whichever step is open. It holds no writer, no program and no error —
-// every fact it renders it was handed (env) or reads through the same read-only
-// helpers the CLI verbs use.
+// configMenuModel is the Bubble Tea model of the whole surface: the chooser plus
+// whichever step is open. It holds no writer, no program and no error. Every
+// fact it renders it was handed (env), reads through the same read-only helpers
+// the CLI verbs use, or was CAPTURED FOR IT by a tea.Cmd (body) — Update and
+// View never touch the filesystem, which is what lets a test drive every step by
+// invoking the command the model handed back instead of a terminal.
 type configMenuModel struct {
 	env      configenv.Environment
 	step     configMenuStep
@@ -149,21 +192,106 @@ type configMenuModel struct {
 	width    int
 	height   int
 	showHelp bool
+
+	// body is the captured output of the open step — everything its runner
+	// printed, on both streams, in the runner's own wording. View clips it to
+	// the frame; nothing here edits it.
+	body string
+	// scroll is the first body line visible in the frame. It is clamped at
+	// render time as well as here, so a body that shrank between two frames
+	// cannot leave the window past its end.
+	scroll int
+	// busy says a command is in flight, and is set in exactly one place
+	// (beginRun). While it is true every key but ctrl+c is inert, and while a
+	// WRITE is in flight so is ctrl+c's only alternative, esc: the outcome of a
+	// write is not something the screen may lose.
+	busy bool
+	// busyLine is what the step prints in body's place while it runs — the
+	// command's own invocation, so the wait says what it is waiting for.
+	busyLine string
+	// busyWrite distinguishes a read in flight (esc may leave, the result has
+	// nowhere to go) from a write in flight (nothing may leave).
+	busyWrite bool
+
+	// exitCode is what the step's last command returned, shown in the footer.
+	// It is the runner's exit code, not a restatement of it: 1 there means the
+	// refusal above is the whole answer, and a user reading a log later can see
+	// that the run did not succeed.
+	exitCode int
+	// syncApplied records whether the sync output on screen came from a run
+	// WITH --apply. Its only job is the footer: before `a`, the footer has to
+	// say the write has NOT happened.
+	syncApplied bool
+
+	// outcomeShown says the Compaction step finished with a write or a refusal,
+	// and any key now acknowledges that and returns to the chooser.
+	outcomeShown bool
+
+	// plan, planCfg and planLoadErr are the Compaction step's read: the plan the
+	// user is looking at, the destination config it was built from, and the load
+	// error applySetupPlan must refuse on (if any). The assess command captures
+	// them ONCE so the write applies exactly the plan that was displayed rather
+	// than a fresh assessment the user never read.
+	plan        setupPlan
+	planCfg     *appconfig.Config
+	planLoadErr error
+	// assessErr is why the Compaction step has no plan at all — the assessment
+	// itself failed. It exists so the footer can say that out loud: the `y` key
+	// still works (applySetupPlan refuses an empty plan rather than writing one),
+	// but a screen that offered "[y] apply" over a report with no rows would
+	// imply there was something to write.
+	assessErr error
 }
 
 // Init does nothing: the menu has no command to run at startup, no spinner and
-// no async probe. Everything it can say it already knows from env.
+// no async probe. Every step's work starts when the user enters that step.
 func (m configMenuModel) Init() tea.Cmd { return nil }
 
-// Update handles exactly the keys the menu documents and ignores every other
-// message. Ignoring is load-bearing: a key that fell through to a default
-// "quit" would end a session the user did not mean to end, and the menu has no
-// unsaved state worth that risk — it cannot write anything at all.
+// Update handles the keys the menu documents, the three messages its commands
+// deliver, and nothing else. Ignoring is load-bearing: a key that fell through
+// to a default "quit" would end a session the user did not mean to end.
 func (m configMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
+
+	case configMenuRunMsg:
+		if m.step != msg.step {
+			// The user pressed esc while the runner ran, so its output has
+			// nowhere to be shown. Dropping it is the honest answer: there is no
+			// "unread diff" screen to hide it in, and the step re-runs from
+			// scratch when it is opened again.
+			return m, nil
+		}
+		m.body, m.exitCode, m.syncApplied = msg.body, msg.code, msg.applied
+		m.finishRun()
+		return m, nil
+
+	case configMenuAssessMsg:
+		if m.step != msg.step {
+			return m, nil
+		}
+		m.body, m.exitCode = msg.body, msg.code
+		m.plan, m.planCfg, m.planLoadErr = msg.plan, msg.cfg, msg.loadErr
+		m.assessErr = msg.assessErr
+		m.finishRun()
+		return m, nil
+
+	case configMenuApplyMsg:
+		if m.step != msg.step {
+			// Unreachable through the keymap — esc is inert while a write runs —
+			// and still checked, because a message about a write nobody is
+			// looking at must not silently repaint some other step.
+			return m, nil
+		}
+		m.body, m.exitCode = msg.body, msg.code
+		m.finishRun()
+		// The write has happened or was refused, and that sentence is the whole
+		// point of the screen now: any key acks it and goes back to the menu.
+		m.outcomeShown = true
+		return m, nil
+
 	case tea.KeyPressMsg:
 		// Key releases are deliberately not matched: in the kitty keyboard
 		// protocol a release carries the same String() as its press, so
@@ -175,32 +303,78 @@ func (m configMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 }
 
+// finishRun leaves the busy state after a command delivered its message: the
+// new body starts at its top, because a window left scrolled from the previous
+// run would open somewhere in the middle of the new one.
+func (m *configMenuModel) finishRun() {
+	m.busy, m.busyLine, m.busyWrite, m.scroll = false, "", false, 0
+}
+
+// leaveStep clears everything an open step put on screen. esc calls it, and so
+// does entering a different step: a diff opened after a sync run must not
+// inherit the sync body for the frame between the two, and the plan the
+// Compaction step captured must not outlive it (a stale plan is a write aimed at
+// a config that has moved on).
+func (m *configMenuModel) leaveStep() {
+	m.body = ""
+	m.scroll = 0
+	m.exitCode = 0
+	m.syncApplied = false
+	m.outcomeShown = false
+	m.plan = setupPlan{}
+	m.planCfg = nil
+	m.planLoadErr = nil
+	m.assessErr = nil
+	m.finishRun()
+}
+
 // handleKey is the whole keymap, in one place, in the order the priorities
-// matter: quit-anywhere, then the help toggle that works everywhere, then the
-// step-local keys, then the chooser's own navigation.
+// matter: quit-anywhere, then the busy guard, then the help toggle that works
+// everywhere, then the step-local keys, then the chooser's own navigation.
 func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "ctrl+c":
-		// Everywhere, including mid-step: it is the one key a user reaches for
-		// when they cannot see the way out, and this screen can lose nothing.
+	key := msg.String()
+
+	if key == "ctrl+c" {
+		// Everywhere, including mid-step and mid-command: it is the one key a
+		// user reaches for when they cannot see the way out.
 		return m, tea.Quit
-	case "?":
-		m.showHelp = !m.showHelp
-		return m, nil
 	}
 
-	if m.step != configStepMenu {
-		// Inside a step the only way out is back to the chooser. `q` is NOT
-		// bound here on purpose: `q` is the chooser's quit, and a user who
-		// taps q while reading the key table should get the menu back, not a
-		// closed program.
-		if msg.String() == "esc" {
+	// THE BUSY GUARD, before every other key. While a command is in flight a
+	// second `r` must not start a second run of it, `y` must not apply a plan the
+	// screen is about to replace, and `enter` must not open a step whose body
+	// would be written by two commands. The exception is esc on a READ: a user
+	// who changed their mind while a preview runs loses nothing, and the
+	// message that lands afterwards is dropped by Update for naming a step that
+	// is no longer open. A WRITE gets no such exception — its outcome has to be
+	// read.
+	if m.busy {
+		if key == "esc" && !m.busyWrite {
 			m.step = configStepMenu
+			m.leaveStep()
 		}
 		return m, nil
 	}
 
-	switch msg.String() {
+	if key == "?" {
+		m.showHelp = !m.showHelp
+		return m, nil
+	}
+
+	if m.outcomeShown {
+		// The write or the refusal is on screen and it is not a screen to
+		// browse: any key acknowledges it and returns to the chooser. Re-reading
+		// it is what the terminal's scrollback is for.
+		m.step = configStepMenu
+		m.leaveStep()
+		return m, nil
+	}
+
+	if m.step != configStepMenu {
+		return m.handleStepKey(key)
+	}
+
+	switch key {
 	case "up":
 		m.cursor = configMenuMove(m.cursor, -1)
 	case "down":
@@ -208,6 +382,12 @@ func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if row := m.cursor; row >= 0 && row < len(configMenuSteps) && configMenuSteps[row].available {
 			m.step = configMenuSteps[row].step
+			m.leaveStep()
+			// The two read steps (Overview, Keys) draw from env and have nothing
+			// to capture, so they return nil and stay un-busy; Diff, Sync and
+			// Compaction hand back the command that captures their runner's
+			// output, and the step shows what is running until it lands.
+			return m.beginRun(false)
 		}
 		// Out of range or not available: nothing happens, and the row's own
 		// "not available yet" marker is the answer the user sees.
@@ -215,6 +395,294 @@ func (m configMenuModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	return m, nil
+}
+
+// handleStepKey is the keymap inside an open step. `q` is NOT bound here on
+// purpose: `q` is the chooser's quit, and a user who taps q while reading a
+// table should get the menu back, not a closed program.
+func (m configMenuModel) handleStepKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc":
+		// Back to the chooser, and the captured text goes with it: the frame is
+		// the report's only home, and a stale body under the menu would read as
+		// part of it.
+		m.step = configStepMenu
+		m.leaveStep()
+	case "up":
+		m.scroll = configMenuScroll(m.scroll, -1, len(m.bodyLines()), m.bodyBudget())
+	case "down":
+		m.scroll = configMenuScroll(m.scroll, 1, len(m.bodyLines()), m.bodyBudget())
+	case "r":
+		// Re-capture, from the same command with the same arguments: the point of
+		// `r` is that the file may have changed underneath the menu.
+		return m.beginRun(false)
+	case "a":
+		// THE SYNC WRITE. One key, and the only difference from the run already
+		// on screen is the --apply in its argument list — mirroring the CLI,
+		// where --apply is what makes a sync write and a dry run is the normal
+		// invocation.
+		if m.step == configStepSync {
+			return m.beginRun(true)
+		}
+	case "n":
+		// Back out of the Compaction step WITHOUT writing, which is what makes
+		// `y` a decision rather than the default outcome.
+		if m.step == configStepCompaction {
+			m.step = configStepMenu
+			m.leaveStep()
+		}
+	case "y":
+		// THE COMPACTION WRITE, and the only path from that step to a write: no
+		// other key applies, nothing applies on entry, and nothing applies on a
+		// timeout. The command calls applySetupPlan, which brings its own
+		// refusal matrix with it.
+		if m.step == configStepCompaction {
+			return m.beginRun(true)
+		}
+	}
+	return m, nil
+}
+
+// --- the commands: every byte of I/O the menu does --------------------------
+//
+// A step that has to read or write anything does it here, inside a tea.Cmd, and
+// reports back through a message. That is not decoration: Update and View run on
+// the renderer's clock, and a View that read a file would re-read it on every
+// keystroke (and, worse, could be re-run after the user pressed `n`). Under
+// `go test` the same rule is what makes the steps drivable at all — a test
+// invokes the returned command and feeds its message back through Update, with
+// no terminal anywhere near it.
+
+// configMenuRunMsg is a captured runner handing its output back to the model.
+//
+// body carries BOTH streams in the order the runner wrote them: the runners
+// write their table to out and their refusal to errOut, and both streams go to
+// the same terminal when the CLI runs them, so one buffer reproduces what the
+// user would have read. The text is the runner's own, unedited — the menu adds a
+// clipped window around it and nothing inside it.
+type configMenuRunMsg struct {
+	// step is the step that asked for the run, so a result that lands after the
+	// user pressed esc has nowhere to be written.
+	step configMenuStep
+	body string
+	// code is the runner's exit code (0 = it answered, 1 = it refused).
+	code int
+	// applied says whether this run carried --apply, which is what the footer
+	// reports: without it the output is a preview and nothing was written.
+	applied bool
+}
+
+// configMenuAssessMsg is the Compaction step's single message: the rendered
+// assess report + plan, the plan itself (so `y` writes the plan the user read and
+// not a re-assessment), the destination config the plan was built from, and any
+// error — of the destination read or of the assessment.
+type configMenuAssessMsg struct {
+	step      configMenuStep
+	body      string
+	code      int
+	plan      setupPlan
+	cfg       *appconfig.Config
+	loadErr   error
+	assessErr error
+}
+
+// configMenuApplyMsg is what happened when the plan was written: the outcome
+// text (written path, backup, applyScopeFooter — or the refusal, verbatim).
+type configMenuApplyMsg struct {
+	step configMenuStep
+	body string
+	code int
+	err  error
+}
+
+// The two runners the Diff and Sync steps call, held in package vars.
+//
+// They are a seam for two reasons, and the second is the one that matters: a
+// test can see the EXACT argument list the menu passes — so "the preview did not
+// carry --apply and the confirmation did" is an asserted fact rather than an
+// hope — and a test can hand back a refusal the menu must then print verbatim,
+// which is the only way to prove the menu does not paraphrase a refusal.
+var (
+	configMenuDiffRunner = runConfigDiff
+	configMenuSyncRunner = runConfigSync
+)
+
+// configMenuStepArgs is the argument list the captured steps use: the SAME
+// default layer pair `late config diff` and `late config sync` apply when their
+// flags are absent (user → project), spelled from the verbs' own constants
+// rather than from new literals so that a changed default moves the menu with
+// it. --apply is the only thing the menu ever adds, and only on the Sync step's
+// `a`.
+func configMenuStepArgs(apply bool) []string {
+	args := []string{"--from", configLayerDefaultFrom, "--to", configLayerDefaultTo}
+	if apply {
+		args = append(args, "--apply")
+	}
+	return args
+}
+
+// beginRun starts the open step's command and returns the model in the state that
+// step shows while it runs. It is the ONLY place busy becomes true, which is what
+// makes the busy guard one check rather than a rule per key, and it returns the
+// model rather than mutating through a pointer so the busy state and the command
+// can never be applied separately.
+//
+// `apply` selects the write variant of the step's own command: --apply for sync,
+// the plan apply for compaction. A read step has no command at all and returns
+// nil, which leaves the model un-busy — Overview and Keys draw from env and have
+// nothing to wait for and nothing to refuse.
+func (m configMenuModel) beginRun(apply bool) (tea.Model, tea.Cmd) {
+	// stepCmd FIRST, on purpose: the Compaction apply command closes over the
+	// plan, cfg and load error the assess command captured, and leaveStep below
+	// clears those fields. Building the command before the clear is what lets the
+	// write carry the plan the user read while the model, once the write is done,
+	// holds no plan at all.
+	cmd, label, isWrite := m.stepCmd(apply)
+	if cmd == nil {
+		return m, nil
+	}
+	// The new run owns the frame: the previous body, scroll position and plan
+	// must not survive into it, or a keystroke during the wait could act on a
+	// report that is already gone.
+	m.leaveStep()
+	m.busy, m.busyLine, m.busyWrite = true, label, isWrite
+	return m, cmd
+}
+
+// stepCmd maps a step (and the read/write choice) onto its command, the line the
+// step prints while it waits, and whether that command writes.
+func (m configMenuModel) stepCmd(apply bool) (cmd tea.Cmd, label string, isWrite bool) {
+	switch m.step {
+	case configStepDiff:
+		return m.captureCmd(configStepDiff, false)
+	case configStepSync:
+		return m.captureCmd(configStepSync, apply)
+	case configStepCompaction:
+		if apply {
+			return m.compactionApplyCmd()
+		}
+		return m.compactionAssessCmd()
+	}
+	return nil, "", false
+}
+
+// captureCmd runs one of the existing `late config` runners into a buffer and
+// delivers what it printed. Nothing here interprets the output, and nothing here
+// turns an exit code into a verdict: the runner's prose already says whether it
+// refused.
+func (m configMenuModel) captureCmd(step configMenuStep, apply bool) (tea.Cmd, string, bool) {
+	runner, verb := configMenuDiffRunner, "diff"
+	if step == configStepSync {
+		runner, verb = configMenuSyncRunner, "sync"
+	}
+	args := configMenuStepArgs(apply)
+	label := "running late config " + verb + " " + strings.Join(args, " ")
+	return func() tea.Msg {
+		// ONE buffer for both streams on purpose: it keeps a refusal in the
+		// position the runner printed it, so the text reads as one report instead
+		// of stdout followed by a bolted-on complaint.
+		var buf bytes.Buffer
+		code := runner(&buf, &buf, args)
+		return configMenuRunMsg{step: step, body: buf.String(), code: code, applied: apply}
+	}, label, apply
+}
+
+// compactionAssessCmd is the Compaction step's assess → plan read: destination →
+// knobs → one assessment → plan. All four happen here, in the command, so Update
+// and View never touch a file.
+//
+// The destination is the USER layer because the menu has no destination selector:
+// it is the file a plain `-compaction-setup-apply` writes and the file
+// runCompactionAssess describes. It is read BY HAND (readCompactionDestination)
+// for the same reason the CLI reads it by hand — appconfig.LoadConfig CREATES a
+// config.json when the file is missing, and opening a menu must not materialise
+// the file it came to look at.
+//
+// The knobs come from resolveCompactionKnobsFrom applied to THAT destination
+// config, with flagOverrides and backendErr left nil: this path resolved no
+// flags (the menu is not a command line) and asks no backend question, so the
+// plan carries no advisory about either. That is the honest state of a menu run,
+// and it is the same function main.go uses, which is what keeps the two plans
+// from disagreeing about the same config.json.
+func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
+	env := m.env
+	return func() tea.Msg {
+		dest := env.LoadedPath
+		cfg, raw, loadErr := readCompactionDestination(dest)
+		resolved := resolveCompactionKnobsFrom(cfg)
+
+		// ONE assessment, on the knobs this config resolves to, with the
+		// engine's own defaults for the two fit inputs (NaN/0 = "unset"),
+		// because the menu passes no calibration flags.
+		a, assessErr := compactionAssess("", resolved.backend, resolved.mode, nil, math.NaN(), 0)
+		if assessErr != nil {
+			// Every section of the report would otherwise print zeros that read
+			// like findings, so the failure is the body (compaction_cli.go's
+			// dispatch says the same thing with the same wording).
+			return configMenuAssessMsg{
+				step:      configStepCompaction,
+				body:      fmt.Sprintf("Error: the compaction assessment could not be computed: %v\n", assessErr),
+				code:      1,
+				cfg:       cfg,
+				loadErr:   loadErr,
+				assessErr: assessErr,
+			}
+		}
+
+		plan := buildPlan(cfg, raw, a, resolved)
+
+		var b strings.Builder
+		// The same header and the same report -compaction-assess prints, then the
+		// same plan block both CLI runners print: one way to render each, so the
+		// menu cannot be the surface that words a finding differently.
+		fmt.Fprintf(&b, "COMPACTION ASSESSMENT\nbackend: %s\ncurrent mode: %s\n", assessText(a.Backend), assessText(a.CurrentMode))
+		_ = renderAssessReport(&b, a)
+		fmt.Fprint(&b, "\nWOULD CHANGE\n")
+		renderSetupPlanBlock(&b, plan, string(configenv.LayerUser), dest)
+		if loadErr != nil {
+			// runCompactionAssess's own sentence for this state, plus the
+			// consequence here: `y` still works and applySetupPlan still refuses
+			// (rule 1: never write over a file this run could not read). The key
+			// is not disabled to hide that — the refusal is the useful text.
+			fmt.Fprintf(&b, "\nError: the compaction setup destination %s could not be read: %v\n", dest, loadErr)
+			b.WriteString("applying this plan will be refused until the file can be read; nothing has been written.\n")
+		}
+		return configMenuAssessMsg{
+			step: configStepCompaction, body: b.String(),
+			plan: plan, cfg: cfg, loadErr: loadErr, assessErr: assessErr,
+		}
+	}, "assessing the shadow log", false
+}
+
+// compactionApplyCmd writes the plan that is on screen, and only that plan: it
+// re-reads nothing, re-assesses nothing, and hands applySetupPlan the same
+// (cfg, plan, loadErr) triple the assess command captured.
+//
+// The outcome text is the CLI apply runner's own shape — "wrote N change(s)
+// to", the backup line, applyScopeFooter — because the menu and
+// `-compaction-setup-apply` must not describe one write in two voices. A refusal
+// is printed as `refused: <the whole sentence>` for the same reason: that
+// sentence is the fix, and the destination cannot persist a write is a fact the
+// user has to be told rather than have hidden behind a key that does nothing.
+func (m configMenuModel) compactionApplyCmd() (tea.Cmd, string, bool) {
+	env := m.env
+	plan, cfg, loadErr := m.plan, m.planCfg, m.planLoadErr
+	return func() tea.Msg {
+		written, backup, err := applySetupPlan(cfg, plan, loadErr, env, false)
+		var b strings.Builder
+		if err != nil {
+			fmt.Fprintf(&b, "refused: %v\n", err)
+			return configMenuApplyMsg{step: configStepCompaction, body: b.String(), code: 1, err: err}
+		}
+		fmt.Fprintf(&b, "wrote %d change(s) to %s\n", len(plan.Changes), written)
+		if backup != "" {
+			fmt.Fprintf(&b, "backup: %s\n", backup)
+		} else {
+			fmt.Fprintln(&b, "no backup: the file did not exist")
+		}
+		fmt.Fprintln(&b, applyScopeFooter(env, written, string(configenv.LayerUser)))
+		return configMenuApplyMsg{step: configStepCompaction, body: b.String()}
+	}, "applying the compaction setup plan", true
 }
 
 // View renders the current screen. It NEVER sets View.AltScreen: the menu runs
@@ -225,10 +693,11 @@ func (m configMenuModel) View() tea.View {
 	return tea.NewView(m.content())
 }
 
-// content assembles header + body + the optional help line. It is total: every
-// step value, including one this table does not contain, renders a line rather
-// than panicking, because a panic inside View tears down the terminal as well
-// as the report.
+// content assembles header + body + the step's footer + the optional help line,
+// and the whole of it is bounded by the frame. It is total: every step value,
+// including one this table does not contain, renders a line rather than
+// panicking, because a panic inside View tears down the terminal as well as the
+// report.
 func (m configMenuModel) content() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n", m.header())
@@ -240,10 +709,12 @@ func (m configMenuModel) content() string {
 		b.WriteString(m.overviewBody())
 	case configStepKeys:
 		b.WriteString(m.keysBody())
+	case configStepDiff, configStepSync, configStepCompaction:
+		b.WriteString(m.capturedBody())
 	default:
-		// A step this build cannot draw yet (Diff, Sync, Compaction) — or one
-		// that is not in the table at all. Say which, and do not invent a body
-		// or name a shell command that may not exist for this step.
+		// A step this table does not contain (or one marked unavailable again, if
+		// a step is ever withdrawn). Say which, and do not invent a body or name a
+		// shell command that may not exist for this step.
 		if entry, ok := configMenuEntryFor(m.step); ok {
 			fmt.Fprintf(&b, "%s — %s\n", entry.title, configMenuNotAvailable)
 		} else {
@@ -256,6 +727,169 @@ func (m configMenuModel) content() string {
 		b.WriteString("\n" + configMenuHelp + "\n")
 	}
 	return b.String()
+}
+
+// configMenuDefaultHeight is the frame height assumed until a WindowSizeMsg
+// arrives (Bubble Tea sends one at startup, but a model built by hand — or by a
+// test — has no height at all). Clipping to 0 would render an empty step, which
+// is a worse answer than clipping to a plausible terminal.
+const configMenuDefaultHeight = 24
+
+// bodyBudget is how many lines the captured body may print: the frame minus the
+// header line, the footer line, and the help block when it is toggled on. Never
+// less than one, because a frame with no body line cannot even say it is busy.
+func (m configMenuModel) bodyBudget() int {
+	frame := m.height
+	if frame < 1 {
+		frame = configMenuDefaultHeight
+	}
+	used := 2 // header + footer
+	if m.showHelp {
+		used += 2 // content() writes a blank line, then the help line
+	}
+	if budget := frame - used; budget > 0 {
+		return budget
+	}
+	return 1
+}
+
+// bodyLines is what the step has to show: the captured text split into lines, or
+// the single "running" line while a command is in flight, or one honest line when
+// nothing has been captured yet (a step opened directly, with no command run, is
+// a real state — a redraw of it must not look like an empty report).
+func (m configMenuModel) bodyLines() []string {
+	if m.busy {
+		return []string{m.busyLine + "…"}
+	}
+	if strings.TrimSpace(m.body) == "" {
+		return []string{configMenuNoBodyYet}
+	}
+	// TrimRight rather than SplitN on a trailing newline: the runner's own text
+	// is kept line for line, and only the empty line a final "\n" would add is
+	// dropped, so "lines 1-2 of 2" counts report lines and not a phantom.
+	return strings.Split(strings.TrimRight(m.body, "\n"), "\n")
+}
+
+// capturedBody draws the captured output CLIPPED to the frame and adds the
+// footer. This is the only place the menu can produce more lines than the
+// terminal has, and so the only place that has to prove it cannot: a 300-line
+// diff renders 24 of its lines and says which 24, and `down` moves the window
+// rather than the length of the View.
+//
+// Lines are never wrapped or truncated sideways: the runner's wording has to
+// reach the user verbatim, and a mid-line cut is how a refusal stops making
+// sense.
+func (m configMenuModel) capturedBody() string {
+	lines := m.bodyLines()
+	budget := m.bodyBudget()
+
+	// Clamped here as well as in the key handler: the body can shrink between
+	// two frames (a re-run returned a shorter report), and a window past the end
+	// would render nothing under a footer claiming lines.
+	start := m.scroll
+	if maxStart := len(lines) - budget; start > maxStart {
+		start = maxStart
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := start + budget
+	if end > len(lines) {
+		end = len(lines)
+	}
+
+	var b strings.Builder
+	for _, line := range lines[start:end] {
+		b.WriteString(line + "\n")
+	}
+	fmt.Fprintf(&b, "%s\n", m.stepFooter(len(lines), start, end))
+	return b.String()
+}
+
+// stepFooter is the one line under the clipped body, and it carries three facts
+// the body itself cannot: how much of the report is NOT on screen (so `down` is
+// discoverable and "did that table end?" is answerable), the step's own keys, and
+// for Sync whether the write has happened.
+//
+// The last of those is the reason the footer exists. A preview that does not say
+// it is a preview is a write waiting to be assumed, so until `a` is pressed the
+// line states, in the frame the user's eye is already on, that nothing was
+// written.
+func (m configMenuModel) stepFooter(total, start, end int) string {
+	parts := make([]string, 0, 4)
+
+	switch {
+	case m.busy:
+		// No window to report — the lines it would describe are on their way.
+		parts = append(parts, "keys are ignored until it finishes")
+	default:
+		parts = append(parts, fmt.Sprintf("lines %d-%d of %d", start+1, end, total))
+		if m.exitCode != 0 {
+			// The runner's own verdict, not a paraphrase of it: 1 there means the
+			// text above is a refusal.
+			parts = append(parts, fmt.Sprintf("exit %d", m.exitCode))
+		}
+		parts = append(parts, m.stepHints()...)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// stepHints is the key line of each captured step, in the order the user needs
+// them: what writes, then how to re-run, then how to read the rest of the report,
+// then how to leave.
+func (m configMenuModel) stepHints() []string {
+	switch m.step {
+	case configStepDiff:
+		return []string{"r re-run", "up/down scroll", "esc back"}
+	case configStepSync:
+		if m.syncApplied {
+			return []string{"the run above WAS the write (see its output)", "r preview again", "up/down scroll", "esc back"}
+		}
+		return []string{configMenuSyncNotApplied, "r re-run the preview", "up/down scroll", "esc back"}
+	case configStepCompaction:
+		if m.outcomeShown {
+			return []string{"any key returns to the menu"}
+		}
+		var hints []string
+		if m.assessErr != nil {
+			// Say there is no plan instead of advertising a write over an empty
+			// table. `y` still runs — applySetupPlan refuses an empty plan rather
+			// than creating a file — so nothing is hidden behind a dead key, but
+			// nothing is promised either.
+			hints = append(hints, "no plan: the assessment failed, so there is nothing to write")
+		}
+		return append(hints, "[y] apply  [n] back", "r re-assess", "up/down scroll", "esc back")
+	}
+	return []string{"esc back"}
+}
+
+// The sentence the Sync step must show until the user presses `a`. It is a
+// constant because the same words have to appear in the footer and in the test
+// that pins the footer: the claim "nothing has been written yet" is the one thing
+// on this screen a reader must never have to infer.
+const configMenuSyncNotApplied = "NOTHING HAS BEEN WRITTEN — this is the preview; a applies it"
+
+// configMenuNoBodyYet is what a captured step shows before its command has
+// delivered anything.
+const configMenuNoBodyYet = "nothing captured yet — r runs this step's command, esc returns to the menu"
+
+// configMenuScroll moves the window by delta lines and CLAMPS it at both ends:
+// scrolling past the last page is not an error, it is the last page. Clamping is
+// what lets up/down be pressed blindly, which is how a long report is actually
+// read.
+func configMenuScroll(current, delta, total, visible int) int {
+	maxStart := total - visible
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	next := current + delta
+	if next < 0 {
+		return 0
+	}
+	if next > maxStart {
+		return maxStart
+	}
+	return next
 }
 
 // header names the tool and the screen, so a scrollback full of menu output can
@@ -278,7 +912,13 @@ func (m configMenuModel) stepTitle() string {
 // the report and not chrome — and so a test can pin "the help line appears
 // exactly when ? was pressed" by looking for a phrase that exists nowhere else.
 const configMenuHint = "press ? for keys"
-const configMenuHelp = "keys: up/down choose · enter open · esc back to the menu · q quit (menu only) · ctrl+c quit anywhere · ? toggle this help"
+
+// configMenuHelp spells out the step-local keys too, because the two that WRITE
+// (`a` and `y`) must never be a key a user discovers by accident — the footer
+// shows them on the step itself, and this line is where they are named together.
+const configMenuHelp = "keys: up/down choose · enter open · esc back to the menu · q quit (menu only) · ctrl+c quit anywhere · " +
+	"inside a step: up/down scroll · r re-run · a apply the sync preview (WRITES) · y apply the compaction plan (WRITES) · " +
+	"n back (compaction) · ? toggle this help"
 
 // menuBody draws the table. Cursor marker, title, summary, and the availability
 // marker on every row this build cannot honour.
