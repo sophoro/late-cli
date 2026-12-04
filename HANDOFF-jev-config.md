@@ -39,3 +39,20 @@ Plan of record: `implementation_plan.md` (gitignored; its checkboxes are NEVER t
 - N19 `late-podman` additive env `LATE_PODMAN_WORKSPACE` / `_CONFIG_ORIGIN` / `_CONFIG_SOURCE` in the env-forwarding region (:1108-1113) + `test/late-podman-test.sh` assertions. No mount/`ro`/sync/exclusion changes.
 - N20 `docs/config-management.md`. N21 `docs/jev-compaction.md` automated-path subsection + flag table rows + container durability/scope gotchas (+ the LoadConfig note above). N22 README + README.zh-CN bullets, `compactionUnavailableStatus` hint (check pinned test strings first).
 - N23 final gate (build, vet, `go test -race`, gofmt on Touched files only vs the baseline list). N24 manual matrix; report podman cases as NOT RUN.
+
+---
+## Session 2 — COMPLETE (all of N1–N24 committed on `main`)
+
+Everything in "Remaining work" above is implemented and committed; read `git log --oneline` from `2b48674` to HEAD — each message is a decision record. Gate at the last commit: `go build ./...` and `go vet ./...` clean, `go test -count=1 ./...` green, `go test -race` green on `cmd/late internal/tui internal/configenv internal/config internal/compaction`, `gofmt -l .` delta 0 against the baseline list, `./test/late-podman-test.sh` passing.
+
+### Manual matrix (host, against a built binary)
+- `-compaction-assess` over the real 8671-decision shadow log: calibrated 0.15 + per-group overrides, `… (+168 chars)` truncation, the backend advisory quoting the typed error with its key paths, read-only footer.
+- `-compaction-setup-apply`: wrote `compaction-threshold` + `compaction-thresholds`, `config.json` 0600, `config.json.bak` 0600 byte-identical to the original. Second run: "no changes … no file, directory or backup was created" — idempotent.
+- `-compaction-assess -compaction-assess-json` on a fresh HOME: `schema_version: 1`, `log_present: false`.
+- Exit codes verified: 2 for `-compaction-assess-json` alone and for assess+apply; 0 for assess, setup-piped, and an apply with nothing to write.
+- `late config where` and no-verb `late config` piped: non-interactive path, no menu started, nothing written.
+- **NOT RUN (no podman in this build container):** in-container assess/apply, the refusal against a real `ro=true` bind, the container-copy refusal against a real `/late-podman/config.json` staging marker, and a project-layer write into a real `.late/`. Each is covered by Go tests that construct the `configenv.Environment` or the staging marker, but none has been run through an actual container.
+
+### Two nits left deliberately
+1. The plan table header prints `changes: resolved -> user (…)`; "resolved" reads like a layer name. Cosmetic only.
+2. A first invocation of `./test/late-podman-test.sh` exited 1 once with no assertion message (around the remote `sync_out`/tar path) in ~9 runs; 5 consecutive runs after that were clean. The suite is fail-fast without a message — reach for `bash -x` if it recurs.

@@ -898,12 +898,15 @@ func runCompactionAssess(out, errOut io.Writer, env configenv.Environment, a com
 // both, and the menu puts the layer in the step header — so they are decided
 // together or they can drift apart.
 //
-// It is a function rather than an inline `if useProject` because THREE runners
-// need the identical answer: this file's apply runner, this file's assess report,
-// and config_menu.go's Compaction step (which plans, prints and writes from one
-// resolution). A second copy is a second chance to get it wrong, and the way it
-// gets wrong is precisely the failure this feature exists to prevent — a plan
-// that names one file and writes another.
+// It is a function rather than an inline `if useProject` because FOUR callers
+// need the identical answer: this file's assess report (runCompactionAssess) and
+// apply runner (runCompactionSetupApply), config_menu.go's Compaction plan and
+// apply Cmds (which plan, print and write from one resolution), and
+// applySetupPlan in compaction_plan.go, which writes the file the plan named.
+// The menu's step title reads the layer back off the same helper, so it inherits
+// the answer rather than restating it. A second copy is a second chance to get it
+// wrong, and the way it gets wrong is precisely the failure this feature exists
+// to prevent — a plan that names one file and writes another.
 func compactionDestination(env configenv.Environment, useProject bool) (layer, dest string) {
 	if useProject {
 		return string(configenv.LayerProject), env.ProjectPath
