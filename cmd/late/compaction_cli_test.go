@@ -5,8 +5,11 @@ import (
 	"flag"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+
+	"late/internal/compaction"
 )
 
 // compactionSetupFlagNames are the five setup/assess flags in the spelling a
@@ -404,5 +407,322 @@ func TestCompactionSetupFlagsDeclaredInMain(t *testing.T) {
 	problems := validateCompactionSetupFlags(*f)
 	if len(problems) != 1 || !strings.Contains(problems[0], "-compaction-assess") {
 		t.Errorf("-compaction-assess-json alone must be answered by naming -compaction-assess, got %q", problems)
+	}
+}
+
+// --- the human-readable -compaction-assess report ---------------------------
+
+// assessReportHeadings is the section contract in reading order: what was read,
+// whether there is anything in it, whether the scorer measured, what each
+// threshold would have done, what the log says overall, what to write, what to
+// run next, and everything that must not be missed. A section renamed or
+// reordered here fails the report layout test instead of silently moving text
+// around under a user who is following the rollout docs.
+var assessReportHeadings = []string{
+	"WHAT WAS READ",
+	"POPULATION",
+	"SCORER HEALTH",
+	"CANDIDATES",
+	"VERDICTS",
+	"RECOMMENDATION",
+	"NEXT MODE",
+	"WARNINGS",
+}
+
+// assessFullReportFixture is a fully populated Assessment, hand-built rather
+// than produced by compaction.Assess(): the renderer is being pinned, so the
+// data must include the awkward shapes a run happens to avoid — a blocked
+// sufficiency, a fit that refused, overrides whose map order is not the print
+// order, and a recommendation threshold that is not exactly representable in
+// binary (0.1+0.2), which is what the shortest 'g' rendering exists for.
+func assessFullReportFixture() compaction.Assessment {
+	return compaction.Assessment{
+		ShadowPath:       "/home/u/.config/late/compaction-shadow.jsonl",
+		LogPresent:       true,
+		Decisions:        128,
+		DistinctSegments: 41,
+		Expands:          5,
+		Hits:             3,
+		UsedOutcomes:     8,
+		Malformed:        1,
+		Backend:          "gateway",
+		CurrentMode:      "shadow",
+		Spread: compaction.ScoreSpread{
+			Samples: 128, Min: 0.02, Max: 0.91, Mean: 0.44,
+			FlatHalf: true, Clamped: false, Degenerate: true,
+		},
+		Candidates: []compaction.Candidate{
+			{Threshold: 0.10, Kept: 40, Relocated: 88, RelocatedShare: 0.6875, TokensSaved: 1200, StillMissed: 0},
+			{Threshold: 0.20, Kept: 60, Relocated: 68, RelocatedShare: 0.5312, StillMissed: 0},
+			{Threshold: 0.35, Kept: 90, Relocated: 38, RelocatedShare: 0.2968, TokensSaved: 900, StillMissed: 1, InBand: true},
+			{Threshold: 0.50, Kept: 100, Relocated: 28, RelocatedShare: 0.2187, StillMissed: 1, InBand: true},
+			{Threshold: 0.65, Kept: 120, Relocated: 8, RelocatedShare: 0.0625, StillMissed: 0},
+		},
+		Sufficiency:     compaction.VerdictBlocked,
+		Calibratability: compaction.VerdictThin,
+		FitReason:       "not enough used samples: 8 used, 10 needed (Step 4.4)",
+		Recommendation: compaction.Recommendation{
+			Threshold: 0.1 + 0.2,
+			Source:    "relocated-share",
+			Rationale: "0.3 is the highest candidate whose relocated share stays inside the 20-35% band documented for a local jev-gateway row (Step 3.4)",
+			// Deliberately out of order: a report that echoed map iteration
+			// order would differ between two runs of the same log.
+			Overrides:        map[string]float64{"tools:read": 0.55, "bash": 0.3},
+			OverridesDropped: []string{`tool:bash=0 (a fitted 0 means "never elide"; config reads 0 as unset and rejects it in compaction-thresholds)`},
+		},
+		SuggestedMode: "shadow",
+		Warnings: []string{
+			"score spread is flat at 0.5 — the gateway is running --mode static, which answers with a constant: this is a wiring check only and says nothing about relevance (Step 3.3)",
+			"in shadow mode `still missed` and `false-negative rate` are always 0 because NOTHING was relocated — 0.0% is not evidence that a high threshold like 0.65 is lossless (Step 3.4)",
+		},
+	}
+}
+
+// assessSection returns one section's body. renderAssessReport separates its
+// sections with exactly one blank line and never puts one inside a section, so
+// the split is exact rather than heuristic.
+func assessSection(t *testing.T, out, heading string) string {
+	t.Helper()
+	start := strings.Index(out, heading+"\n")
+	if start < 0 {
+		t.Fatalf("no %q section in:\n%s", heading, out)
+	}
+	body := out[start+len(heading)+1:]
+	if end := strings.Index(body, "\n\n"); end >= 0 {
+		return body[:end]
+	}
+	return body
+}
+
+// TestRenderAssessReport pins the full human report: the headings in order, the
+// candidate table byte-identical to the column style -replay-shadow prints, the
+// recommendation threshold in its short form, the overrides in sorted order,
+// the warnings passed through verbatim, and not one literal tab left behind by
+// the tabwriter.
+func TestRenderAssessReport(t *testing.T) {
+	a := assessFullReportFixture()
+	var buf bytes.Buffer
+	if err := renderAssessReport(&buf, a); err != nil {
+		t.Fatalf("renderAssessReport() error = %v, want nil for a renderable assessment", err)
+	}
+	out := buf.String()
+
+	t.Run("every section heading appears, in order, exactly once", func(t *testing.T) {
+		prev := -1
+		for _, heading := range assessReportHeadings {
+			idx := strings.Index(out, heading+"\n")
+			if idx < 0 {
+				t.Errorf("missing section %q in:\n%s", heading, out)
+				continue
+			}
+			if n := strings.Count(out, heading+"\n"); n != 1 {
+				t.Errorf("section %q appears %d times, want exactly 1", heading, n)
+			}
+			if idx <= prev {
+				t.Errorf("section %q is out of order (index %d, previous %d)", heading, idx, prev)
+			}
+			prev = idx
+		}
+	})
+
+	t.Run("what was read names the log that was read", func(t *testing.T) {
+		if body := assessSection(t, out, "WHAT WAS READ"); !strings.Contains(body, a.ShadowPath) {
+			t.Errorf("WHAT WAS READ must name %s, got %q", a.ShadowPath, body)
+		}
+	})
+
+	// The column widths below are formatReplayTable's (see TestFormatReplayTable:
+	// threshold 11, kept 6, relocated 11, then max cell width + 2), so the two
+	// tables line up when read side by side; share saved and still missed add
+	// 13 and 14 the same way.
+	t.Run("the candidate table keeps the replay table's column style", func(t *testing.T) {
+		wantLines := []string{
+			pad("threshold", 11) + pad("kept", 6) + pad("relocated", 11) + pad("share saved", 13) + pad("still missed", 14) + "in band",
+			pad("0.10", 11) + pad("40", 6) + pad("88", 11) + pad("68.8%", 13) + pad("0", 14) + "no",
+			pad("0.20", 11) + pad("60", 6) + pad("68", 11) + pad("53.1%", 13) + pad("0", 14) + "no",
+			pad("0.35", 11) + pad("90", 6) + pad("38", 11) + pad("29.7%", 13) + pad("1", 14) + "yes",
+			pad("0.50", 11) + pad("100", 6) + pad("28", 11) + pad("21.9%", 13) + pad("1", 14) + "yes",
+			pad("0.65", 11) + pad("120", 6) + pad("8", 11) + pad("6.2%", 13) + pad("0", 14) + "no",
+		}
+		lines := strings.Split(assessSection(t, out, "CANDIDATES"), "\n")
+		if len(lines) < len(wantLines) {
+			t.Fatalf("candidate table has %d lines, want at least %d:\n%s", len(lines), len(wantLines), strings.Join(lines, "\n"))
+		}
+		for i, want := range wantLines {
+			if lines[i] != want {
+				t.Errorf("candidate line %d =\n%q\nwant\n%q", i, lines[i], want)
+			}
+		}
+
+		// Rows stay in ascending threshold order — the order they arrive in and
+		// the order the engine judged them.
+		prev := 0.0
+		for _, line := range lines[1:len(wantLines)] {
+			cell := strings.Fields(line)[0]
+			th, err := strconv.ParseFloat(cell, 64)
+			if err != nil {
+				t.Fatalf("candidate row %q has a non-numeric threshold cell %q", line, cell)
+			}
+			if th <= prev {
+				t.Errorf("candidate rows are not ascending: %v after %v", th, prev)
+			}
+			prev = th
+		}
+	})
+
+	t.Run("the scorer signals are said as meanings, not bools", func(t *testing.T) {
+		body := assessSection(t, out, "SCORER HEALTH")
+		for _, want := range []string{"flat-half", "clamped", "degenerate"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("SCORER HEALTH must state the %s signal, got %q", want, body)
+			}
+		}
+		// A bare bool is the failure mode: the reader needs what it does to the
+		// recommendation.
+		for _, banned := range []string{"true", "false"} {
+			if strings.Contains(body, banned) {
+				t.Errorf("SCORER HEALTH must not print raw %s values, got %q", banned, body)
+			}
+		}
+		if !strings.Contains(body, "--mode static") || !strings.Contains(body, "0.05/0.95") {
+			t.Errorf("SCORER HEALTH must name what each signature means for the recommendation, got %q", body)
+		}
+	})
+
+	t.Run("the recommendation threshold prints in its short form", func(t *testing.T) {
+		body := assessSection(t, out, "RECOMMENDATION")
+		if !strings.Contains(body, "relocated-share") {
+			t.Errorf("RECOMMENDATION must name the source tier, got %q", body)
+		}
+		if !strings.Contains(body, a.Recommendation.Rationale) {
+			t.Errorf("RECOMMENDATION must carry the rationale verbatim, got %q", body)
+		}
+		// 0.1+0.2 is 0.30000000000000004 in binary: the report is the one place
+		// a user reads the number they are about to write into config.json.
+		thresholdLine := ""
+		for _, line := range strings.Split(body, "\n") {
+			if f := strings.Fields(line); len(f) > 0 && f[0] == "threshold" {
+				thresholdLine = strings.Join(f, " ")
+			}
+		}
+		if thresholdLine != "threshold 0.3" {
+			t.Errorf("the threshold row must read exactly %q (strconv 'g', never the long form), got %q", "threshold 0.3", thresholdLine)
+		}
+		if strings.Contains(out, "0.30000000000000004") {
+			t.Errorf("threshold leaked its long binary form into:\n%s", out)
+		}
+
+		// Overrides sorted, and every dropped name shown with its reason.
+		bash := strings.Index(body, "bash")
+		read := strings.Index(body, "tools:read")
+		if bash < 0 || read < 0 || bash > read {
+			t.Errorf("overrides must be printed in sorted key order (bash before tools:read), got %q", body)
+		}
+		for _, dropped := range a.Recommendation.OverridesDropped {
+			if !strings.Contains(body, dropped) {
+				t.Errorf("every dropped override must be named with its reason, missing %q in %q", dropped, body)
+			}
+		}
+	})
+
+	t.Run("warnings are passed through verbatim, one per line", func(t *testing.T) {
+		body := assessSection(t, out, "WARNINGS")
+		if got := strings.Split(strings.TrimRight(body, "\n"), "\n"); len(got) != len(a.Warnings) {
+			t.Fatalf("WARNINGS must print one line per warning (%d), got %d:\n%s", len(a.Warnings), len(got), body)
+		}
+		for i, want := range a.Warnings {
+			if !strings.Contains(body, want) {
+				t.Errorf("warning %d must appear verbatim (never re-flowed):\n%s\nin\n%s", i, want, body)
+			}
+		}
+	})
+
+	t.Run("next mode says the suggestion, or says there is none", func(t *testing.T) {
+		if body := assessSection(t, out, "NEXT MODE"); !strings.Contains(body, a.SuggestedMode) {
+			t.Errorf("NEXT MODE must print %q, got %q", a.SuggestedMode, body)
+		}
+
+		a := assessFullReportFixture()
+		a.SuggestedMode = ""
+		var buf bytes.Buffer
+		if err := renderAssessReport(&buf, a); err != nil {
+			t.Fatalf("renderAssessReport() error = %v", err)
+		}
+		if body := assessSection(t, buf.String(), "NEXT MODE"); !strings.Contains(body, "no mode change suggested") {
+			t.Errorf(`an empty SuggestedMode must be said out loud as "no mode change suggested", got %q`, body)
+		}
+	})
+
+	t.Run("a possible fit is not reported as a refusal", func(t *testing.T) {
+		a := assessFullReportFixture()
+		a.FitPossible = true
+		a.FitReason = ""
+		var buf bytes.Buffer
+		if err := renderAssessReport(&buf, a); err != nil {
+			t.Fatalf("renderAssessReport() error = %v", err)
+		}
+		if body := assessSection(t, buf.String(), "VERDICTS"); strings.Contains(body, "not possible") {
+			t.Errorf("VERDICTS must only report a fit refusal when fitting was impossible, got %q", body)
+		}
+	})
+
+	// The tabwriter must have been flushed: a report whose last block went
+	// unflushed reaches the terminal as a column of raw tabs.
+	t.Run("no literal tab survives into the output", func(t *testing.T) {
+		if strings.Contains(out, "\t") {
+			t.Errorf("report contains a literal tab (unflushed tabwriter):\n%q", out)
+		}
+	})
+}
+
+// TestRenderAssessReportNoShadowLog: an absent shadow log is the normal state of
+// a fresh install, not an error — the report says so, gives the next command,
+// and prints NO table and NO verdict, because a table of zeros reads like a
+// measurement of nothing.
+func TestRenderAssessReportNoShadowLog(t *testing.T) {
+	a := compaction.Assessment{
+		ShadowPath:  "/home/u/.config/late/compaction-shadow.jsonl",
+		LogPresent:  false,
+		CurrentMode: "shadow",
+	}
+	var buf bytes.Buffer
+	err := renderAssessReport(&buf, a)
+	if err != nil {
+		t.Fatalf("renderAssessReport() error = %v; an absent shadow log is not an error", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, a.ShadowPath) {
+		t.Errorf("the report must still name the log it looked for (%s), got:\n%s", a.ShadowPath, out)
+	}
+	if !strings.Contains(out, "no shadow log") || !strings.Contains(out, "fresh install") {
+		t.Errorf("the report must say there is no shadow log yet and that this is normal for a fresh install, got:\n%s", out)
+	}
+
+	// The actionable line: what to set, what to run, where to come back.
+	var nextStep string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "next step:") {
+			nextStep = line
+		}
+	}
+	if nextStep == "" {
+		t.Fatalf("the report must give an actionable next step on a line starting \"next step:\", got:\n%s", out)
+	}
+	for _, want := range []string{`compaction-mode: "shadow"`, "run a session", "-compaction-assess"} {
+		if !strings.Contains(nextStep, want) {
+			t.Errorf("next step must contain %q, got %q", want, nextStep)
+		}
+	}
+
+	// WHAT WAS READ is the ONLY section: no candidate table, no verdicts, no
+	// recommendation, and nothing else the Assessment does not carry.
+	for _, heading := range assessReportHeadings[1:] {
+		if strings.Contains(out, heading+"\n") {
+			t.Errorf("with no shadow log the %q section must not be printed, got:\n%s", heading, out)
+		}
+	}
+	if strings.Contains(out, "\t") {
+		t.Errorf("report contains a literal tab:\n%q", out)
 	}
 }
