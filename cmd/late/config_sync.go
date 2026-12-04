@@ -506,28 +506,72 @@ func syncDestinationFate(env configenv.Environment, toLayer string) (configenv.D
 	return configenv.ReadOnlyMount, false
 }
 
-// syncRefusal is the message for a destination that cannot persist a write. It
-// has to carry four things, in this order, because they are the four questions
-// a user standing in a container asks in that order: what failed, whether
-// anything was lost, why the obvious workaround (the project file) cannot reach
-// the place they wanted, and what to actually do about it.
+// syncRefusal is `late config sync`'s voice for a destination that cannot
+// persist a write. Everything it says about the DESTINATION — the path, the
+// durability, and the guidance under it — comes from notDurableRefusal, which
+// the compaction setup plan calls too; only the wording built by
+// syncRefusalWording belongs to sync. See notDurableRefusal for why the
+// sharing matters.
+func syncRefusal(env configenv.Environment, fromLayer, toLayer string, durability configenv.Durability) string {
+	return notDurableRefusal(env, toLayer, durability, syncRefusalWording(fromLayer, toLayer))
+}
+
+// syncRefusalWording is sync's half of the shared refusal: the header names the
+// verb and the refused layer, the fix echoes the full sync command so it can be
+// retyped on the host, and the in-run alternative is spelled the way sync asks
+// for it.
+func syncRefusalWording(fromLayer, toLayer string) notDurableWording {
+	return notDurableWording{
+		header:         fmt.Sprintf("Error: refusing to sync to the %s layer", toLayer),
+		hostCommand:    fmt.Sprintf("late config sync --from %s --to %s --apply", fromLayer, toLayer),
+		workspaceOptIn: "re-run with --to project",
+	}
+}
+
+// notDurableWording is the CALLER-SPECIFIC half of a "this destination cannot
+// keep a write" refusal: the three places where two commands may legitimately
+// say different things. Everything else is shared (see notDurableRefusal).
+type notDurableWording struct {
+	// header is the whole first clause up to the colon that introduces the
+	// path, e.g. "Error: refusing to sync to the user layer". It carries the
+	// caller's own "Error: " prefix because the caller decides who prints it:
+	// sync Fprint()s the refusal straight to stderr, while a function returning
+	// an error lets its caller print "Error: %v".
+	header string
+	// hostCommand is echoed verbatim under the "fix: … ON THE HOST" line,
+	// because the person reading it is inside a container typing at a shell.
+	hostCommand string
+	// workspaceOptIn is the verb-specific spelling of the in-run alternative
+	// (sync's "--to project", the setup plan's project-config flag).
+	workspaceOptIn string
+}
+
+// notDurableRefusal is the destination/durability core of a refusal to write a
+// config layer that cannot keep the bytes — the message `late config sync`
+// prints and the compaction setup plan returns as one function, so one
+// container cannot be told two different stories about how to get its settings
+// onto the host.
+//
+// It has to carry four things, in this order, because they are the four
+// questions a user standing in a container asks in that order: what failed,
+// whether anything was lost, why the obvious workaround (the project file)
+// cannot reach the place they wanted, and what to actually do about it.
 //
 // The path comes out of env rather than out of a read, because this message is
 // the last one the user may get: the destination it names might be a path that
 // cannot even be stat'ed, and a refusal that failed while looking up its own
 // filename would be no answer at all.
 //
-// The three guidance lines below it are shared with the compaction setup plan
-// (syncCopyBackLine, syncHostFixLine, syncWorkspaceAlternativeLine) so one
-// container cannot be told two different stories about how to get its settings
-// onto the host.
-func syncRefusal(env configenv.Environment, fromLayer, toLayer string, durability configenv.Durability) string {
+// The rendered text ends with a newline because it is printed as-is; a caller
+// that wraps it into an error trims that one, since an error gets its own
+// terminator on the way out.
+func notDurableRefusal(env configenv.Environment, toLayer string, durability configenv.Durability, wording notDurableWording) string {
 	toPath := env.LoadedPath
 	if toLayer == string(configenv.LayerProject) {
 		toPath = env.ProjectPath
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Error: refusing to sync to the %s layer: %s is not writable here (%s). Nothing was written.\n", toLayer, toPath, durability)
+	fmt.Fprintf(&b, "%s: %s is not writable here (%s). Nothing was written.\n", wording.header, toPath, durability)
 	if toLayer == string(configenv.LayerUser) {
 		// The asymmetry that makes this refusal worth a paragraph: the launcher
 		// copies the WORKSPACE out and never the config, so a project file a
@@ -535,9 +579,9 @@ func syncRefusal(env configenv.Environment, fromLayer, toLayer string, durabilit
 		// has no path to the host at all.
 		b.WriteString(syncCopyBackLine(env.LoadedPath))
 	}
-	b.WriteString(syncHostFixLine(fmt.Sprintf("late config sync --from %s --to %s --apply", fromLayer, toLayer)))
+	b.WriteString(syncHostFixLine(wording.hostCommand))
 	if toLayer == string(configenv.LayerUser) {
-		b.WriteString(syncWorkspaceAlternativeLine(env, "re-run with --to project"))
+		b.WriteString(syncWorkspaceAlternativeLine(env, wording.workspaceOptIn))
 	}
 	return b.String()
 }
@@ -562,8 +606,9 @@ func syncHostFixLine(hostCommand string) string {
 // persist — but only when the workspace can actually take a write, because
 // suggesting a second destination that also fails wastes a run. `how` is the
 // verb-specific spelling of the opt-in ("re-run with --to project" for sync,
-// "write the workspace layer with --project-config" for the setup plan), which
-// is the only part of the sentence a caller other than sync has to change.
+// "re-run with -compaction-setup-project-config" for the compaction setup plan
+// — see notDurableWording), which is the only part of the sentence a caller
+// other than sync has to change.
 func syncWorkspaceAlternativeLine(env configenv.Environment, how string) string {
 	project, ok := env.Layer(configenv.LayerProject)
 	if !ok || !project.Writable {

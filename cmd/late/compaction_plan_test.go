@@ -2,11 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"late/internal/compaction"
 	appconfig "late/internal/config"
+	"late/internal/configenv"
 )
 
 // buildPlan is the READ side of the compaction setup flow, and the only place
@@ -952,5 +958,481 @@ func TestBuildPlanWarnsAboutKeysASaveWouldDrop(t *testing.T) {
 		assertAdvisories(t, plan.Advisories, 1, []string{
 			"offline", "scripted", "plumbing", "not evidence about a real scorer",
 		}, nil)
+	})
+}
+
+// --- applying the plan: the refusal matrix -------------------------------------
+//
+// buildPlan is pure, so every test above holds plain structs and never touches a
+// filesystem. applySetupPlan is the write path, so these tests hold the opposite
+// contract: a REAL temp tree that must look identical afterwards. An error
+// message with a side effect is not a refusal, which is why every case below
+// asserts both halves — and why the tree is walked rather than the one file the
+// test happened to think about.
+//
+// The environments are built as configenv.Environment VALUES instead of being
+// detected, for the reason config_sync_test.go's readOnlyUserLayerFixture
+// documents: the suite runs as root, so a chmod fixture does not fail writes and
+// would quietly exercise the durable path instead of the refusal. Durability is a
+// fact applySetupPlan is handed, and handing it the fact is the only way
+// ReadOnlyMount and EphemeralCopy are testable at all. An unresolvable
+// destination needs no fixture either — it is the empty path.
+
+// planWriteFixture is a config home and a workspace inside one temp dir, with the
+// sentinel bytes written to config.json ("" leaves the file absent, which is the
+// first-install case the empty-plan refusal is about). The `.late` directory is
+// deliberately NOT created: "no directory appeared" is only an assertion if it
+// was not already there.
+type planWriteFixture struct {
+	root        string
+	configDir   string
+	configPath  string // env.LoadedPath
+	workspace   string
+	projectDir  string // workspace/.late — must stay absent
+	projectPath string // env.ProjectPath
+	sentinel    string
+	baseline    []string // every path under root at construction time
+}
+
+func newPlanWriteFixture(t *testing.T, sentinel string) *planWriteFixture {
+	t.Helper()
+	root := t.TempDir()
+	f := &planWriteFixture{
+		root:      root,
+		configDir: filepath.Join(root, "config", "late"),
+		workspace: filepath.Join(root, "workspace"),
+		sentinel:  sentinel,
+	}
+	f.configPath = filepath.Join(f.configDir, "config.json")
+	f.projectDir = filepath.Join(f.workspace, ".late")
+	f.projectPath = filepath.Join(f.projectDir, "podman-config.json")
+	if err := os.MkdirAll(f.configDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", f.configDir, err)
+	}
+	if err := os.MkdirAll(f.workspace, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", f.workspace, err)
+	}
+	if sentinel != "" {
+		writeConfigFile(t, f.configPath, sentinel)
+	}
+	f.baseline = planTreePaths(t, f.root)
+	return f
+}
+
+// environment builds the Environment VALUE for a run: `durability` is what a
+// write to the user layer would do here, and projectWritable is the workspace's
+// own answer (the pair syncDestinationFate reads, never re-derived by hand).
+func (f *planWriteFixture) environment(durability configenv.Durability, projectWritable bool) configenv.Environment {
+	return configenv.Environment{
+		ConfigDir:   f.configDir,
+		LoadedPath:  f.configPath,
+		Durability:  durability,
+		Writable:    durability == configenv.DurableHome,
+		Workspace:   f.workspace,
+		ProjectPath: f.projectPath,
+		Layers: []configenv.LayerInfo{
+			{
+				Layer:    configenv.LayerUser,
+				Path:     f.configPath,
+				Exists:   f.sentinel != "",
+				Writable: durability == configenv.DurableHome,
+			},
+			{
+				Layer:    configenv.LayerProject,
+				Path:     f.projectPath,
+				Exists:   false,
+				Writable: projectWritable,
+			},
+		},
+	}
+}
+
+// durableHost is the ordinary host: both layers could persist a write, so a
+// refusal in those tests can only have come from the matrix itself.
+func (f *planWriteFixture) durableHost() configenv.Environment {
+	return f.environment(configenv.DurableHome, true)
+}
+
+// assertNothingTouchedDisk is the half of every case that makes the other half
+// mean anything: (a) the config file is absent or byte-identical to the sentinel,
+// (b) no *.bak exists anywhere under the root, (c) no .late directory was
+// created, and — the claim that subsumes the two of them and catches what nobody
+// thought to name — not one path appeared or disappeared under the root.
+func (f *planWriteFixture) assertNothingTouchedDisk(t *testing.T) {
+	t.Helper()
+
+	content, err := os.ReadFile(f.configPath)
+	switch {
+	case f.sentinel == "":
+		if err == nil {
+			t.Errorf("the refusal created %s (%q); a refusal must not create a config file", f.configPath, content)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadFile(%s): %v", f.configPath, err)
+		}
+	case err != nil:
+		t.Fatalf("the refusal lost or broke %s: %v", f.configPath, err)
+	case string(content) != f.sentinel:
+		t.Errorf("the refusal rewrote %s to %q, want the untouched sentinel %q", f.configPath, content, f.sentinel)
+	}
+
+	now := planTreePaths(t, f.root)
+	for _, path := range now {
+		if strings.HasSuffix(path, ".bak") {
+			t.Errorf("a refusal created a backup: %s", path)
+		}
+		if filepath.Base(path) == ".late" {
+			t.Errorf("a refusal created the project config directory: %s", path)
+		}
+	}
+	missing, added := pathDiff(f.baseline, now)
+	for _, path := range missing {
+		t.Errorf("the refusal deleted %s", path)
+	}
+	for _, path := range added {
+		t.Errorf("the refusal created %s", path)
+	}
+}
+
+// planTreePaths lists every path under root, sorted, so two walks of an unchanged
+// tree compare equal.
+func planTreePaths(t *testing.T, root string) []string {
+	t.Helper()
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		paths = append(paths, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", root, err)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// pathDiff returns what `before` has that `after` lost and what `after` gained —
+// reported as two lists because "it deleted my config" and "it created a backup"
+// are different failures, and one combined diff reads as neither.
+func pathDiff(before, after []string) (missing, added []string) {
+	have := make(map[string]bool, len(after))
+	for _, path := range after {
+		have[path] = true
+	}
+	was := make(map[string]bool, len(before))
+	for _, path := range before {
+		was[path] = true
+	}
+	for _, path := range before {
+		if !have[path] {
+			missing = append(missing, path)
+		}
+	}
+	for _, path := range after {
+		if !was[path] {
+			added = append(added, path)
+		}
+	}
+	return missing, added
+}
+
+// assertPlanRefused is the assertion every refusal in the matrix shares, and
+// returns the message for the case-specific words to be checked on. A non-empty
+// writtenPath or backupPath is the failure this function exists to catch: the
+// message may say "nothing was written" while a rename says otherwise.
+func assertPlanRefused(t *testing.T, writtenPath, backupPath string, err error) string {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected a refusal, got nil (writtenPath=%q backupPath=%q)", writtenPath, backupPath)
+	}
+	if writtenPath != "" {
+		t.Errorf("writtenPath = %q, want \"\": a refusal writes no file", writtenPath)
+	}
+	if backupPath != "" {
+		t.Errorf("backupPath = %q, want \"\": a refusal takes no backup", backupPath)
+	}
+	return err.Error()
+}
+
+// applyReadyPlan is a plan that has cleared every planner-side rule and has a
+// real write to make. Cases that must refuse for their OWN reason start from it,
+// so the refusal cannot be an empty plan by accident.
+func applyReadyPlan(t *testing.T) setupPlan {
+	t.Helper()
+	plan := buildPlan(nil, rawConfig(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`),
+		compaction.Assessment{
+			CurrentMode: "shadow",
+			Recommendation: compaction.Recommendation{
+				Threshold: 0.42, // differs from the resolved 0.35, so one row is due
+				Source:    "calibrated",
+				Rationale: "calibrated at 1% max loss",
+			},
+		}, resolvedCompactionKnobs{mode: "shadow", threshold: 0.35})
+	if len(plan.Changes) == 0 || len(plan.Refusals) != 0 {
+		t.Fatalf("fixture plan = %v with refusals %v, want a write and no refusals",
+			changeActions(plan.Changes), plan.Refusals)
+	}
+	return plan
+}
+
+// TestApplySetupPlanRefusesWhenTheConfigCouldNotBeRead is refusal 1: the file on
+// disk might be perfectly good, but this run never parsed it, so a write would
+// replace bytes it never understood. The load error is quoted because it is the
+// thing to fix — and it outranks even a degraded config, whose flag is itself a
+// symptom of the same failed read.
+func TestApplySetupPlanRefusesWhenTheConfigCouldNotBeRead(t *testing.T) {
+	f := newPlanWriteFixture(t, `{"theme":"gruvbox","compaction-threshold":`)
+	loadErr := errors.New("failed to parse " + f.configPath + ": line 2: unexpected end of JSON input")
+	plan := applyReadyPlan(t)
+
+	written, backup, err := applySetupPlan(&appconfig.Config{}, plan, loadErr, f.durableHost(), false)
+	msg := assertPlanRefused(t, written, backup, err)
+
+	for _, want := range []string{"line 2: unexpected end of JSON input", f.configPath, "Nothing was written"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal %q must contain %q", msg, want)
+		}
+	}
+	f.assertNothingTouchedDisk(t)
+
+	t.Run("a load error outranks a degraded config", func(t *testing.T) {
+		cfg := &appconfig.Config{Degraded: true}
+		written, backup, err := applySetupPlan(cfg, plan, loadErr, f.durableHost(), false)
+		msg := assertPlanRefused(t, written, backup, err)
+		if !strings.Contains(msg, "could not be read") {
+			t.Errorf("refusal %q must be the load-error refusal, not the degraded one", msg)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestApplySetupPlanRefusesAPlanThatAlreadyRefused is refusal 2: a plan whose
+// Refusals list is non-empty is NOT the plan the user previewed, and writing the
+// surviving rows would be a partial edit nobody proposed. The fixture carries both
+// a ready row and a refusal, so the refusal is proven to outrank a write rather
+// than to coincide with the absence of one.
+func TestApplySetupPlanRefusesAPlanThatAlreadyRefused(t *testing.T) {
+	f := newPlanWriteFixture(t, `{"compaction-mode":"off","compaction-threshold":0.35}`)
+	plan := buildPlan(nil, rawConfig(t, `{"compaction-mode":"off","compaction-threshold":0.35}`),
+		compaction.Assessment{
+			CurrentMode:   "off",
+			SuggestedMode: "shadow", // a row that WOULD be written
+			Recommendation: compaction.Recommendation{
+				Threshold: 0, // refused by rule (d): config reads 0 as UNSET
+				Source:    "calibrated",
+			},
+		}, resolvedCompactionKnobs{mode: "off", threshold: 0.35})
+	if len(plan.Changes) == 0 || len(plan.Refusals) == 0 {
+		t.Fatalf("fixture plan = %v with refusals %v, want one row AND one refusal",
+			changeActions(plan.Changes), plan.Refusals)
+	}
+
+	written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, f.durableHost(), false)
+	msg := assertPlanRefused(t, written, backup, err)
+
+	// The refusal is QUOTED, not paraphrased: it names the key and the rule, and
+	// a summary would drop the part that tells the user what to change.
+	if !strings.Contains(msg, plan.Refusals[0]) {
+		t.Errorf("refusal %q must quote the planner's own line %q", msg, plan.Refusals[0])
+	}
+	for _, want := range []string{"Nothing was written", f.configPath} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal %q must contain %q", msg, want)
+		}
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestApplySetupPlanRefusesAnEmptyPlan is refusal 3, and the one refusal whose
+// subject is a first-time user: there is no config.json yet, so "nothing to do"
+// must mean nothing at all — no file, no directory, no backup. An apply that
+// materialises a config while reporting there was nothing to apply is the bug
+// this case exists for.
+func TestApplySetupPlanRefusesAnEmptyPlan(t *testing.T) {
+	// The healthy rollout's answer: config already matches the recommendation.
+	empty := buildPlan(nil, rawConfig(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`),
+		compaction.Assessment{
+			CurrentMode: "shadow",
+			Recommendation: compaction.Recommendation{
+				Threshold: 0.35, // matches the resolved knob, so no row is due
+				Source:    "reference-default",
+			},
+		}, resolvedCompactionKnobs{mode: "shadow", threshold: 0.35})
+	if len(empty.Changes) != 0 || empty.Summary != planNoChangesSummary {
+		t.Fatalf("fixture plan = %v (%q), want an empty plan", changeActions(empty.Changes), empty.Summary)
+	}
+
+	t.Run("a first-time user gets no config.json", func(t *testing.T) {
+		f := newPlanWriteFixture(t, "") // sentinel "": the file must STAY absent
+		written, backup, err := applySetupPlan(&appconfig.Config{}, empty, nil, f.durableHost(), false)
+		msg := assertPlanRefused(t, written, backup, err)
+		for _, want := range []string{"nothing to apply", f.configPath} {
+			if !strings.Contains(strings.ToLower(msg), strings.ToLower(want)) {
+				t.Errorf("refusal %q must contain %q", msg, want)
+			}
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a project destination gets no .late directory", func(t *testing.T) {
+		f := newPlanWriteFixture(t, `{"theme":"gruvbox"}`)
+		written, backup, err := applySetupPlan(&appconfig.Config{}, empty, nil, f.durableHost(), true)
+		assertPlanRefused(t, written, backup, err)
+		if _, statErr := os.Stat(f.projectDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("%s exists (os.Stat err = %v); an empty plan must not create the project layer", f.projectDir, statErr)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestApplySetupPlanRefusesADegradedConfig is refusal 4, the exact bug class that
+// let defaults clobber a hand-edited file: the file on disk was unusable,
+// LoadConfig handed back late's own defaults with Degraded set, and saving that
+// writes defaults over settings the planner never saw. It must fire with a full
+// plan queued behind it — the whole point is that a legitimate-looking write is
+// the dangerous one.
+func TestApplySetupPlanRefusesADegradedConfig(t *testing.T) {
+	f := newPlanWriteFixture(t, `{"theme":"gruvbox","models":[{"nope":true}]}`)
+	cfg := &appconfig.Config{Degraded: true}
+	plan := applyReadyPlan(t) // non-empty: the guard must outrank a ready write
+
+	written, backup, err := applySetupPlan(cfg, plan, nil, f.durableHost(), false)
+	msg := assertPlanRefused(t, written, backup, err)
+
+	for _, want := range []string{"degraded", "defaults", "clobber", "Nothing was written", f.configPath} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal %q must say %q — it has to explain the clobbering it prevented", msg, want)
+		}
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+// TestApplySetupPlanRefusesADestinationThatCannotPersist is refusal 5, told from
+// the three angles that matter: a read-only mount (the write fails), a container
+// copy (the write SUCCEEDS and evaporates — the expensive one), and a workspace
+// that cannot take a write when the project layer was asked for. Each must reuse
+// the host guidance `late config sync` renders, which is checked against sync's
+// own builders rather than re-typed here: a copy of the sentences would pass this
+// test and then drift from it.
+func TestApplySetupPlanRefusesADestinationThatCannotPersist(t *testing.T) {
+	// The lines shared with sync, taken from the functions that render them.
+	sharedGuidance := func(env configenv.Environment) []string {
+		lines := []string{
+			strings.TrimSuffix(syncCopyBackLine(env.LoadedPath), "\n"),
+			strings.SplitN(strings.TrimSuffix(syncHostFixLine("some command"), "\n"), "\n", 2)[0],
+		}
+		if alt := syncWorkspaceAlternativeLine(env, "re-run with --to project"); alt != "" {
+			// The sentence is shared; the opt-in spelling inside it is the
+			// caller's own, so the tail from the workspace path on is what has
+			// to match.
+			if i := strings.Index(alt, "("+env.ProjectPath+")"); i >= 0 {
+				lines = append(lines, strings.TrimSuffix(alt[i:], "\n"))
+			}
+		}
+		return lines
+	}
+
+	for _, tc := range []struct {
+		name       string
+		durability configenv.Durability
+		// want is the durability word the refusal must name, because "read-only"
+		// and "container-copy" need different fixes and the user cannot pick one
+		// from the word "unwritable".
+		want string
+	}{
+		{name: "read-only mount", durability: configenv.ReadOnlyMount, want: string(configenv.ReadOnlyMount)},
+		{name: "throwaway container copy", durability: configenv.EphemeralCopy, want: string(configenv.EphemeralCopy)},
+	} {
+		t.Run(tc.name+" refuses the user layer", func(t *testing.T) {
+			f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+			env := f.environment(tc.durability, true) // the workspace CAN persist
+			plan := applyReadyPlan(t)
+
+			written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, env, false)
+			msg := assertPlanRefused(t, written, backup, err)
+
+			// The fixture must actually put guidance on the table: an empty
+			// `shared` list would make the loop below a pass with nothing in it.
+			shared := sharedGuidance(env)
+			if len(shared) != 3 {
+				t.Fatalf("sync renders %q for this environment, want 3 guidance lines", shared)
+			}
+			for _, want := range append([]string{
+				"is not writable here", tc.want, f.configPath, "Nothing was written",
+				planSetupApplyHostCommand, planSetupWorkspaceOptIn,
+			}, shared...) {
+				if !strings.Contains(msg, want) {
+					t.Errorf("refusal %q must contain %q", msg, want)
+				}
+			}
+			// The guidance is shared, the command is not: sync's own invocation
+			// must not be recommended by a plan that is not sync.
+			if strings.Contains(msg, "late config sync") {
+				t.Errorf("refusal %q must not tell the user to run `late config sync`", msg)
+			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+
+	t.Run("a read-only workspace refuses the project layer", func(t *testing.T) {
+		// The user layer here is a perfectly durable host — the refusal is about
+		// the DESTINATION that was asked for, which is why durability is asked of
+		// syncDestinationFate per layer rather than read off env.Durability.
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		env := f.environment(configenv.DurableHome, false)
+		plan := applyReadyPlan(t)
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, env, true)
+		msg := assertPlanRefused(t, written, backup, err)
+
+		for _, want := range []string{"is not writable here", f.projectPath, "Nothing was written", planSetupApplyHostCommand} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("refusal %q must contain %q", msg, want)
+			}
+		}
+		// The copy-back asymmetry and the workspace alternative are USER-layer
+		// advice: the project file is exactly what the user asked to write, so
+		// offering it back would be a loop.
+		if strings.Contains(msg, "nothing ever copies a project file back") || strings.Contains(msg, planSetupWorkspaceOptIn) {
+			t.Errorf("refusal %q must not offer user-layer advice to a project-layer refusal", msg)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("a durable home is the case this matrix does not refuse", func(t *testing.T) {
+		// The negative control, and the reason the matrix cannot be a stub that
+		// always errors: with everything in order the call reaches the write
+		// extension point and reports THAT (errors.Is), still without touching a
+		// byte. N7 replaces the sentinel; nothing else here moves.
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		plan := applyReadyPlan(t)
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, f.durableHost(), false)
+		if !errors.Is(err, errSetupPlanWriteNotImplemented) {
+			t.Fatalf("err = %v, want it to wrap %v", err, errSetupPlanWriteNotImplemented)
+		}
+		if written != "" || backup != "" {
+			t.Errorf("an unimplemented write reported (%q, %q); nothing was written", written, backup)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("an unresolvable destination refuses before anything else", func(t *testing.T) {
+		// No config dir and no workspace: the empty path is how this is expressed,
+		// and it is answered first — a refusal that cannot name a file cannot be
+		// improved by a second opinion about the plan.
+		f := newPlanWriteFixture(t, `{"compaction-mode":"shadow","compaction-threshold":0.35}`)
+		env := f.durableHost()
+		env.LoadedPath = ""
+		env.ProjectPath = ""
+		plan := applyReadyPlan(t)
+
+		written, backup, err := applySetupPlan(&appconfig.Config{}, plan, nil, env, false)
+		msg := assertPlanRefused(t, written, backup, err)
+		if !strings.Contains(msg, "no config directory or workspace could be resolved") {
+			t.Errorf("refusal %q must say no config directory or workspace could be resolved", msg)
+		}
+		f.assertNothingTouchedDisk(t)
 	})
 }

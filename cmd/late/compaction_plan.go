@@ -11,12 +11,15 @@
 // default here instead of calling the resolver is the failure mode to avoid:
 // the plan would drift the moment a default changes in internal/config.
 //
-// This step adds the plan type and buildPlan's core rules; applySetupPlan and
-// the CLI arrive in the follow-up steps.
+// This step adds the plan type, buildPlan's rules and applySetupPlan's refusal
+// matrix — the checks that decide whether a write is allowed at all. The write
+// itself is the marked extension point at the foot of applySetupPlan, and the
+// CLI arrives in the follow-up steps.
 package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -24,6 +27,7 @@ import (
 
 	"late/internal/compaction"
 	appconfig "late/internal/config"
+	"late/internal/configenv"
 )
 
 // resolvedCompactionKnobs is the snapshot of everything a normal `late`
@@ -735,4 +739,188 @@ func planSummary(changes []configChange) string {
 		keys = append(keys, change.Key)
 	}
 	return fmt.Sprintf("%d change(s): %s", len(changes), strings.Join(keys, ", "))
+}
+
+// --- applying a plan ----------------------------------------------------------
+//
+// applySetupPlan is the ONE write path for a compaction setup plan: the future
+// menu (N16) and `-compaction-setup-apply` (N11) both call it, so "the menu is
+// safer than the flag" cannot be true, and neither can "the flag is riskier
+// than the menu". This step is the refusal matrix: everything that must be true
+// BEFORE a byte is written. The write itself is the marked extension point at
+// the foot of the function.
+//
+// THE RULE THAT MAKES THE ORDER MATTER: every refusal below returns before the
+// function touches the filesystem — no stat, no open, no mkdir, no temp file,
+// no backup. A user who is refused must be able to find their home directory
+// exactly as they left it, including the directories that did not exist yet,
+// because the promise this command makes is "either the plan is applied or
+// nothing happened", and "nothing happened except an empty .late directory and
+// a stray backup" is the failure mode that destroys trust in the whole flow.
+
+// planSetupApplyHostCommand is the command the shared host-guidance line echoes
+// when a setup apply is refused: the invocation the user would have typed, from
+// outside the container. It is written here rather than reconstructed from
+// os.Args because applySetupPlan is also the menu's write path, where there is
+// no command line to echo.
+const planSetupApplyHostCommand = "late -compaction-setup-apply"
+
+// planSetupWorkspaceOptIn is the setup plan's spelling of the one in-run
+// destination that DOES persist, plugged into the shared sentence
+// (config_sync.go's syncWorkspaceAlternativeLine). The flag name is the one the
+// rollout adds in N8; the sentence it lands in is sync's, unchanged, so a
+// container gets one story about its workspace, not two.
+const planSetupWorkspaceOptIn = "re-run with -compaction-setup-project-config"
+
+// errSetupPlanWriteNotImplemented marks the extension point where the write
+// lands (see the block at the foot of applySetupPlan). It exists as a value so
+// a caller — and a test — can tell "the write has not been built yet" apart
+// from a real refusal with errors.Is, and so the placeholder cannot be
+// mistaken for success by anything that only checks err == nil.
+var errSetupPlanWriteNotImplemented = errors.New("applying a compaction setup plan is not implemented yet")
+
+// applySetupPlan is the single write path shared by the menu and
+// `-compaction-setup-apply`: it decides whether a plan may be written to the
+// destination this run resolved, and (once the write lands) writes it.
+//
+// Returns the path actually written and the backup taken before it, both "" for
+// every refusal. The destination is chosen by useProject — the project layer
+// for `-compaction-setup-project-config`, the user layer otherwise — because
+// "which file does the setup change?" is the one question a caller cannot
+// recover from the plan: buildPlan is pure and never chose a file.
+//
+// THE REFUSAL MATRIX, in this order, all of it before any filesystem access.
+// The first one to fire is the returned error; ordering is the safety argument,
+// so the order is written down rather than discovered by a re-shuffle:
+//
+//  0. no destination path — there is nothing to write to, and saying which
+//     file was refused is impossible, so this is answered before anything
+//     about the plan or the file is even consulted.
+//  1. loadErr — the config could not be read. Writing it back would overwrite
+//     a file we never understood; this outranks everything the plan can say,
+//     because a plan built on a half-read config is not a plan.
+//  2. p.Refusals — the planner already blocked part of the recommendation.
+//     Applying the rest would be an edit the user never saw proposed.
+//  3. an empty plan — nothing to do. This is the refusal that must be proven
+//     with the strongest claim: no file, no directory, no backup, not even for
+//     a first-time user whose config.json does not exist yet.
+//  4. cfg.Degraded — the config in hand is late's own fallback defaults, not
+//     the user's file. Persisting it is the exact bug class that let a runtime
+//     toggle clobber a hand-edited config.json (appconfig.saveGuard exists for
+//     the same reason; refusing here is what keeps the plan from discovering
+//     that error only after it has taken a backup and staged a temp file).
+//  5. a destination that cannot keep the bytes — ReadOnlyMount and
+//     EphemeralCopy are refused with config_sync.go's existing host guidance,
+//     shared through notDurableRefusal rather than paraphrased, because two
+//     commands describing one container differently is how a user ends up
+//     writing the file that does not persist.
+//
+// Durability is asked of syncDestinationFate rather than re-derived here: it is
+// the function that already answers "would a write to THIS layer still be there
+// next run", including the case the plain env.Durability gets wrong (a
+// throwaway run whose loaded path evaporates while its workspace file is
+// perfectly durable). env.Durability IS the user layer's answer inside it, so
+// the plan and sync cannot disagree about the same environment.
+func applySetupPlan(cfg *appconfig.Config, p setupPlan, loadErr error, env configenv.Environment, useProject bool) (writtenPath, backupPath string, err error) {
+	// --- destination: layer first, then its path, and nothing else -----------
+	// No probe here. The refusal messages this function can produce must be
+	// producible about a path that cannot be stat'ed, which is why syncRefusal
+	// takes its path out of env too.
+	layer := string(configenv.LayerUser)
+	dest := env.LoadedPath
+	if useProject {
+		layer = string(configenv.LayerProject)
+		dest = env.ProjectPath
+	}
+
+	// --- 0. no destination at all --------------------------------------------
+	// env.LoadedPath is "" when the process has neither XDG_CONFIG_HOME nor
+	// HOME, and env.ProjectPath is "" without a workspace. Both mean the same
+	// thing to the user, and both mean the write cannot be aimed at a file.
+	if dest == "" {
+		return "", "", errors.New("refusing to apply the compaction setup plan: no config directory or workspace could be resolved, so there is no file to write to. Nothing was written.")
+	}
+
+	// --- 1. the config could not be read -------------------------------------
+	// The file at `dest` may well be fine — this run just could not read it.
+	// Writing a plan assembled from whatever did load would replace bytes this
+	// process never parsed, so the load error is named verbatim: it is the
+	// thing the user has to fix, and a refusal that hid it would send them
+	// looking at the plan instead.
+	if loadErr != nil {
+		return "", "", fmt.Errorf("refusing to write the compaction setup plan to %s: the config could not be read (%v), so writing it back would replace a file this run never understood. Nothing was written.", dest, loadErr)
+	}
+
+	// --- 2. the planner already refused part of it ---------------------------
+	// setupPlan.Refusals is a hard stop by definition (see the type): the plan
+	// the user previewed is not the plan that would be written, and applying
+	// the surviving rows anyway is a silent partial edit. The lines are quoted
+	// rather than summarised — they name the key and the rule, and they are
+	// single lines by construction, so they survive being listed here.
+	if len(p.Refusals) > 0 {
+		return "", "", fmt.Errorf("refusing to write the compaction setup plan to %s: the planner refused %d write(s):\n  %s\nNothing was written.", dest, len(p.Refusals), strings.Join(p.Refusals, "\n  "))
+	}
+
+	// --- 3. nothing to do ----------------------------------------------------
+	// Reported as a refusal rather than a success because a caller that treats
+	// "no error" as "a file changed" would print a lie, and because the state
+	// being refused is the one a first-time user has: creating config.json,
+	// creating ~/.config/late, or taking a .bak of a file that is about to be
+	// left alone are all writes this path must not perform.
+	if len(p.Changes) == 0 {
+		return "", "", fmt.Errorf("nothing to apply: the compaction setup plan has no changes for %s, so no file, directory or backup was created", dest)
+	}
+
+	// --- 4. a degraded config must never reach disk -------------------------
+	// This is the bug class the guard exists for: config.json was present but
+	// unusable, LoadConfig handed back late's defaults with Degraded set, and a
+	// save of THAT value writes defaults over the user's hand-edited file —
+	// deleting settings the planner never even saw. appconfig.saveGuard will
+	// refuse the same thing at the writer; refusing here is what keeps the plan
+	// from having already backed up, staged and chmod'ed before it finds out.
+	if cfg != nil && cfg.Degraded {
+		return "", "", fmt.Errorf("refusing to write the compaction setup plan to %s: the config in hand is degraded — late could not use the file on disk and is holding its own defaults — so saving it would clobber a hand-edited config.json with defaults. Fix or remove the offending file first. Nothing was written.", dest)
+	}
+
+	// --- 5. a destination that cannot keep the write -------------------------
+	// Asked of the destination, not of this run: inside a throwaway container
+	// the loaded path evaporates on exit while the workspace file in the same
+	// run is durable, so `useProject` genuinely changes the answer.
+	durability, persistent := syncDestinationFate(env, layer)
+	if !persistent {
+		// The whole host guidance — the copy-back asymmetry, the "run it on the
+		// host" fix, the workspace alternative — is the text `late config sync`
+		// already renders, from the same builder, with this command's own
+		// spelling plugged in. The trailing newline is sync's (it Fprint()s the
+		// refusal); an error carries its own terminator, so this one comes off.
+		refusal := notDurableRefusal(env, layer, durability, notDurableWording{
+			header:         fmt.Sprintf("refusing to write the compaction setup plan to the %s layer", layer),
+			hostCommand:    planSetupApplyHostCommand,
+			workspaceOptIn: planSetupWorkspaceOptIn,
+		})
+		return "", "", errors.New(strings.TrimSuffix(refusal, "\n"))
+	}
+
+	// --- EXTENSION POINT (N7): the write -------------------------------------
+	// Everything above said "no". Reaching here means a plan with changes is
+	// headed for a durable destination, and N7 lands in THIS order and no
+	// other:
+	//
+	//	(a) backupSyncDestination(dest) — a backup that cannot be made aborts
+	//	    before any write, exactly as `late config sync --apply` does;
+	//	(b) stage the plan onto a DEEP COPY of cfg (fresh map/slice/*bool per
+	//	    internal/tui/update.go:952-971), never onto cfg itself — the plan's
+	//	    caller keeps reading its own config until the write is a fact;
+	//	(c) appconfig.SaveConfigTo(staged, dest) — the one writer, so the file
+	//	    gets late's temp-file-then-rename and 0600 handling;
+	//	(d) commit the staged fields back onto cfg ONLY on success, and leave
+	//	    cfg untouched on any failure;
+	//	(e) return (dest, backupPath, nil) plus the scope footer, reusing
+	//	    config_sync.go's syncWhatDidNotChange through the same kind of
+	//	    factoring notDurableRefusal is (factor the text out, never copy it).
+	//
+	// Until then this is the honest answer, and it is an error rather than a
+	// nil so no caller can report a write that did not happen.
+	return "", "", fmt.Errorf("%w: %d change(s) were due for %s (%s layer). Nothing was written.",
+		errSetupPlanWriteNotImplemented, len(p.Changes), dest, layer)
 }
