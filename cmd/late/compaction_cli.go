@@ -23,8 +23,10 @@
 // restates: configMaskedValue, so a value cannot be masked in one surface and
 // unmasked in another; syncDestinationFate, so the envelope cannot claim a
 // write would persist where applySetupPlan refuses to write; and
-// configDurabilityWords, so the human `writes to:` line states the fate of a
-// destination in the same words `/config` uses. main.go owns
+// configDurabilityWords, joined only by durabilityPhrase, so the human
+// `writes to:` line states the fate of a destination in the same words `/config`
+// uses — and states each durability once, rather than naming it and then naming
+// it again inside the sentence that explains it. main.go owns
 // flag.CommandLine and the order of the dispatch branches, so it parses the
 // flags and hands the selection over — the five setup booleans plus which
 // diagnostics the same command line asked for; that is what makes the rules
@@ -1110,6 +1112,60 @@ func readCompactionDestination(path string) (*appconfig.Config, map[string]json.
 	return cfg, raw, nil
 }
 
+// durabilityNameSep is the separator configDurabilityWords puts between a
+// durability's NAME and the clause saying what a write under it does:
+// "durable — a write here survives to the next run". durabilityPhrase reads the
+// sentence apart at it, which is the only reason it is a constant: the rule
+// "that sentence opens with the durability's name, and the rest is the
+// consequence" is then stated once instead of being re-typed as punctuation
+// wherever a surface wants one half or the other.
+const durabilityNameSep = " — "
+
+// durabilityPhrase states one durability as "<name>: <what a write here does>" —
+// `durable: a write here survives to the next run` — out of words that already
+// exist, and it is the ONE place the two halves are joined:
+//
+//   - the name is configenv's own token, the same string the JSON
+//     `target.durability` carries and `late config where` prints, so
+//     "container-copy" still greps identically in the document and on the
+//     terminal;
+//   - the consequence is configDurabilityWords' — the sentence the `/config`
+//     overview prints — which is what makes the fate unmistakable rather than a
+//     word to guess at. The two answers that are not "yes/no" are the ones that
+//     need it: `container-copy` is where a write SUCCEEDS, reports success and
+//     is gone when the container exits, and `read-only` is where it cannot be
+//     written at all.
+//
+// Joining them here rather than printing the token and then the sentence in
+// parentheses is what stops the stutter: that sentence OPENS with the
+// durability's name, so token-plus-sentence read "durable (durable — …)" — the
+// same fact twice in one breath, on the one line the user reads before deciding
+// to write. The name slot is filled once, from configenv, and the consequence
+// keeps every word of its own.
+//
+// The slot is cut at the separator rather than by stripping the token, because
+// the slot holds the durability's NAME and that prose does not always spell it
+// the way the package does (`throwaway` where configenv says `container-copy`).
+// Cutting the slot works for either spelling, needs no hard-coded copy of another
+// file's wording, and can never quietly drop configenv's token from a line that
+// exists to carry it.
+//
+// Two answers come back whole, because this function may remove a duplication but
+// never the only explanation on offer: a durability with no token to print in
+// front of it (the "unknown" answers), and a sentence with no name slot to cut.
+func durabilityPhrase(durability configenv.Durability) string {
+	token := string(durability)
+	words := configDurabilityWords(durability)
+	if token == "" {
+		return words
+	}
+	_, consequence, cut := strings.Cut(words, durabilityNameSep)
+	if !cut || consequence == "" {
+		return words
+	}
+	return token + ": " + consequence
+}
+
 // compactionWritesToLine is the one line a human reads BEFORE deciding to write:
 // which file this plan would land in, what a write there would actually be
 // worth, and how far the settings would reach. Plan Step 12 specifies it as
@@ -1117,21 +1173,16 @@ func readCompactionDestination(path string) (*appconfig.Config, map[string]json.
 // rather than re-spelled here, because this is the surface a user trusts with a
 // decision and it must not invent vocabulary for it:
 //
-//   - the durability WORD is destinationDurability's — the same configenv string
-//     the JSON `target.durability` carries and `late config where` prints, so
-//     "container-copy" greps identically in the document and on the terminal;
-//   - the clause in parentheses is configDurabilityWords — the sentence the
-//     `/config` overview prints — which is what makes the consequence
-//     unmistakable rather than a word to guess at. That matters most for the two
-//     answers that are not "yes/no": `container-copy` is where a write SUCCEEDS,
-//     reports success, and is gone when the container exits, and `read-only` is
-//     where it cannot be written at all. Neither is guessable from a path, and
-//     the reader is one command away from `-compaction-setup-apply`. (For
-//     `durable` and `read-only` that sentence happens to open with the same word
-//     this line just printed. Printing it twice is the cheaper option: eliding it
-//     would mean a rule about how another file's sentence happens to start, and
-//     the day that sentence is re-worded the rule would silently drop
-//     configenv's word from the line that exists to carry it.)
+//   - durabilityPhrase carries the durability and what a write under it is
+//     worth, in the same two sources every other surface uses: configenv's own
+//     token, which the JSON `target.durability` carries too so one grep finds
+//     one fact, and configDurabilityWords' sentence, which is what makes the
+//     consequence unmistakable rather than a word to guess at. That matters most
+//     for the two answers that are not "yes/no": `container-copy` is where a
+//     write SUCCEEDS, reports success, and is gone when the container exits, and
+//     `read-only` is where it cannot be written at all. Neither is guessable from
+//     a path, and the reader is one command away from
+//     `-compaction-setup-apply`.
 //   - the scope tail is assessJSONScope, the wording the JSON `apply.scope`
 //     carries and the footer's subject: which file reaches which runs.
 //
@@ -1144,8 +1195,8 @@ func compactionWritesToLine(env configenv.Environment, layer, dest string) strin
 		return "writes to: nowhere — no config directory or workspace could be resolved, so this plan has no file to write"
 	}
 	durability := destinationDurability(env, layer)
-	return fmt.Sprintf("writes to: %s — %s (%s); %s",
-		dest, durability, configDurabilityWords(durability), assessJSONScope(layer))
+	return fmt.Sprintf("writes to: %s — %s; %s",
+		dest, durabilityPhrase(durability), assessJSONScope(layer))
 }
 
 // renderSetupPlanBlockWithDestination prints the whole block a human surface

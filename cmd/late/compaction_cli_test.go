@@ -2714,6 +2714,44 @@ func writesToLineOf(t *testing.T, out string) string {
 	return found[0]
 }
 
+// writesToClauseOf returns everything on the `writes to:` line AFTER the
+// destination path — the durability and its scope — and fails when the path is not
+// the prefix it should be. Counting a durability word in the WHOLE line counts the
+// path too, and a temp directory is named after the test that made it: a subtest
+// called "read-only" puts "read-only" in the path it is checking. The clause is
+// also the half whose wording this line exists to get right.
+func writesToClauseOf(t *testing.T, line, destPath string) string {
+	t.Helper()
+	prefix := "writes to: " + destPath + " — "
+	if !strings.HasPrefix(line, prefix) {
+		t.Fatalf("the line must open with `writes to: %s — `:\n%s", destPath, line)
+	}
+	return strings.TrimPrefix(line, prefix)
+}
+
+// durabilityConsequenceForTest returns what a write under `d` is worth, in
+// `/config`'s own words, cut out of the sentence `configDurabilityWords` returns
+// rather than typed into this file — so the assertion cannot pass against a
+// paraphrase someone added here.
+//
+// The consequence is the HALF after the sentence's name slot: that slot holds the
+// durability's name, which the `writes to:` line fills from configenv itself, and
+// printing both is the stutter this wording fixes. The cut is made at
+// durabilityNameSep, the constant the production line cuts at, and it FAILS LOUDLY
+// when the sentence has no such slot: a re-worded sentence would otherwise make
+// "the consequence is on the line" true of the whole sentence, and the whole
+// sentence is exactly what puts the durability name on the line twice.
+func durabilityConsequenceForTest(t *testing.T, d configenv.Durability) string {
+	t.Helper()
+	words := configDurabilityWords(d)
+	_, consequence, cut := strings.Cut(words, durabilityNameSep)
+	if !cut || consequence == "" {
+		t.Fatalf("configDurabilityWords(%q) = %q has no %q name slot to cut; this file's model of the sentence is stale",
+			d, words, durabilityNameSep)
+	}
+	return consequence
+}
+
 // writesToCase is one environment plus the durability a write to the destination
 // under test would ACTUALLY have — which is not always the durability the
 // environment reports for itself, and that difference is the reason the line
@@ -2802,14 +2840,21 @@ func TestCompactionWritesToLineNamesTheDestinationAndItsDurability(t *testing.T)
 					t.Errorf("the line must open with the destination it means (%s):\n%s", wantPath, line)
 				}
 				// configenv's OWN word for this layer — the same string the JSON
-				// `target.durability` carries, so one grep finds one fact.
-				if !strings.Contains(line, string(tc.want)) {
-					t.Errorf("the line must carry configenv's durability word %q:\n%s", tc.want, line)
+				// `target.durability` carries, so one grep finds one fact — and
+				// found exactly once in the half of the line that says it, because
+				// the line is a sentence and a durability named twice in it is a
+				// stutter, not emphasis.
+				clause := writesToClauseOf(t, line, wantPath)
+				if n := strings.Count(clause, string(tc.want)); n != 1 {
+					t.Errorf("the line must carry configenv's durability word %q exactly once, found %d:\n%s", tc.want, n, line)
 				}
 				// The consequence, in the words `/config` uses for it — not a
-				// compaction-side restatement of them.
-				if words := configDurabilityWords(tc.want); !strings.Contains(line, words) {
-					t.Errorf("the line must carry /config's own sentence %q for %s:\n%s", words, tc.want, line)
+				// compaction-side restatement of them. `/config`'s sentence opens
+				// with the durability's name, which the line has already printed
+				// from configenv, so what must appear here is the sentence's
+				// consequence half (see durabilityConsequenceForTest).
+				if got := durabilityConsequenceForTest(t, tc.want); !strings.Contains(line, got) {
+					t.Errorf("the line must carry /config's own consequence %q for %s:\n%s", got, tc.want, line)
 				}
 				// The scope, which is the footer's subject: whose settings change.
 				if !strings.Contains(line, scope) {
@@ -2919,6 +2964,61 @@ func TestCompactionWritesToLineSpellsOutWhatAWriteIsWorth(t *testing.T) {
 					t.Errorf("the %s line must not say %q:\n%s", tc.durability, notWant, line)
 				}
 			}
+			f.assertNothingTouchedDisk(t)
+		})
+	}
+}
+
+// TestCompactionWritesToLineNamesEachDurabilityOnce is the stutter fix, pinned one
+// case per durability configenv can report. `/config`'s sentence about a
+// durability OPENS with the durability's name, so printing the machine word and
+// then that whole sentence put the same fact on the line twice — "durable
+// (durable — a write here survives to the next run)" — which reads as a bug rather
+// than as emphasis on the one line the user reads before deciding to write. Now
+// each durability is named exactly once: configenv's token, then `/config`'s
+// consequence for it. The consequence is asserted whole rather than summarised,
+// because the container copy's is the sentence that must never be trimmed to make
+// a line fit — a write there succeeds, reports success, and is lost.
+func TestCompactionWritesToLineNamesEachDurabilityOnce(t *testing.T) {
+	for _, durability := range []configenv.Durability{
+		configenv.DurableHome,
+		configenv.ReadOnlyMount,
+		configenv.EphemeralCopy,
+	} {
+		t.Run(string(durability), func(t *testing.T) {
+			f := newPlanWriteFixture(t, setupApplyOriginal)
+			env := f.environment(durability, true)
+
+			var out, errOut bytes.Buffer
+			if code := runCompactionAssess(&out, &errOut, env, setupApplyAssessment(), shadowResolved(), false, false); code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+			}
+			line := writesToLineOf(t, out.String())
+
+			// Exactly once: no more, which was the stutter, and no less, because
+			// this is the word a user greps for and the word the JSON
+			// `target.durability` carries for the same destination. Counted on the
+			// clause, not the whole line — this subtest is NAMED after the
+			// durability, and its temp path therefore contains the word.
+			clause := writesToClauseOf(t, line, f.configPath)
+			if n := strings.Count(clause, string(durability)); n != 1 {
+				t.Errorf("%s must appear exactly once on the line, found %d:\n%s", durability, n, line)
+			}
+
+			// The consequence, still configenv's own words, still hanging off the
+			// token it explains. This also pins out the old shape: a sentence put
+			// back in parentheses would put the name slot next to the token again.
+			want := string(durability) + ": " + durabilityConsequenceForTest(t, durability)
+			if !strings.Contains(clause, want) {
+				t.Errorf("the line must read %q — configenv's word, then /config's consequence for it:\n%s", want, line)
+			}
+
+			// One line, undecorated: the fix re-worded the line rather than
+			// splitting it or bracketing half of it.
+			if strings.ContainsAny(line, "()") {
+				t.Errorf("the %s line must not keep the old parenthetical shape:\n%s", durability, line)
+			}
+
 			f.assertNothingTouchedDisk(t)
 		})
 	}
