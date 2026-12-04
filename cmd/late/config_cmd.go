@@ -101,6 +101,11 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 		// terminal on both ends opens config_menu.go, which is the one surface
 		// that asks the user what to look at.
 		//
+		// It opens at the CHOOSER with no knobs of its own: this invocation
+		// parsed no -compaction-* flag and asked no backend question, so the
+		// Compaction step must derive its knobs from the destination rather than
+		// invent an override nobody typed (config_menu.go's nil state).
+		//
 		// Without a terminal NOTHING changes for a caller: the where report and
 		// the verb list, on stdout, exit 0. A script that runs `late config` to
 		// ask which file is in force must keep getting that answer, and must
@@ -108,7 +113,7 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 		// for humans, not a replacement for the text this path has always
 		// printed. The verbs below stay callable either way.
 		if interactiveTerminalAvailable() {
-			return runConfigMenu(out, errOut, configenv.Detect())
+			return runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil)
 		}
 		writeConfigWhere(out, configenv.Detect())
 		fmt.Fprintln(out)

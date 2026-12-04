@@ -9,11 +9,14 @@ package main
 //
 // A real pty is deliberately not involved: the terminal question is asked
 // through the single shared seam (interactiveTerminalAvailable), so both states
-// are reachable from `go test`, which always has pipes on both ends. For the
-// same reason `runConfigMenu` is never called here — it would only refuse. The
-// steps' I/O is reached the way Bubble Tea reaches it: take the tea.Cmd a key
-// returns, INVOKE it, and feed the message it produces back through Update.
-// Nothing in a step happens otherwise.
+// are reachable from `go test`, which always has pipes on both ends. Only the
+// FALSE state is ever fed to runConfigMenu — pinning it true would start a real
+// Bubble Tea program against two pipes — and the interactive entry point that
+// needs a terminal is tested from the caller's side through the
+// configMenuLauncher seam (compaction_cli_test.go), where the recorded call IS
+// the assertion. The steps' I/O is reached the way Bubble Tea reaches it: take
+// the tea.Cmd a key returns, INVOKE it, and feed the message it produces back
+// through Update. Nothing in a step happens otherwise.
 
 import (
 	"bytes"
@@ -23,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -329,8 +333,12 @@ func TestConfigMenuTTYGuardAndRouting(t *testing.T) {
 	forceInteractiveTerminal(t, false)
 
 	// --- the guard: refuse, name the verbs, touch nothing ------------------
+	// The chooser entry — `late config` with no verb — is the nil-knobs entry:
+	// this invocation parsed no -compaction-* flag, so the menu must derive its
+	// own rather than carry an override. TestConfigMenuCompactionUsesTheKnobsItWasGiven
+	// pins what each state does to a plan.
 	var out, errOut bytes.Buffer
-	code := runConfigMenu(&out, &errOut, configenv.Detect())
+	code := runConfigMenu(&out, &errOut, configenv.Detect(), configStepMenu, nil)
 	if code == 0 {
 		t.Fatalf("runConfigMenu returned 0 with no terminal; a menu that cannot ask must not claim to have run")
 	}
@@ -1020,6 +1028,142 @@ func TestConfigMenuCompactionApply(t *testing.T) {
 		}
 		f.assertNothingTouchedDisk(t)
 	})
+}
+
+// openCompactionStepDirectly is the OTHER way into the step: `-compaction-setup`
+// opens the menu AT Compaction instead of entering it from the chooser, so its
+// first read has to come from Init (no keystroke starts it). It also pins the
+// two things a direct open owes the user: the busy state that the enter key
+// would have set, and a cursor already on the Compaction row so esc back to the
+// chooser lands where they came from.
+func openCompactionStepDirectly(t *testing.T, env configenv.Environment, knobs *resolvedCompactionKnobs) configMenuModel {
+	t.Helper()
+	m := newConfigMenuModel(env, configStepCompaction, knobs)
+	if m.step != configStepCompaction {
+		t.Fatalf("opened at step %d, want configStepCompaction", m.step)
+	}
+	if m.cursor != configMenuRow(configStepCompaction) {
+		t.Errorf("cursor = %d, want the Compaction row %d: esc must return the user to the step they came from", m.cursor, configMenuRow(configStepCompaction))
+	}
+	if !m.busy {
+		t.Error("a step opened directly must be busy while its first read runs, or y could apply a plan that is still on its way")
+	}
+	cmd := m.Init()
+	if cmd == nil {
+		t.Fatal("Init returned no command: a step opened without enter would show \"nothing captured yet\" as its first screen")
+	}
+	return sendMenu(t, m, runMenuCmd(t, cmd))
+}
+
+// planChangeKeys is which keys a plan would write — read from the plan struct
+// rather than from the rendered table, because these assertions are about WHICH
+// rows exist, not about how many spaces sit between two cells.
+func planChangeKeys(p setupPlan) []string {
+	keys := make([]string, 0, len(p.Changes))
+	for _, change := range p.Changes {
+		keys = append(keys, change.Key)
+	}
+	return keys
+}
+
+// TestConfigMenuCompactionUsesTheKnobsItWasGiven is the seam's whole promise seen
+// from inside the menu, in both states:
+//
+//   - handed a snapshot (what -compaction-setup passes): the step plans from it
+//     VERBATIM. A `-compaction-mode enabled` run therefore sees no mode row —
+//     the mode it is already running is the recommended one — and sees the two
+//     advisories only that run can have: the flag override and the backend
+//     failure. Both come from fields resolveCompactionKnobsFrom leaves nil, so
+//     this cannot pass by re-deriving.
+//   - handed nothing (what `late config` passes): the step derives the knobs
+//     from the destination and invents NEITHER advisory. A chooser session that
+//     printed "flag -compaction-mode was passed on the command line" would be
+//     describing a command line that never existed.
+func TestConfigMenuCompactionUsesTheKnobsItWasGiven(t *testing.T) {
+	t.Run("handed the run's snapshot, used verbatim", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal) // the file says mode: shadow
+		env := f.durableHost()
+		stubCompactionAssess(t, setupApplyAssessment(), nil) // …which recommends: enabled
+
+		// The snapshot main.go builds for `late -compaction-setup
+		// -compaction-mode enabled` in an environment that cannot score: the
+		// destination is shadow, this run is enabled, and the two fields a
+		// plain menu cannot know are both set.
+		knobs := shadowResolved()
+		knobs.mode = appconfig.CompactionModeEnabled
+		knobs.flagOverrides = []string{"compaction-mode"}
+		knobs.backendErr = errors.New("no logprob server reachable at JEV_GATEWAY_URL")
+
+		ran := openCompactionStepDirectly(t, env, &knobs)
+		body := ran.body
+		for _, want := range []string{
+			"advisory: flag -compaction-mode was passed on the command line",
+			"advisory: the compaction backend is unusable (no logprob server reachable at JEV_GATEWAY_URL)",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("the plan printed by a run that DID pass the flag and DID fail the backend is missing %q:\n%s", want, body)
+			}
+		}
+		// And the plan itself moved with the snapshot: resolved mode already
+		// enabled means there is no mode change to write.
+		keys := planChangeKeys(ran.plan)
+		if slices.Contains(keys, planKeyMode) {
+			t.Errorf("the plan would write %s even though the knobs it was handed already say %q: keys %v", planKeyMode, appconfig.CompactionModeEnabled, keys)
+		}
+		if !slices.Contains(keys, planKeyThreshold) {
+			t.Errorf("the plan wrote no %s row at all, so this case proved nothing about the snapshot being used: keys %v", planKeyThreshold, keys)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+
+	t.Run("handed nothing, derived from the destination", func(t *testing.T) {
+		f := newPlanWriteFixture(t, setupApplyOriginal)
+		env := f.durableHost()
+		stubCompactionAssess(t, setupApplyAssessment(), nil)
+
+		ran := openCompactionStepDirectly(t, env, nil)
+		body := ran.body
+		for _, forbidden := range []string{
+			"was passed on the command line",
+			"the compaction backend is unusable",
+		} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("a plain `late config` session invented an advisory about %q it never observed:\n%s", forbidden, body)
+			}
+		}
+		// The derived knobs are the DESTINATION's: mode shadow resolves from the
+		// file, the assessment recommends enabled, so the mode row is back — and
+		// it is there because the step read this config, not a nil one.
+		keys := planChangeKeys(ran.plan)
+		if !slices.Contains(keys, planKeyMode) {
+			t.Errorf("the derived plan has no %s row, though the destination says %q and the assessment recommends %q: keys %v",
+				planKeyMode, appconfig.CompactionModeShadow, appconfig.CompactionModeEnabled, keys)
+		}
+		if !strings.Contains(body, "changes: "+compactionChangesFromLabel+" -> "+string(configenv.LayerUser)+" ("+f.configPath+")") {
+			t.Errorf("the derived plan must still name the destination it read:\n%s", body)
+		}
+		f.assertNothingTouchedDisk(t)
+	})
+}
+
+// TestConfigMenuPlainEntryPassesNoKnobs pins the wiring the test above cannot
+// reach from inside: `late config` with no verb — the only invocation of
+// runConfigMenu besides the -compaction-setup launcher — opens the CHOOSER with
+// nil knobs. It reads config_cmd.go's one call the way
+// compaction_cli_test.go reads main.go's dispatch, because "a plain menu session
+// invents no flag override" is a fact about what that call site passes.
+func TestConfigMenuPlainEntryPassesNoKnobs(t *testing.T) {
+	raw, err := os.ReadFile("config_cmd.go")
+	if err != nil {
+		t.Fatalf("read config_cmd.go: %v", err)
+	}
+	src := string(raw)
+	if n := strings.Count(src, "runConfigMenu("); n != 1 {
+		t.Fatalf("config_cmd.go must call runConfigMenu exactly once (found %d)", n)
+	}
+	if n := strings.Count(src, "runConfigMenu(out, errOut, configenv.Detect(), configStepMenu, nil)"); n != 1 {
+		t.Errorf("config_cmd.go must open the chooser with nil knobs — runConfigMenu(out, errOut, …, configStepMenu, nil) — so a plain session derives its own (found %d)", n)
+	}
 }
 
 // TestResolveCompactionKnobsFromMatchesMain is the drift guard that justifies

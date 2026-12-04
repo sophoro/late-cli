@@ -969,7 +969,7 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 // branch in main(): that an invalid combination is answered WITHOUT reading the
 // shadow log, and that a valid one reads it exactly once.
 //
-// Two seams make that testable:
+// Three seams make that testable:
 //
 //   - compactionAssess is a package var holding the single call site of
 //     compaction.Assess, swappable for a counting wrapper
@@ -983,6 +983,11 @@ func runCompactionSetupApply(out, errOut io.Writer, env configenv.Environment, r
 //     same question about the same two file descriptors, and two definitions is
 //     two answers — the drift between them would be invisible to any test that
 //     overrode only one.
+//   - configMenuLauncher (config_menu.go) is the only thing that starts an
+//     interactive program, so "`-compaction-setup` opens the menu at the
+//     Compaction step, with the knobs THIS run resolved" is asserted against a
+//     recorded call rather than against a pty `go test` cannot give it. The
+//     fallback branch is asserted from the other side: no launcher call at all.
 
 // compactionAssess is compaction.Assess itself, held in a variable so the
 // "one assessment per run" claim is countable rather than argued. Nothing here
@@ -995,31 +1000,45 @@ var compactionAssess = compaction.Assess
 
 // runCompactionSetup is `-compaction-setup`.
 //
-// THE INTERACTIVE MENU DOES NOT EXIST YET — steps N14-N17 build it — so this
-// function's whole job is to be true in the meantime. It never claims to have
-// offered a menu, never reads an answer and never pretends a choice was made:
-// it says plainly that the menu needs a terminal (or, with one, that the menu is
-// not wired up yet), and then it prints the read-only assess report, because
-// that is the part of -compaction-setup that CAN be delivered today and it is
-// the part the menu would open with. The two commands that really do write are
-// named, so a reader who wants the effect is not left hunting for it.
+// WITH A TERMINAL it IS the menu: the run hands the whole thing to
+// configMenuLauncher, opening config_menu.go at the Compaction step, and returns
+// that program's exit code — the menu is the run, so its verdict is the run's.
+// Two things travel with the call, and the second is the reason the seam takes
+// knobs at all:
 //
-// It writes nothing to disk: the fallback is runCompactionAssess, which reads
-// the destination by hand and has no write path at all. The exit code is that
-// report's — 0 whenever the report was produced, 1 only when the destination
-// could not be read or the output could not be written — because the report is
-// what this run actually did, and a run that could not read the file it came to
-// describe is not a success just because the menu was missing anyway.
+//   - which step to open, so `-compaction-setup` lands on Compaction instead of
+//     making the user find it in a five-row chooser;
+//   - the knobs THIS run resolved, verbatim: main.go layered the
+//     -compaction-* flag overrides and the backend error on top of
+//     resolveCompactionKnobsFrom before calling the dispatch, and the plan the
+//     menu shows must describe THAT command line. Passed by value from here they
+//     would still be a copy of the right snapshot; passed as nil they would be
+//     re-derived from config.json alone, which would print "compaction-mode ->
+//     enabled" while hiding that a -compaction-mode flag on this same command
+//     line overrides it again next run. A menu that invents or drops an advisory
+//     is a menu that disagrees with the report printed beside it.
+//
+// WITHOUT ONE nothing is asked and NOTHING is written, and the run says so
+// before printing the part of -compaction-setup it can honestly deliver: the
+// read-only assess report, with the two commands that really do write named so a
+// reader who wants the effect is not left hunting. That fallback is
+// runCompactionAssess, which reads the destination by hand and has no write path
+// at all, and its exit code is this one's — 0 whenever the report was produced,
+// 1 only when the destination could not be read or the output could not be
+// written — because the report is what the run actually did.
+//
+// The dispatch has already computed the one assessment by the time this runs;
+// with a terminal it is not printed here (the menu renders its own report inside
+// its own frame, and re-reads on `r`, because a clipped 24-line window and a
+// stdout report are different products and only the menu knows which it drew).
 func runCompactionSetup(out, errOut io.Writer, env configenv.Environment, resolved resolvedCompactionKnobs, a compaction.Assessment) int {
 	if interactiveTerminalAvailable() {
-		fmt.Fprintln(out, "COMPACTION SETUP")
-		fmt.Fprintln(out, "the interactive compaction setup menu is not wired up yet, so this run asks no questions and writes nothing.")
-		fmt.Fprintln(out, "the two setup commands that work today are -compaction-assess (the read-only report, printed below) and -compaction-setup-apply (the plan, written).")
-	} else {
-		fmt.Fprintln(out, "COMPACTION SETUP")
-		fmt.Fprintln(out, "the interactive compaction setup menu needs a terminal on stdin AND stdout, and this run does not have both, so it cannot ask what you want and writes nothing.")
-		fmt.Fprintln(out, "the read-only assessment follows; -compaction-setup-apply is the command that writes this plan today, and -compaction-assess prints it without the note above.")
+		return configMenuLauncher(out, errOut, env, configStepCompaction, &resolved)
 	}
+
+	fmt.Fprintln(out, "COMPACTION SETUP")
+	fmt.Fprintln(out, "the interactive compaction setup menu needs a terminal on stdin AND stdout, and this run does not have both, so it cannot ask what you want and writes nothing.")
+	fmt.Fprintln(out, "the read-only assessment follows; -compaction-setup-apply is the command that writes this plan today, and -compaction-assess prints it without the note above.")
 	fmt.Fprintln(out)
 	return runCompactionAssess(out, errOut, env, a, resolved, false)
 }

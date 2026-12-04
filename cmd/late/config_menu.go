@@ -54,15 +54,24 @@
 //     refusal's whole content is the fix the user has to read, and Compaction
 //     prints the assess report and the plan through the very renderers
 //     -compaction-assess uses.
-//   - The Compaction step plans with resolveCompactionKnobsFrom
-//     (compaction_plan.go), the same resolver call main.go makes, so the menu
-//     cannot plan against different knobs than the runtime honoured.
+//   - The Compaction step plans from the AUTHORITATIVE knobs it was handed. A
+//     caller that resolved the real command line passes that snapshot in, and
+//     `late config` — which parsed no compaction flag and asked no backend
+//     question — passes nil, meaning "derive them from the destination with
+//     resolveCompactionKnobsFrom", the same resolver call main.go makes. Either
+//     way there is exactly one place that turns a config into knobs, the menu
+//     never re-types a default, and it never invents a flag override or a
+//     backend failure that this run did not actually see.
 //   - A write that has to be refused is SHOWN as a refusal, not hidden behind a
 //     disabled key: applySetupPlan already refuses a destination that cannot
 //     persist, and its sentence is what reaches the screen.
 //
-// WHAT IS STILL NOT HERE: opening this menu from -compaction-setup, which is
-// N17.
+// TWO WAYS IN, ONE SURFACE: `late config` with no verb opens the chooser, and
+// `late -compaction-setup` (runCompactionSetup in compaction_cli.go) opens the
+// SAME program straight at the Compaction step, through the configMenuLauncher
+// seam below. That is the whole point of the file: there is one interactive
+// surface in config land, so there is one set of keys that writes, one way to
+// render a plan row, and one answer to "did this run ask me first?".
 //
 // THE TERMINAL, defined once: interactiveTerminalAvailable below is the only
 // "is there a terminal" in this package — compaction_cli.go's setup flow uses
@@ -241,11 +250,67 @@ type configMenuModel struct {
 	// but a screen that offered "[y] apply" over a report with no rows would
 	// imply there was something to write.
 	assessErr error
+
+	// knobs is the authoritative compaction knob snapshot for the Compaction
+	// step, or nil. Non-nil means "these are the knobs THIS run resolved" —
+	// -compaction-setup hands over main.go's snapshot, whose flagOverrides and
+	// backendErr describe the command line and the environment the user really
+	// has, so the plan's advisories are about that run and not about a config
+	// file read in isolation. nil means "this session resolved no flags", which
+	// is `late config`'s state, and the step derives them from the destination
+	// with resolveCompactionKnobsFrom. It is session-wide rather than step
+	// state — leaveStep does NOT clear it, because esc does not un-type a flag.
+	knobs *resolvedCompactionKnobs
+
+	// initCmd is the command Init hands to Bubble Tea, and it is set in exactly
+	// one place (newConfigMenuModel) together with the busy state it belongs to.
+	// A model built by hand — every step test here — has none, and a chooser
+	// session has none either: the menu has nothing to read until the user asks.
+	initCmd tea.Cmd
 }
 
-// Init does nothing: the menu has no command to run at startup, no spinner and
-// no async probe. Every step's work starts when the user enters that step.
-func (m configMenuModel) Init() tea.Cmd { return nil }
+// Init hands back the command the menu was OPENED with, and nothing otherwise.
+// A chooser session has nothing to read at startup, and a step entered from the
+// chooser gets its command from the enter key; but a session OPENED at a step —
+// which is what `late -compaction-setup` does — has no keystroke to hang its
+// first read off, so its command has to come from Init or the user's first
+// screen would be "nothing captured yet". newConfigMenuModel builds the command
+// and the busy state together and stores the command here, because Init returns
+// only a Cmd: the busy flag has to be on the model already, or the step would
+// accept `y` while its plan is still on its way.
+func (m configMenuModel) Init() tea.Cmd { return m.initCmd }
+
+// newConfigMenuModel is the menu's entry state, assembled in one place so the
+// two ways in cannot drift on where the cursor sits or whether the first read
+// starts.
+//
+// `start` is the step to open; configStepMenu is the chooser, whose cursor sits
+// on the first selectable row as always. Any other step is opened directly: the
+// cursor moves onto ITS row, so esc back to the chooser lands the user where
+// they came from instead of at the top of the list, and the step's own read
+// starts immediately. `knobs` is stored verbatim — nil means the step derives
+// them from the destination (see the field's doc).
+//
+// An unknown `start` is not special-cased here: View already renders "unknown
+// step N" honestly, and the cursor stays on the first row so the user is never
+// stranded on a screen with no way back.
+func newConfigMenuModel(env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) configMenuModel {
+	m := configMenuModel{env: env, step: start, knobs: knobs}
+	if start == configStepMenu {
+		return m
+	}
+	if row := configMenuRow(start); row >= 0 {
+		m.cursor = row
+	}
+	// beginRun, not stepCmd: it is the only place busy becomes true, and a step
+	// opened directly must be as busy as a step entered with enter.
+	opened, cmd := m.beginRun(false)
+	if model, ok := opened.(configMenuModel); ok {
+		model.initCmd = cmd
+		return model
+	}
+	return m
+}
 
 // Update handles the keys the menu documents, the three messages its commands
 // deliver, and nothing else. Ignoring is load-bearing: a key that fell through
@@ -598,18 +663,33 @@ func (m configMenuModel) captureCmd(step configMenuStep, apply bool) (tea.Cmd, s
 // config.json when the file is missing, and opening a menu must not materialise
 // the file it came to look at.
 //
-// The knobs come from resolveCompactionKnobsFrom applied to THAT destination
-// config, with flagOverrides and backendErr left nil: this path resolved no
-// flags (the menu is not a command line) and asks no backend question, so the
-// plan carries no advisory about either. That is the honest state of a menu run,
-// and it is the same function main.go uses, which is what keeps the two plans
-// from disagreeing about the same config.json.
+// THE KNOBS come from whoever called the menu, and both states are honest:
+//
+//   - m.knobs non-nil (set by runConfigMenu from the caller's snapshot, which is
+//     how -compaction-setup arrives): used VERBATIM. That snapshot carries
+//     flagOverrides and backendErr, i.e. the knobs this command line took out of
+//     config.json's hands and whether this environment can score at all — the
+//     two facts a file read in isolation cannot know. The plan's advisories then
+//     describe the run the user is actually in, which is the difference between
+//     "compaction-mode -> enabled" and that row plus the sentence saying a
+//     -compaction-mode flag would override it again next run.
+//   - m.knobs nil (`late config` — no compaction flag was ever parsed, no
+//     backend question asked): resolveCompactionKnobsFrom applied to THAT
+//     destination config, so the menu plans against the same values the runtime
+//     would honour for the same file and invents no advisory of either kind.
 func (m configMenuModel) compactionAssessCmd() (tea.Cmd, string, bool) {
 	env := m.env
+	knobs := m.knobs
 	return func() tea.Msg {
 		dest := env.LoadedPath
 		cfg, raw, loadErr := readCompactionDestination(dest)
-		resolved := resolveCompactionKnobsFrom(cfg)
+
+		resolved := resolvedCompactionKnobs{}
+		if knobs != nil {
+			resolved = *knobs
+		} else {
+			resolved = resolveCompactionKnobsFrom(cfg)
+		}
 
 		// ONE assessment, on the knobs this config resolves to, with the
 		// engine's own defaults for the two fit inputs (NaN/0 = "unset"),
@@ -1079,7 +1159,16 @@ const (
 	configMenuNoTTYVerbs = "use the non-interactive verbs instead: late config where | late config path | late config layers | late config show [key ...] | late config diff | late config sync | late config edit (all of them: late config help)"
 )
 
-// runConfigMenu is `late config` with no verb.
+// runConfigMenu runs the menu. It has TWO callers and they differ only in where
+// they open and who owns the knobs:
+//
+//   - `late config` with no verb (config_cmd.go): start configStepMenu and knobs
+//     nil — the chooser, planning from the destination file because this run
+//     parsed no compaction flag.
+//   - `late -compaction-setup` (runCompactionSetup in compaction_cli.go, via the
+//     configMenuLauncher seam): start configStepCompaction and the knobs main.go
+//     resolved, so the step the user lands on is the one that flag is about and
+//     its advisories are about that command line.
 //
 // It REFUSES without a terminal: prints the two lines above and returns 1
 // without starting a Bubble Tea program, without loading a config and without
@@ -1087,25 +1176,38 @@ const (
 // a CI job must fail fast and leave the machine alone. (Note the asymmetry with
 // `late config` in main.go: with no terminal that path still prints the where
 // report and the verb list, because scripts read that output and the menu is an
-// extra, not a replacement for it.)
+// extra, not a replacement for it. -compaction-setup has its own honest fallback
+// for the same state, and it is a report rather than a refusal.)
 //
 // With a terminal it runs in the MAIN buffer (no alt screen), so the overview
 // and the key table the user was reading stay in scrollback after the menu
 // exits, and one closing line records that the run happened. The exit code is 0
 // whenever the program ran to completion and 1 when it died, because a menu
 // that stopped on an internal error is not a run that answered anything.
-func runConfigMenu(out, errOut io.Writer, env configenv.Environment) int {
+func runConfigMenu(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
 	if !interactiveTerminalAvailable() {
 		fmt.Fprintln(errOut, configMenuNoTTYLine)
 		fmt.Fprintln(errOut, configMenuNoTTYVerbs)
 		return 1
 	}
 
-	model := configMenuModel{env: env, step: configStepMenu}
+	model := newConfigMenuModel(env, start, knobs)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintf(errOut, "Error: the config menu stopped before it was done: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(out, "late config menu closed")
 	return 0
+}
+
+// configMenuLauncher is the ONE way anything other than `late config` reaches
+// the interactive menu, and it is a package var so a test can watch the call
+// instead of needing a pty: under `go test` both stdio ends are pipes, so
+// runConfigMenu would only ever take its refusal branch, and "the
+// -compaction-setup flag opens the menu AT the Compaction step WITH these knobs"
+// is a claim about a call and its arguments. Nothing but runCompactionSetup
+// calls it, and nothing else may start a Bubble Tea program: one launcher is
+// what keeps a second interactive surface from appearing in config land.
+var configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
+	return runConfigMenu(out, errOut, env, start, knobs)
 }

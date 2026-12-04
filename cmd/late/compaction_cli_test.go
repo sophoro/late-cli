@@ -1728,6 +1728,38 @@ func forceCompactionSetupTTY(t *testing.T, tty bool) {
 	forceInteractiveTerminal(t, tty)
 }
 
+// menuLaunch is one recorded call of the configMenuLauncher seam: everything the
+// caller handed the menu, so "which step" and "which knobs" are asserted facts
+// rather than guesses.
+type menuLaunch struct {
+	out   io.Writer
+	errIO io.Writer
+	env   configenv.Environment
+	start configMenuStep
+	knobs *resolvedCompactionKnobs
+}
+
+// menuLauncherStub is a recorder with a fixed exit code.
+type menuLauncherStub struct{ calls []menuLaunch }
+
+// stubConfigMenuLauncher swaps the ONE interactive-program seam (config_menu.go)
+// for a recorder and restores it afterwards. Nothing here starts a program:
+// under `go test` both stdio ends are pipes, so the real launcher could not draw
+// even with the terminal probe pinned true, and what the setup route owes is the
+// CALL — the step it opens and the knobs it passes — while what the menu does
+// once it is running is config_menu_test.go's business.
+func stubConfigMenuLauncher(t *testing.T, code int) *menuLauncherStub {
+	t.Helper()
+	stub := &menuLauncherStub{}
+	original := configMenuLauncher
+	configMenuLauncher = func(out, errOut io.Writer, env configenv.Environment, start configMenuStep, knobs *resolvedCompactionKnobs) int {
+		stub.calls = append(stub.calls, menuLaunch{out: out, errIO: errOut, env: env, start: start, knobs: knobs})
+		return code
+	}
+	t.Cleanup(func() { configMenuLauncher = original })
+	return stub
+}
+
 // setupProblemLines returns the "Error: " lines a usage refusal printed.
 func setupProblemLines(t *testing.T, stderr string) []string {
 	t.Helper()
@@ -1913,30 +1945,38 @@ func TestRunCompactionSetupCLIRoutesTheThreeModes(t *testing.T) {
 		f.assertNothingTouchedDisk(t)
 	})
 
-	t.Run("setup with a terminal does not claim a menu that does not exist", func(t *testing.T) {
+	t.Run("setup with a terminal runs the menu and prints no report itself", func(t *testing.T) {
 		stub(t)
 		forceCompactionSetupTTY(t, true)
+		// The real launcher would start a Bubble Tea program against two pipes.
+		// Recorded instead, because with a terminal the menu IS the run: what
+		// this function owes is the call and nothing on stdout.
+		launcher := stubConfigMenuLauncher(t, 0)
 		f := newPlanWriteFixture(t, setupApplyOriginal)
 		env := f.durableHost()
 		var out, errOut bytes.Buffer
 
 		code := runCompactionSetupCLI(&out, &errOut, env, compactionSetupFlags{setup: true}, shadowResolved(), math.NaN(), 0)
 		if code != 0 {
-			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+			t.Fatalf("exit code = %d, want 0 (the menu ran and quit cleanly)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+		}
+		if len(launcher.calls) != 1 {
+			t.Fatalf("configMenuLauncher called %d time(s), want exactly 1", len(launcher.calls))
 		}
 		stdout := out.String()
-		// A terminal is not a menu. Until steps N14-N17 land, the honest
-		// sentence is the one that says the menu is not wired up yet.
-		if !strings.Contains(stdout, "not wired up yet") {
-			t.Errorf("with a terminal the run must say the menu does not exist yet rather than implying it ran, got:\n%s", stdout)
+		// ONE interactive surface means one report on screen. The menu draws its
+		// own, clipped to its frame, so a second copy printed to stdout behind it
+		// would be the same measurement twice with nobody to tell them apart.
+		if stdout != "" {
+			t.Errorf("with a terminal the menu owns the screen; setup printed:\n%s", stdout)
+		}
+		if errOut.String() != "" {
+			t.Errorf("stderr = %q, want nothing", errOut.String())
 		}
 		for _, forbidden := range []string{"wrote ", "backup:", "confirmed"} {
 			if strings.Contains(stdout, forbidden) {
 				t.Errorf("setup must claim no write and no confirmation (%q):\n%s", forbidden, stdout)
 			}
-		}
-		if !strings.Contains(stdout, "COMPACTION ASSESSMENT") {
-			t.Errorf("the assess report must still be printed, got:\n%s", stdout)
 		}
 		f.assertNothingTouchedDisk(t)
 	})
@@ -1960,6 +2000,153 @@ func TestRunCompactionSetupCLIRoutesTheThreeModes(t *testing.T) {
 		}
 		f.assertNothingTouchedDisk(t)
 	})
+}
+
+// --- N17: `-compaction-setup` opens the interactive menu -------------------
+//
+// With a terminal the menu IS the run, so what this function owes is the CALL it
+// makes: the Compaction step, the knobs THIS run resolved, the caller's own
+// writers, the menu's exit code — and nothing printed to stdout behind the
+// program, because a report printed there is the same measurement the menu is
+// about to draw, twice, with nothing to tell the two apart.
+// Without a terminal it owes the fallback it has always owed, and it must not
+// start a program nobody is in a position to answer.
+
+// setupKnobsFromAFlaggedRun is what main.go hands the dispatch when the command
+// line named a compaction knob and the environment cannot score: BOTH fields a
+// plain `late config` session leaves nil are set, which is what makes the
+// pass-through assertions below non-vacuous — a launcher that re-derived the
+// knobs from config.json alone could not produce either of them.
+func setupKnobsFromAFlaggedRun() resolvedCompactionKnobs {
+	knobs := shadowResolved()
+	knobs.flagOverrides = []string{"compaction-mode"}
+	knobs.backendErr = errors.New("no logprob server reachable at JEV_GATEWAY_URL")
+	return knobs
+}
+
+func TestRunCompactionSetupWithATerminalLaunchesTheMenuAtTheCompactionStep(t *testing.T) {
+	const menuExitCode = 3 // deliberately non-zero: a swallowed exit code must not pass
+	forceCompactionSetupTTY(t, true)
+	stubCompactionAssess(t, setupApplyAssessment(), nil)
+	launcher := stubConfigMenuLauncher(t, menuExitCode)
+
+	f := newPlanWriteFixture(t, setupApplyOriginal)
+	env := f.durableHost()
+	knobs := setupKnobsFromAFlaggedRun()
+
+	var out, errOut bytes.Buffer
+	code := runCompactionSetup(&out, &errOut, env, knobs, setupApplyAssessment())
+
+	// main() exits with what the dispatch returns, so the menu's verdict is the
+	// run's: a menu that died must not be reported as a setup that finished.
+	if code != menuExitCode {
+		t.Errorf("exit code = %d, want the launcher's %d", code, menuExitCode)
+	}
+	if len(launcher.calls) != 1 {
+		t.Fatalf("configMenuLauncher called %d time(s), want exactly 1", len(launcher.calls))
+	}
+	got := launcher.calls[0]
+
+	if got.start != configStepCompaction {
+		t.Errorf("the menu was opened at step %d, want configStepCompaction (%d)", got.start, configStepCompaction)
+	}
+	if !reflect.DeepEqual(got.env, env) {
+		t.Errorf("the menu was handed environment %+v, want the one this run resolved: %+v", got.env, env)
+	}
+	if got.out != io.Writer(&out) || got.errIO != io.Writer(&errOut) {
+		t.Error("the menu must draw on the writers this run was given, not on os.Stdout")
+	}
+
+	// THE PASS-THROUGH, which is the whole reason the seam carries knobs at all.
+	if got.knobs == nil {
+		t.Fatal("knobs = nil: the menu would re-derive them from the destination and drop this run's -compaction-mode override and backend failure")
+	}
+	if !reflect.DeepEqual(*got.knobs, knobs) {
+		t.Errorf("knobs given to the menu = %+v, want this run's snapshot verbatim: %+v", *got.knobs, knobs)
+	}
+	if !reflect.DeepEqual(got.knobs.flagOverrides, []string{"compaction-mode"}) {
+		t.Errorf("flagOverrides arrived as %#v, want the flag the command line actually passed", got.knobs.flagOverrides)
+	}
+	if got.knobs.backendErr == nil || !strings.Contains(got.knobs.backendErr.Error(), "JEV_GATEWAY_URL") {
+		t.Errorf("backendErr arrived as %v; the menu must report the backend this run really got", got.knobs.backendErr)
+	}
+
+	// One interactive surface: setup itself prints nothing once the menu runs.
+	if out.String() != "" {
+		t.Errorf("with a terminal the menu owns the screen, but setup printed:\n%s", out.String())
+	}
+	if errOut.String() != "" {
+		t.Errorf("stderr = %q, want nothing", errOut.String())
+	}
+	for _, marker := range []string{"COMPACTION ASSESSMENT", "SCORER HEALTH", "WOULD CHANGE"} {
+		if n := strings.Count(out.String(), marker); n != 0 {
+			t.Errorf("the assess report appeared %d time(s) in stdout (marker %q); the menu draws its own report, so printing it here would put it on screen twice", n, marker)
+		}
+	}
+	f.assertNothingTouchedDisk(t)
+}
+
+func TestRunCompactionSetupWithoutATerminalNeverLaunchesTheMenu(t *testing.T) {
+	forceCompactionSetupTTY(t, false)
+	counter := stubCompactionAssess(t, setupApplyAssessment(), nil)
+	// A non-zero code would make an accidental launch obvious in the exit code;
+	// the assertion below makes it obvious in the call log too.
+	launcher := stubConfigMenuLauncher(t, 9)
+
+	// An EMPTY fixture, so "gains no file" is the literal claim: the fallback
+	// reads its destination by hand, and a fresh install must stay as empty as
+	// it was found.
+	f := newPlanWriteFixture(t, "")
+	env := f.durableHost()
+	knobs := setupKnobsFromAFlaggedRun()
+
+	var out, errOut bytes.Buffer
+	code := runCompactionSetup(&out, &errOut, env, knobs, setupApplyAssessment())
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (the report is what this run did, and it produced it)\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
+	}
+	if len(launcher.calls) != 0 {
+		t.Fatalf("configMenuLauncher called %d time(s) with no terminal: a menu that cannot be answered must not be started", len(launcher.calls))
+	}
+	if errOut.String() != "" {
+		t.Errorf("stderr = %q, want nothing", errOut.String())
+	}
+	if counter.calls != 0 {
+		t.Errorf("the fallback re-read the shadow log %d time(s); the dispatch measured it once and handed the answer over", counter.calls)
+	}
+
+	stdout := out.String()
+	if !strings.Contains(stdout, "terminal") {
+		t.Errorf("the run must say plainly that the menu needs a terminal, got:\n%s", stdout)
+	}
+	for _, command := range []string{"-compaction-assess", "-compaction-setup-apply"} {
+		if !strings.Contains(stdout, command) {
+			t.Errorf("the note must name the command that does the work today (%s), got:\n%s", command, stdout)
+		}
+	}
+	// And the fallback is the full read-only report, printed ONCE: nothing about
+	// the menu being wired up now makes the honest report any less the point of
+	// a run that cannot be asked a question.
+	if !strings.HasPrefix(stdout, "COMPACTION SETUP\n") {
+		t.Errorf("the fallback must open with its own heading, got:\n%s", stdout)
+	}
+	for _, heading := range assessReportHeadings {
+		if n := strings.Count(stdout, heading+"\n"); n != 1 {
+			t.Errorf("report section %q appeared %d time(s), want exactly 1:\n%s", heading, n, stdout)
+		}
+	}
+	if n := strings.Count(stdout, "WOULD CHANGE"); n != 1 {
+		t.Errorf("the plan block appeared %d time(s), want 1:\n%s", n, stdout)
+	}
+	if !strings.Contains(stdout, "read-only: nothing was written") {
+		t.Errorf("the fallback must say it wrote nothing:\n%s", stdout)
+	}
+	for _, forbidden := range []string{"wrote ", "backup:", "confirmed"} {
+		if strings.Contains(stdout, forbidden) {
+			t.Errorf("the fallback must claim no write and no confirmation (%q):\n%s", forbidden, stdout)
+		}
+	}
+	f.assertNothingTouchedDisk(t)
 }
 
 // TestRunCompactionSetupCLIAssessesExactlyOnce is the single-measurement pin:
