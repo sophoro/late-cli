@@ -881,12 +881,22 @@ func compactionTaskWithStep(history []client.ChatMessage, activeTodo string) str
 	userText := ""
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].Role == "user" {
+			txt := history[i].Content.String()
+			if strings.HasPrefix(txt, evictionMarkerPrefix) {
+				continue
+			}
 			lastUserIdx = i
-			userText = history[i].Content.String()
+			userText = txt
 			break
 		}
 	}
 	if lastUserIdx < 0 {
+		if activeTodo != "" {
+			return formatTaskWithStep("", activeTodo)
+		}
+		if step := latestAssistantStep(history); step != "" {
+			return formatTaskWithStep("", step)
+		}
 		return compactionTaskFallback
 	}
 	if activeTodo != "" {

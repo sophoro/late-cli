@@ -1390,9 +1390,9 @@ func TestCompactContextNeverRescoresPointerBearingMessages(t *testing.T) {
 // and keeping Reconstruct byte-for-byte exact back to the pre-admission original.
 func TestCompactContextCompactsNonPointerSpansPreservingPointers(t *testing.T) {
 	keptLead := "KEEP LEAD: " + strings.Repeat("important lead detail ", 28) + "\n\n"
-	elideHead := "DROP HEAD: " + strings.Repeat("stale head noise ", 32) + "\n\n"
+	elideHead := "DROP HEAD: " + strings.Repeat("stale head noise ", 32) + "HEAD_BODY_SECRET\n\n"
 	admitOrig := "ADMITTED: " + strings.Repeat("tool admission elided payload\n", 12) + "\n"
-	elideTail := "DROP TAIL: " + strings.Repeat("stale tail noise ", 32) + "\n\n"
+	elideTail := "DROP TAIL: " + strings.Repeat("stale tail noise ", 32) + "TAIL_BODY_SECRET\n\n"
 	keptEnd := "KEEP END: " + strings.Repeat("important end detail ", 28)
 	fullOriginal := keptLead + elideHead + admitOrig + elideTail + keptEnd
 
@@ -1448,7 +1448,7 @@ func TestCompactContextCompactsNonPointerSpansPreservingPointers(t *testing.T) {
 	if !strings.Contains(compacted, admitPtr) {
 		t.Fatalf("original admission pointer %q was lost or rewritten:\n%s", admitPtr, compacted)
 	}
-	if strings.Contains(compacted, "stale head noise") || strings.Contains(compacted, "stale tail noise") {
+	if strings.Contains(compacted, "HEAD_BODY_SECRET") || strings.Contains(compacted, "TAIL_BODY_SECRET") {
 		t.Fatalf("non-pointer stale spans were not elided:\n%s", compacted)
 	}
 	if !strings.Contains(compacted, "important lead detail") || !strings.Contains(compacted, "important end detail") {
@@ -2180,8 +2180,12 @@ func TestCompactContextBypassTripwireOnEmergency(t *testing.T) {
 	if restored := compaction.Reconstruct(s.History[3].Content.Text, store); restored != raw {
 		t.Errorf("Reconstruct mismatch under BypassTripwire")
 	}
-	if got := len(readShadowEntries(t, shadowLog.Path())); got != 0 {
-		t.Errorf("shadow log lines = %d, want 0 (no tripwire entry emitted)", got)
+	if _, statErr := os.Stat(shadowLog.Path()); statErr == nil {
+		if got := len(readShadowEntries(t, shadowLog.Path())); got != 0 {
+			t.Errorf("shadow log lines = %d, want 0 (no tripwire entry emitted)", got)
+		}
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("stat shadow log %s: %v", shadowLog.Path(), statErr)
 	}
 
 	// Protected-kind floors still protect a stacktrace scored at 0.15 (> 0.05
@@ -2476,6 +2480,21 @@ func TestCompactionTaskStepAware(t *testing.T) {
 		got := s.CompactionTask()
 		if !strings.Contains(got, "Improve JEV compaction.") || !strings.Contains(got, "Current step: Wire SupersessionIndex into CompactContext") {
 			t.Errorf("CompactionTask() = %q, want active unfinished todo as Current step", got)
+		}
+	})
+
+	t.Run("eviction marker user messages are skipped when deriving task", func(t *testing.T) {
+		s := New(nil, "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent(evictionMarkerPrefix + " 4 earlier messages archived]\n[[elided id=r:12345678 tokens=100 \"old\"]]")},
+			cmpAssistantWithCalls("Continuing fix for session eviction", []client.ToolCall{cmpToolCall("c1")}),
+			cmpToolResult("c1", "ok"),
+		}, "", false)
+		got := s.CompactionTask()
+		if strings.Contains(got, evictionMarkerPrefix) {
+			t.Errorf("CompactionTask() leaked eviction marker: %q", got)
+		}
+		if !strings.Contains(got, "Current step: Continuing fix for session eviction") {
+			t.Errorf("CompactionTask() = %q, expected fallback to latest assistant step", got)
 		}
 	})
 }

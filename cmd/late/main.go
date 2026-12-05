@@ -2250,10 +2250,13 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 		}
 		if needEvict {
 			evRep, evErr := sess.EvictOldestTurns(store, targetFree)
-			if evRep.MessagesEvicted > 0 {
+			if evRep.MessagesEvicted > 0 && evRep.TokensSaved > 0 {
 				if err != nil {
 					common.LogErrorf("compaction", "emergency turn eviction recovered after JEV compaction failure: %v", err)
 					err = nil
+				}
+				if report.TokensBefore == 0 {
+					report.TokensBefore = evRep.TokensBefore
 				}
 				report.TokensAfter = evRep.TokensAfter
 				report.TokensSaved = report.TokensBefore - report.TokensAfter

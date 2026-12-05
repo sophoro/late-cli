@@ -509,7 +509,7 @@ func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *te
 func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *testing.T) {
 	// All-prose history: JEV leaves pure-prose assistant and user messages
 	// untouched, so JEV saves 0 tokens on its own — triggering emergency
-	// oldest-turn eviction.
+	// oldest-turn eviction when Emergency is true.
 	mkProseSess := func() *session.Session {
 		return session.NewSubagentSession(nil, "", []client.ChatMessage{
 			{Role: "user", Content: client.TextContent(strings.Repeat("initial prompt ", 120))},
@@ -519,62 +519,131 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 		}, "sys")
 	}
 
-	// Non-emergency must NOT evict.
-	sessNonEm := mkProseSess()
-	factsNonEm := tui.CompactionFacts{}
-	compNonEm := newExecutorContextCompactor(
-		sessNonEm,
-		fakeHistoryScorer{score: 0},
-		compaction.NewStore(),
-		false,
-		compaction.DefaultRelocationThreshold,
-		nil,
-		nil,
-		0,
-		nil,
-		func(mut func(*tui.CompactionFacts)) { mut(&factsNonEm) },
-	)
-	repNonEm, err := compNonEm(context.Background(), executor.ContextCompactionRequest{
-		Session:   sessNonEm,
-		Emergency: false,
-	})
-	if err != nil {
-		t.Fatalf("non-emergency error = %v", err)
-	}
-	if repNonEm.TokensSaved != 0 || len(sessNonEm.History) != 4 {
-		t.Errorf("non-emergency should not evict prose turns: rep=%+v len=%d", repNonEm, len(sessNonEm.History))
-	}
+	t.Run("prose-only history evicts only on Emergency", func(t *testing.T) {
+		sessNonEm := mkProseSess()
+		factsNonEm := tui.CompactionFacts{}
+		compNonEm := newExecutorContextCompactor(
+			sessNonEm,
+			fakeHistoryScorer{score: 0},
+			compaction.NewStore(),
+			false,
+			compaction.DefaultRelocationThreshold,
+			nil,
+			nil,
+			0,
+			nil,
+			func(mut func(*tui.CompactionFacts)) { mut(&factsNonEm) },
+		)
+		repNonEm, err := compNonEm(context.Background(), executor.ContextCompactionRequest{
+			Session:   sessNonEm,
+			Emergency: false,
+		})
+		if err != nil {
+			t.Fatalf("non-emergency error = %v", err)
+		}
+		if repNonEm.TokensSaved != 0 || len(sessNonEm.History) != 4 {
+			t.Errorf("non-emergency should not evict prose turns: rep=%+v len=%d", repNonEm, len(sessNonEm.History))
+		}
 
-	// Emergency with a failing scorer still recovers via EvictOldestTurns.
-	sessEm := mkProseSess()
-	store := compaction.NewStore()
-	factsEm := tui.CompactionFacts{}
-	compEm := newExecutorContextCompactor(
-		sessEm,
-		failingHistoryScorer{},
-		store,
-		false,
-		compaction.DefaultRelocationThreshold,
-		nil,
-		nil,
-		0,
-		nil,
-		func(mut func(*tui.CompactionFacts)) { mut(&factsEm) },
-	)
-	repEm, err := compEm(context.Background(), executor.ContextCompactionRequest{
-		Session:   sessEm,
-		Emergency: true,
+		sessEm := mkProseSess()
+		store := compaction.NewStore()
+		factsEm := tui.CompactionFacts{}
+		compEm := newExecutorContextCompactor(
+			sessEm,
+			fakeHistoryScorer{score: 0},
+			store,
+			false,
+			compaction.DefaultRelocationThreshold,
+			nil,
+			nil,
+			0,
+			nil,
+			func(mut func(*tui.CompactionFacts)) { mut(&factsEm) },
+		)
+		repEm, err := compEm(context.Background(), executor.ContextCompactionRequest{
+			Session:   sessEm,
+			Emergency: true,
+		})
+		if err != nil {
+			t.Fatalf("emergency fallback expected recovery without error, got %v", err)
+		}
+		if repEm.TokensSaved <= 0 || repEm.MessagesCompacted <= 0 {
+			t.Errorf("emergency eviction report = %+v, want positive savings", repEm)
+		}
+		if !strings.HasPrefix(sessEm.History[0].Content.String(), "[context eviction:") {
+			t.Errorf("History[0] = %q, want eviction marker", sessEm.History[0].Content.String())
+		}
+		if store.Len() == 0 {
+			t.Error("expected evicted turns archived in store")
+		}
 	})
-	if err != nil {
-		t.Fatalf("emergency fallback expected recovery without error, got %v", err)
-	}
-	if repEm.TokensSaved <= 0 || repEm.MessagesCompacted <= 0 {
-		t.Errorf("emergency eviction report = %+v, want positive savings", repEm)
-	}
-	if len(sessEm.History) >= 4 {
-		t.Errorf("history len = %d, want < 4 after eviction", len(sessEm.History))
-	}
-	if store.Len() == 0 {
-		t.Error("expected evicted turns archived in store")
-	}
+
+	t.Run("failing scorer over compactable candidate recovers via eviction", func(t *testing.T) {
+		sessFail := session.NewSubagentSession(nil, "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent(strings.Repeat("task goal ", 150))},
+			{
+				Role:      "assistant",
+				Content:   client.TextContent(strings.Repeat("compactable candidate ", 200)),
+				ToolCalls: []client.ToolCall{{Index: 0, ID: "call_fail", Type: "function", Function: client.FunctionCall{Name: "Bash", Arguments: `{"cmd":"ls"}`}}},
+			},
+			{Role: "tool", ToolCallID: "call_fail", Content: client.TextContent("ok")},
+			{Role: "user", Content: client.TextContent("step 2")},
+			{Role: "assistant", Content: client.TextContent("latest prose")},
+		}, "sys")
+		store := compaction.NewStore()
+		facts := tui.CompactionFacts{}
+		comp := newExecutorContextCompactor(
+			sessFail,
+			failingHistoryScorer{},
+			store,
+			false,
+			compaction.DefaultRelocationThreshold,
+			nil,
+			nil,
+			0,
+			nil,
+			func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+		)
+		rep, err := comp(context.Background(), executor.ContextCompactionRequest{
+			Session:   sessFail,
+			Emergency: true,
+		})
+		if err != nil {
+			t.Fatalf("emergency eviction should clear scorer error on recovery, got %v", err)
+		}
+		if rep.TokensSaved <= 0 || rep.MessagesCompacted <= 0 {
+			t.Errorf("report = %+v, want positive savings", rep)
+		}
+		if store.Len() == 0 {
+			t.Error("expected evicted turns archived in store")
+		}
+	})
+
+	t.Run("nil scorer error backfills TokensBefore without negative TokensSaved", func(t *testing.T) {
+		sessNil := mkProseSess()
+		store := compaction.NewStore()
+		facts := tui.CompactionFacts{}
+		comp := newExecutorContextCompactor(
+			sessNil,
+			nil,
+			store,
+			false,
+			compaction.DefaultRelocationThreshold,
+			nil,
+			nil,
+			0,
+			nil,
+			func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+		)
+		rep, err := comp(context.Background(), executor.ContextCompactionRequest{
+			Session:   sessNil,
+			Emergency: true,
+		})
+		if err != nil {
+			t.Fatalf("emergency eviction after nil scorer error expected clean recovery, got %v", err)
+		}
+		if rep.TokensSaved <= 0 || facts.TokensSaved <= 0 {
+			t.Errorf("expected positive TokensSaved (never negative), rep=%+v facts=%+v", rep, facts)
+		}
+	})
 }

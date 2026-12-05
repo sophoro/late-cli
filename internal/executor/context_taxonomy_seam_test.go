@@ -89,7 +89,7 @@ type shadowModeCompactor struct {
 	runs atomic.Int64
 }
 
-func (c *shadowModeCompactor) compact(context.Context) (CompactionReport, error) {
+func (c *shadowModeCompactor) compact(context.Context, ContextCompactionRequest) (CompactionReport, error) {
 	c.runs.Add(1)
 	return CompactionReport{TokensSaved: 5000, MessagesCompacted: 4, ShadowOnly: true}, nil
 }

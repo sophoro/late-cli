@@ -597,10 +597,14 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 	lastPrompt := ""
 
 	if len(s.History) > 0 {
-		// Find first user message for title
+		// Find first real user message for title (skip synthetic eviction markers)
 		for _, msg := range s.History {
 			if msg.Role == "user" && title == "Untitled Session" {
-				truncated := msg.Content.String()
+				txt := msg.Content.String()
+				if strings.HasPrefix(txt, evictionMarkerPrefix) {
+					continue
+				}
+				truncated := txt
 				if len(truncated) > 100 {
 					truncated = truncateUTF8(truncated, 100)
 				}
@@ -608,10 +612,14 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 				break
 			}
 		}
-		// Last user message for last prompt
+		// Last real user message for last prompt (skip synthetic eviction markers)
 		for i := len(s.History) - 1; i >= 0; i-- {
 			if s.History[i].Role == "user" {
-				lastPrompt = s.History[i].Content.String()
+				txt := s.History[i].Content.String()
+				if strings.HasPrefix(txt, evictionMarkerPrefix) {
+					continue
+				}
+				lastPrompt = txt
 				if len(lastPrompt) > 50 {
 					lastPrompt = truncateUTF8(lastPrompt, 50)
 				}
