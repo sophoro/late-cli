@@ -266,6 +266,18 @@ func (s *Session) PersistHistory() error {
 	return s.persistHistorySnapshot(snapshot, gen)
 }
 
+// EstimatedTokens returns the BPE-estimated token count for the current
+// history, system prompt, and tool definitions using a locked snapshot of
+// History.
+func (s *Session) EstimatedTokens() int {
+	s.historyMu.Lock()
+	snapshot := make([]client.ChatMessage, len(s.History))
+	copy(snapshot, s.History)
+	systemPrompt := s.systemPrompt
+	s.historyMu.Unlock()
+	return common.CalculateHistoryTokens(snapshot, systemPrompt, s.GetToolDefinitions())
+}
+
 // appendMessage is the single path every Add* helper uses to record a
 // message: it stamps the message's receive time (RFC3339) unless the caller
 // supplied one, appends to history under historyMu, bumps the persistence
@@ -585,10 +597,14 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 	lastPrompt := ""
 
 	if len(s.History) > 0 {
-		// Find first user message for title
+		// Find first real user message for title (skip synthetic eviction markers)
 		for _, msg := range s.History {
 			if msg.Role == "user" && title == "Untitled Session" {
-				truncated := msg.Content.String()
+				txt := msg.Content.String()
+				if strings.HasPrefix(txt, evictionMarkerPrefix) {
+					continue
+				}
+				truncated := txt
 				if len(truncated) > 100 {
 					truncated = truncateUTF8(truncated, 100)
 				}
@@ -596,10 +612,14 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 				break
 			}
 		}
-		// Last user message for last prompt
+		// Last real user message for last prompt (skip synthetic eviction markers)
 		for i := len(s.History) - 1; i >= 0; i-- {
 			if s.History[i].Role == "user" {
-				lastPrompt = s.History[i].Content.String()
+				txt := s.History[i].Content.String()
+				if strings.HasPrefix(txt, evictionMarkerPrefix) {
+					continue
+				}
+				lastPrompt = txt
 				if len(lastPrompt) > 50 {
 					lastPrompt = truncateUTF8(lastPrompt, 50)
 				}

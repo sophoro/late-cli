@@ -125,6 +125,21 @@ func FindPointers(text string) []Pointer {
 	return out
 }
 
+// FindPointerLineSpans returns the [start, end) byte offsets of every
+// [[elided …]] pointer (including its optional trailing newline, matching
+// Reconstruct's pointerLineRe) in text, in order of appearance.
+func FindPointerLineSpans(text string) [][2]int {
+	raw := pointerLineRe.FindAllStringIndex(text, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([][2]int, len(raw))
+	for i, m := range raw {
+		out[i] = [2]int{m[0], m[1]}
+	}
+	return out
+}
+
 // unescapeSummary undoes FormatPointer's escaping: every backslash-escaped
 // character collapses to the character itself (the reference's
 // re.sub(r"\\(.)", r"\1", summary)).

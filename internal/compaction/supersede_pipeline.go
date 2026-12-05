@@ -52,6 +52,24 @@ func (p *Pipeline) SupersedeNote(callID string) string {
 	return NoteFor(idx.Status(callID, ""))
 }
 
+// IsSuperseded reports whether callID has been superseded by a later tool
+// call (same command or search re-run, or same file re-viewed covering at
+// least the same lines). Stale-only relations (a file write without a
+// re-read) return false so history compaction only auto-elides outputs
+// whose replacement is already in context.
+func (p *Pipeline) IsSuperseded(callID string) bool {
+	if p == nil || callID == "" {
+		return false
+	}
+	p.supMu.Lock()
+	idx := p.supIndex
+	p.supMu.Unlock()
+	if idx == nil {
+		return false
+	}
+	return idx.Status(callID, relationSuperseded) != nil
+}
+
 // SupersedeRelations snapshots every relation the index recorded (JSON
 // round-trippable for a later session resume).
 func (p *Pipeline) SupersedeRelations() map[string][]Relation {

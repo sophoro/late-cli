@@ -156,11 +156,15 @@ type stubScorer struct {
 	errPartialIds int
 	calls         int
 	tasks         []string
+	seenItems     []string
 }
 
 func (s *stubScorer) ScoreBatch(_ context.Context, task string, items map[string]compaction.Item) (map[string]float64, error) {
 	s.calls++
 	s.tasks = append(s.tasks, task)
+	for _, it := range items {
+		s.seenItems = append(s.seenItems, it.Text)
+	}
 	if s.err != nil && (s.errOnCall == 0 || s.calls == s.errOnCall) {
 		switch s.errShape {
 		case stubErrFailOpen:
@@ -1315,26 +1319,32 @@ func TestCompactContextFrozenPrefixViolationFailsLoud(t *testing.T) {
 	}
 }
 
-// (Step 14c) A pointer-bearing message is never re-scored: loaded with a
-// zero mark (e.g. a sidecar from before the high-water mark existed), a tool
-// result that already carries a final [[elided …]] pointer sits in the work
-// area — and must be skipped entirely (never re-segmented, never re-scored,
-// never rewritten), while the fresh candidate below it compacts as usual.
+// (Step 14c) A pointer-only message (carrying [[elided …]] pointers and at
+// most minCompactChars of non-pointer text) is never re-scored: loaded with a
+// zero mark (e.g. a sidecar from before the high-water mark existed), it sits
+// in the work area — and must be skipped without calling the scorer or nesting
+// pointers, while the fresh candidate below it compacts as usual.
 func TestCompactContextNeverRescoresPointerBearingMessages(t *testing.T) {
-	pointer := compaction.FormatPointer(compaction.Pointer{
-		ID:      compaction.ContentID("the earlier run's elided original", "", "r"),
-		Lines:   &[2]int{1, 4},
-		Tokens:  12,
-		Summary: "earlier run's elided output",
-	})
-	pointerBearing := cmpLongText("kept", 3) + "\n" + pointer + "\n" + cmpLongText("tail", 3)
-	if n := len(compaction.FindPointers(pointerBearing)); n != 1 {
-		t.Fatalf("fixture sanity: FindPointers found %d pointers, want 1", n)
+	var ptrLines []string
+	for i := 0; i < 12; i++ {
+		ptrLines = append(ptrLines, compaction.FormatPointer(compaction.Pointer{
+			ID:      compaction.ContentID(fmt.Sprintf("earlier run %d", i), "", "r"),
+			Lines:   &[2]int{i*10 + 1, i*10 + 9},
+			Tokens:  40,
+			Summary: fmt.Sprintf("earlier run %d elided output padding text so pointers alone exceed minCompactChars", i),
+		}))
+	}
+	pointerOnly := "short kept note\n" + strings.Join(ptrLines, "\n")
+	if len(pointerOnly) <= minCompactChars {
+		t.Fatalf("fixture sanity: len = %d, want > %d", len(pointerOnly), minCompactChars)
+	}
+	if n := len(compaction.FindPointers(pointerOnly)); n != 12 {
+		t.Fatalf("fixture sanity: FindPointers found %d pointers, want 12", n)
 	}
 	fixture := []client.ChatMessage{
 		cmpStamped(cmpSystem("system prompt"), 0),
 		cmpStamped(cmpUser("question"), 1),
-		cmpStamped(cmpTool(pointerBearing), 2), // pointer-bearing candidate
+		cmpStamped(cmpTool(pointerOnly), 2), // pointer-only candidate
 		cmpStamped(cmpAssistantWithCalls(cmpLongText("fresh", 3), []client.ToolCall{cmpToolCall("call_f")}), 3), // control candidate
 		cmpStamped(cmpUser("follow-up"), 4),
 		cmpStamped(cmpAssistant("short"), 5),
@@ -1348,13 +1358,13 @@ func TestCompactContextNeverRescoresPointerBearingMessages(t *testing.T) {
 		t.Fatalf("CompactContext() error = %v", err)
 	}
 
-	// Only the control candidate was scored — the pointer-bearing message,
+	// Only the control candidate was scored — the pointer-only message,
 	// large and post-prefix as it is, never reached the scorer.
 	if scorer.calls != 1 {
-		t.Errorf("scorer calls = %d, want 1 (the pointer-bearing message must never be re-scored)", scorer.calls)
+		t.Errorf("scorer calls = %d, want 1 (the pointer-only message must never be re-scored)", scorer.calls)
 	}
-	if got, want := s.History[2].Content.Text, pointerBearing; got != want {
-		t.Errorf("the pointer-bearing message was rewritten:\n got %q\nwant %q", truncateRunes(got, 200), truncateRunes(want, 200))
+	if got, want := s.History[2].Content.Text, pointerOnly; got != want {
+		t.Errorf("the pointer-only message was rewritten:\n got %q\nwant %q", truncateRunes(got, 200), truncateRunes(want, 200))
 	}
 	if !strings.Contains(s.History[3].Content.Text, "[[elided id=") {
 		t.Error("the control candidate was not compacted")
@@ -1362,14 +1372,94 @@ func TestCompactContextNeverRescoresPointerBearingMessages(t *testing.T) {
 	if report.MessagesScored != 1 || report.MessagesCompacted != 1 {
 		t.Errorf("report = %+v, want only the control candidate scored and rewritten", report)
 	}
-	// The store holds only the control's elided run: the fixture pointer's
-	// original was never re-stored.
+	// The store holds only the control's elided run: the fixture pointers'
+	// originals were never re-stored.
 	if store.Len() != 1 {
 		t.Errorf("store holds %d records, want 1 (the control's run)", store.Len())
 	}
 	// A completing mutating run still advances the mark.
 	if got, want := s.CompactionHighWater(), len(fixture); got != want {
 		t.Errorf("high-water = %d, want %d", got, want)
+	}
+}
+
+// Partially-elided messages (e.g. tool results that already carry an admission
+// [[elided …]] pointer alongside > minCompactChars of non-pointer text) still
+// compact their non-pointer spans while preserving existing pointer lines
+// verbatim — never sending a pointer to the scorer, never nesting pointers,
+// and keeping Reconstruct byte-for-byte exact back to the pre-admission original.
+func TestCompactContextCompactsNonPointerSpansPreservingPointers(t *testing.T) {
+	keptLead := "KEEP LEAD: " + strings.Repeat("important lead detail ", 28) + "\n\n"
+	elideHead := "DROP HEAD: " + strings.Repeat("stale head noise ", 32) + "HEAD_BODY_SECRET\n\n"
+	admitOrig := "ADMITTED: " + strings.Repeat("tool admission elided payload\n", 12) + "\n"
+	elideTail := "DROP TAIL: " + strings.Repeat("stale tail noise ", 32) + "TAIL_BODY_SECRET\n\n"
+	keptEnd := "KEEP END: " + strings.Repeat("important end detail ", 28)
+	fullOriginal := keptLead + elideHead + admitOrig + elideTail + keptEnd
+
+	admitID := compaction.ContentID(admitOrig, "dump", "r")
+	admitPtr := compaction.FormatPointer(compaction.Pointer{
+		ID:      admitID,
+		Lines:   &[2]int{3, 14},
+		Tokens:  80,
+		Summary: "ADMITTED: tool admission elided payload",
+	})
+	admittedMsg := keptLead + elideHead + admitPtr + "\n" + elideTail + keptEnd
+
+	store := compaction.NewStore()
+	store.PutRecord(compaction.Record{
+		ID:     admitID,
+		Text:   admitOrig,
+		Kind:   compaction.RecordKindElidedSegment,
+		Origin: compaction.Origin{Source: compaction.OriginSourceToolPrefix + "dump"},
+	})
+	if got := compaction.Reconstruct(admittedMsg, store); got != fullOriginal {
+		t.Fatalf("fixture sanity: pre-compaction Reconstruct mismatch")
+	}
+
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system prompt"), 0),
+		cmpStamped(cmpUser("question"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{cmpToolCall("call_p")}), 2),
+		cmpStamped(cmpToolResult("call_p", admittedMsg), 3),
+	}
+	s := newCompactSession(fixture)
+	scorer := &stubScorer{
+		scores: map[string]float64{
+			elideHead: 0.05,
+			elideTail: 0.05,
+		},
+		fallback: 0.9,
+	}
+
+	report, err := s.CompactContext(context.Background(), scorer, store, CompactionOptions{Threshold: 0.35})
+	if err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	if report.MessagesScored != 1 || report.MessagesCompacted != 1 || report.SegmentsElided != 2 {
+		t.Fatalf("report = %+v, want 1 scored/compacted message with 2 elided non-pointer segments", report)
+	}
+	for _, seen := range scorer.seenItems {
+		if strings.Contains(seen, "[[elided") {
+			t.Fatalf("scorer received a pointer line (would risk nested pointers): %q", seen)
+		}
+	}
+
+	compacted := s.History[3].Content.Text
+	if !strings.Contains(compacted, admitPtr) {
+		t.Fatalf("original admission pointer %q was lost or rewritten:\n%s", admitPtr, compacted)
+	}
+	if strings.Contains(compacted, "HEAD_BODY_SECRET") || strings.Contains(compacted, "TAIL_BODY_SECRET") {
+		t.Fatalf("non-pointer stale spans were not elided:\n%s", compacted)
+	}
+	if !strings.Contains(compacted, "important lead detail") || !strings.Contains(compacted, "important end detail") {
+		t.Fatalf("kept non-pointer spans were lost:\n%s", compacted)
+	}
+	if ptrs := compaction.FindPointers(compacted); len(ptrs) != 3 {
+		t.Fatalf("FindPointers(compacted) = %d pointers, want 3 (2 new + 1 admission): %+v", len(ptrs), ptrs)
+	}
+	if restored := compaction.Reconstruct(compacted, store); restored != fullOriginal {
+		t.Errorf("Reconstruct(compacted) is not byte-for-byte back to pre-admission text:\n got %q\nwant %q",
+			truncateRunes(restored, 240), truncateRunes(fullOriginal, 240))
 	}
 }
 
@@ -2047,5 +2137,641 @@ func TestCompactContextTransientOutageCompletesWithEverythingKept(t *testing.T) 
 	}
 	if got := atomic.LoadInt32(&hits) - before; got != 4 {
 		t.Errorf("post-outage call hit the server %d times, want 4 (the session still scores)", got)
+	}
+}
+
+// Emergency ContextExceededError recovery sets BypassTripwire so a 100%-stale
+// message is compacted instead of vetoed into an unrecoverable crash, while
+// protected-kind floors (e.g. stacktrace) still hold.
+func TestCompactContextBypassTripwireOnEmergency(t *testing.T) {
+	shadowLog, err := compaction.NewShadowLogAt(filepath.Join(t.TempDir(), "shadow.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw := cmpLongText("allstale", 3)
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system prompt"), 0),
+		cmpStamped(cmpUser("dump"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{cmpToolCall("call_1")}), 2),
+		cmpStamped(cmpToolResult("call_1", raw), 3),
+	}
+	s := newCompactSession(fixture)
+	store := compaction.NewStore()
+
+	report, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.0}, store, CompactionOptions{
+		Threshold:      0.35,
+		Gate:           historyGate(0.5),
+		ShadowLog:      shadowLog,
+		BypassTripwire: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactContext(BypassTripwire) error = %v", err)
+	}
+	if report.Tripwires != 0 {
+		t.Errorf("Tripwires = %d, want 0 when BypassTripwire is true", report.Tripwires)
+	}
+	if report.MessagesCompacted != 1 || report.SegmentsElided != 3 || report.TokensSaved <= 0 {
+		t.Errorf("expected full elision under BypassTripwire, report = %+v", report)
+	}
+	if !strings.Contains(s.History[3].Content.Text, "[[elided id=") {
+		t.Fatal("message must be compacted when BypassTripwire is true")
+	}
+	if restored := compaction.Reconstruct(s.History[3].Content.Text, store); restored != raw {
+		t.Errorf("Reconstruct mismatch under BypassTripwire")
+	}
+	if _, statErr := os.Stat(shadowLog.Path()); statErr == nil {
+		if got := len(readShadowEntries(t, shadowLog.Path())); got != 0 {
+			t.Errorf("shadow log lines = %d, want 0 (no tripwire entry emitted)", got)
+		}
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("stat shadow log %s: %v", shadowLog.Path(), statErr)
+	}
+
+	// Protected-kind floors still protect a stacktrace scored at 0.15 (> 0.05
+	// floor) even while BypassTripwire allows >50% of the message's tokens
+	// (two plain paragraphs) to elide.
+	mixed := traceParagraph() + "\n\n" + cmpLongText("stale", 2)
+	mixedSegs := compaction.SegmentSegments(mixed, minCompactChars)
+	if len(mixedSegs) < 3 || mixedSegs[0].Kind != compaction.KindStacktrace {
+		t.Fatalf("fixture sanity: got %d segs with first kind %q", len(mixedSegs), mixedSegs[0].Kind)
+	}
+	sMixed := newCompactSession([]client.ChatMessage{
+		cmpStamped(cmpSystem("system prompt"), 0),
+		cmpStamped(cmpUser("what broke"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{cmpToolCall("call_2")}), 2),
+		cmpStamped(cmpToolResult("call_2", mixed), 3),
+	})
+	mixedScorer := &stubScorer{
+		scores:   map[string]float64{mixedSegs[0].Text: 0.15},
+		fallback: 0.0,
+	}
+	mixedReport, err := sMixed.CompactContext(context.Background(), mixedScorer, compaction.NewStore(), CompactionOptions{
+		Threshold:      0.35,
+		Gate:           historyGate(0.5),
+		BypassTripwire: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactContext(BypassTripwire+protected) error = %v", err)
+	}
+	if mixedReport.Tripwires != 0 || mixedReport.SegmentsElided != 2 {
+		t.Errorf("expected 2 plain segments elided with 0 tripwires, got %+v", mixedReport)
+	}
+	if !strings.Contains(sMixed.History[3].Content.Text, traceParagraph()) {
+		t.Error("BypassTripwire must still honor protected-kind floors for stacktrace")
+	}
+}
+
+// RecencyWindow leaves trailing N messages unfrozen so outputs that scored
+// "keep" when still active can be re-evaluated and elided on a later pass.
+func TestCompactContextRecencyWindowLeavesTailUnfrozen(t *testing.T) {
+	fixture := defaultFixture() // len = 12, candidate at index 8 sits inside trailing 4
+	s := newCompactSession(fixture)
+	store := compaction.NewStore()
+
+	first, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, store, CompactionOptions{
+		RecencyWindow: 4,
+	})
+	if err != nil {
+		t.Fatalf("first CompactContext() error = %v", err)
+	}
+	if first.MessagesCompacted != 0 {
+		t.Fatalf("first run MessagesCompacted = %d, want 0 (all kept)", first.MessagesCompacted)
+	}
+	if got, want := s.CompactionHighWater(), len(fixture)-4; got != want {
+		t.Fatalf("CompactionHighWater after run 1 = %d, want %d", got, want)
+	}
+
+	growth := []client.ChatMessage{
+		cmpStamped(cmpUser("Next step"), 12),
+		cmpStamped(cmpAssistantWithCalls(cmpLongText("next", 3), []client.ToolCall{cmpToolCall("call_next")}), 13),
+		cmpStamped(cmpToolResult("call_next", cmpLongText("nextres", 3)), 14),
+		cmpStamped(cmpAssistant("done"), 15),
+	}
+	s.History = append(s.History, growth...)
+
+	// Now earlier index 8 has cooled down (scorer returns 0.1).
+	second, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.1}, store, CompactionOptions{
+		RecencyWindow: 4,
+	})
+	if err != nil {
+		t.Fatalf("second CompactContext() error = %v", err)
+	}
+	if !strings.Contains(s.History[8].Content.Text, "[[elided id=") {
+		t.Error("index 8 inside the recency window should be compacted on run 2")
+	}
+	if strings.Contains(s.History[5].Content.Text, "[[elided id=") {
+		t.Error("index 5 below the high-water mark must remain frozen")
+	}
+	if second.MessagesCompacted != 3 {
+		t.Errorf("second run MessagesCompacted = %d, want 3 (indices 8, 13, 14)", second.MessagesCompacted)
+	}
+	if got, want := s.CompactionHighWater(), len(s.History)-4; got != want {
+		t.Errorf("CompactionHighWater after run 2 = %d, want %d", got, want)
+	}
+}
+
+// RewalkFrozen allows emergency recovery to compact previously frozen
+// messages starting at index 1 (never index 0), without shrinking the mark.
+func TestCompactContextRewalkFrozenOnEmergency(t *testing.T) {
+	fixture := defaultFixture()
+	s := newCompactSession(fixture)
+	store := compaction.NewStore()
+
+	// Run 1 keeps everything and freezes all 12 messages.
+	if _, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, store, CompactionOptions{}); err != nil {
+		t.Fatalf("first CompactContext() error = %v", err)
+	}
+	if got := s.CompactionHighWater(); got != len(fixture) {
+		t.Fatalf("high-water = %d, want %d", got, len(fixture))
+	}
+
+	// Normal run sees nothing to scan.
+	normal, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.0}, store, CompactionOptions{})
+	if err != nil {
+		t.Fatalf("normal CompactContext() error = %v", err)
+	}
+	if normal.MessagesScanned != 0 || normal.MessagesCompacted != 0 {
+		t.Fatalf("normal run over frozen history = %+v, want 0 scanned/compacted", normal)
+	}
+
+	// Emergency rewalk revisits frozen candidates below mark (indices 4, 5, 7, 8).
+	rewalk, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.0}, store, CompactionOptions{
+		RewalkFrozen:   true,
+		BypassTripwire: true,
+	})
+	if err != nil {
+		t.Fatalf("rewalk CompactContext() error = %v", err)
+	}
+	if rewalk.FrozenPrefix != 1 {
+		t.Errorf("FrozenPrefix = %d, want 1 (system prompt index 0 only)", rewalk.FrozenPrefix)
+	}
+	if rewalk.MessagesCompacted != 4 || rewalk.TokensSaved <= 0 {
+		t.Errorf("rewalk report = %+v, want 4 compacted messages", rewalk)
+	}
+	for _, idx := range []int{4, 5, 7, 8} {
+		if !strings.Contains(s.History[idx].Content.Text, "[[elided id=") {
+			t.Errorf("candidate at index %d was not compacted during RewalkFrozen", idx)
+		}
+	}
+	if got := s.History[0].Content.String(); got != fixture[0].Content.String() {
+		t.Errorf("system prompt at index 0 was modified: %q", got)
+	}
+	if got := s.CompactionHighWater(); got != len(fixture) {
+		t.Errorf("high-water = %d, want preserved %d", got, len(fixture))
+	}
+}
+
+// IsSuperseded elides superseded tool results deterministically with zero
+// scorer calls and without tripping MaxElideFraction, while keeping protected
+// tools untouched.
+func TestCompactContextElidesSupersededToolWithoutScoring(t *testing.T) {
+	origOld := "Reading internal/foo/bar.go func HelperName() error\n" + cmpLongText("superseded", 3)
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system"), 0),
+		cmpStamped(cmpUser("inspect bar.go"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			cmpToolCall("call_old"),
+			{Index: 1, ID: "call_skill", Type: "function", Function: client.FunctionCall{Name: "activate_skill", Arguments: `{}`}},
+			cmpToolCall("call_new"),
+		}), 2),
+		cmpStamped(cmpToolResult("call_old", origOld), 3),
+		cmpStamped(cmpToolResult("call_skill", cmpLongText("skill", 3)), 4),
+		cmpStamped(cmpToolResult("call_new", cmpLongText("latest", 3)), 5),
+	}
+	s := newCompactSession(fixture)
+	store := compaction.NewStore()
+	scorer := &stubScorer{fallback: 0.9} // keep everything scored
+
+	report, err := s.CompactContext(context.Background(), scorer, store, CompactionOptions{
+		Gate: historyGate(0.5),
+		IsSuperseded: func(callID string) bool {
+			return callID == "call_old" || callID == "call_skill"
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	if scorer.calls != 1 {
+		t.Errorf("scorer calls = %d, want 1 (only call_new should hit the scorer)", scorer.calls)
+	}
+	if report.MessagesCompacted != 1 || report.Tripwires != 0 {
+		t.Errorf("report = %+v, want 1 superseded message compacted with 0 tripwires", report)
+	}
+	if !strings.Contains(s.History[3].Content.Text, "[[elided id=") {
+		t.Fatal("superseded call_old must be compacted")
+	}
+	if s.History[4].Content.Text != fixture[4].Content.Text {
+		t.Error("activate_skill must stay protected even if IsSuperseded returns true")
+	}
+	if s.History[5].Content.Text != fixture[5].Content.Text {
+		t.Error("non-superseded call_new scored 0.9 should stay uncompacted")
+	}
+	if restored := compaction.Reconstruct(s.History[3].Content.Text, store); restored != origOld {
+		t.Error("Reconstruct mismatch for superseded tool result")
+	}
+	ptrs := compaction.FindPointers(s.History[3].Content.Text)
+	if len(ptrs) != 1 {
+		t.Fatalf("expected 1 pointer for superseded message, got %d", len(ptrs))
+	}
+	rec, ok := store.GetRecord(ptrs[0].ID)
+	if !ok {
+		t.Fatalf("store missing record %s", ptrs[0].ID)
+	}
+	if rec.Origin != (compaction.Origin{Source: "tool:dump", Ref: "call_old"}) {
+		t.Errorf("record Origin = %+v, want {tool:dump call_old 0}", rec.Origin)
+	}
+	if len(rec.Names) == 0 {
+		t.Error("expected extracted Names on stored tool record")
+	}
+}
+
+// Tool results compacted during history walk attribute Origin to "tool:<name>"
+// with ToolCallID and extract literal Names for recall/retrieve.
+func TestCompactContextStoresToolOriginAndNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.jsonl")
+	persisted, err := compaction.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "Inspecting cmd/late/main.go and fn RunWorker() with WorkerError\n\n" + cmpLongText("named", 3)
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system"), 0),
+		cmpStamped(cmpUser("check worker"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{Index: 0, ID: "call_read_1", Type: "function", Function: client.FunctionCall{Name: "read_file", Arguments: `{}`}},
+		}), 2),
+		cmpStamped(cmpToolResult("call_read_1", body), 3),
+	}
+	s := newCompactSession(fixture)
+	if _, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.0}, persisted, CompactionOptions{}); err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	ptrs := compaction.FindPointers(s.History[3].Content.Text)
+	if len(ptrs) != 1 {
+		t.Fatalf("expected 1 pointer, got %d", len(ptrs))
+	}
+	reopened, err := compaction.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := reopened.GetRecord(ptrs[0].ID)
+	if !ok {
+		t.Fatalf("reopened store missing record %s", ptrs[0].ID)
+	}
+	if rec.Origin != (compaction.Origin{Source: "tool:read_file", Ref: "call_read_1"}) {
+		t.Errorf("Origin = %+v, want {tool:read_file call_read_1 0}", rec.Origin)
+	}
+	var hasPath, hasFunc bool
+	for _, n := range rec.Names {
+		if n == "cmd/late/main.go" {
+			hasPath = true
+		}
+		if n == "RunWorker" {
+			hasFunc = true
+		}
+	}
+	if !hasPath || !hasFunc {
+		t.Errorf("Names = %v, expected cmd/late/main.go and RunWorker", rec.Names)
+	}
+}
+
+func TestCompactionTaskStepAware(t *testing.T) {
+	t.Run("single turn without todos preserves exact user message", func(t *testing.T) {
+		s := New(nil, "", []client.ChatMessage{
+			cmpSystem("sys"),
+			cmpUser("Fix the login timeout bug."),
+			cmpAssistantWithCalls("checking auth", []client.ToolCall{cmpToolCall("c1")}),
+			cmpToolResult("c1", "ok"),
+		}, "", false)
+		if got, want := s.CompactionTask(), "Fix the login timeout bug."; got != want {
+			t.Errorf("CompactionTask() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("multi-turn autonomous run appends latest assistant step", func(t *testing.T) {
+		s := New(nil, "", []client.ChatMessage{
+			cmpSystem("sys"),
+			cmpUser("Refactor session compaction."),
+			cmpAssistantWithCalls("step 1 done", []client.ToolCall{cmpToolCall("c1")}),
+			cmpToolResult("c1", "ok"),
+			cmpAssistantWithCalls("Now updating cmd/late/main.go", []client.ToolCall{cmpToolCall("c2")}),
+			cmpToolResult("c2", "ok"),
+		}, "", false)
+		got := s.CompactionTask()
+		if !strings.Contains(got, "Refactor session compaction.") || !strings.Contains(got, "Current step: Now updating cmd/late/main.go") {
+			t.Errorf("CompactionTask() = %q, want user goal + Current step", got)
+		}
+	})
+
+	t.Run("active unfinished todo takes precedence as current step", func(t *testing.T) {
+		todos := []tool.Todo{
+			{Text: "Audit existing files", Done: true},
+			{Text: "Wire SupersessionIndex into CompactContext", Done: false},
+			{Text: "Run tests", Done: false},
+		}
+		s := New(nil, "", []client.ChatMessage{
+			cmpSystem("sys"),
+			cmpUser("Improve JEV compaction."),
+			cmpAssistantWithCalls("working", []client.ToolCall{cmpToolCall("c1")}),
+		}, "", false)
+		s.Registry.Register(tool.ListTodosTool{Todos: &todos})
+
+		got := s.CompactionTask()
+		if !strings.Contains(got, "Improve JEV compaction.") || !strings.Contains(got, "Current step: Wire SupersessionIndex into CompactContext") {
+			t.Errorf("CompactionTask() = %q, want active unfinished todo as Current step", got)
+		}
+	})
+
+	t.Run("eviction marker user messages are skipped when deriving task", func(t *testing.T) {
+		s := New(nil, "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent(evictionMarkerPrefix + " 4 earlier messages archived]\n[[elided id=r:12345678 tokens=100 \"old\"]]")},
+			cmpAssistantWithCalls("Continuing fix for session eviction", []client.ToolCall{cmpToolCall("c1")}),
+			cmpToolResult("c1", "ok"),
+		}, "", false)
+		got := s.CompactionTask()
+		if strings.Contains(got, evictionMarkerPrefix) {
+			t.Errorf("CompactionTask() leaked eviction marker: %q", got)
+		}
+		if !strings.Contains(got, "Current step: Continuing fix for session eviction") {
+			t.Errorf("CompactionTask() = %q, expected fallback to latest assistant step", got)
+		}
+	})
+}
+
+// Expand results are protected only within ExpandProtectTail; older expand
+// results expire and compact normally while activate_skill stays protected.
+func TestCompactContextExpandExpiresAfterProtectTail(t *testing.T) {
+	oldExpand := cmpLongText("oldexpand", 4)
+	recentExpand := cmpLongText("recentexpand", 4)
+	skillText := cmpLongText("skill", 4)
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system prompt"), 0),
+		cmpStamped(cmpUser("inspect"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{Index: 0, ID: "call_exp_old", Type: "function", Function: client.FunctionCall{Name: tool.ExpandToolName, Arguments: `{"id":"r:1"}`}},
+			{Index: 1, ID: "call_skill", Type: "function", Function: client.FunctionCall{Name: "activate_skill", Arguments: `{"name":"s"}`}},
+		}), 2),
+		cmpStamped(cmpToolResult("call_exp_old", oldExpand), 3),
+		cmpStamped(cmpToolResult("call_skill", skillText), 4),
+		cmpStamped(cmpUser("more"), 5),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{Index: 0, ID: "call_exp_new", Type: "function", Function: client.FunctionCall{Name: tool.ExpandToolName, Arguments: `{"id":"r:2"}`}},
+		}), 6),
+		cmpStamped(cmpToolResult("call_exp_new", recentExpand), 7),
+		cmpStamped(cmpAssistant("done"), 8),
+	}
+	s := newCompactSession(fixture)
+	store := compaction.NewStore()
+	scorer := &stubScorer{fallback: 0.0}
+
+	// ExpandProtectTail=3 protects indices 6, 7, 8 (>= 9-3=6); index 3 is older
+	// and expires, while index 4 (activate_skill) remains permanently protected.
+	report, err := s.CompactContext(context.Background(), scorer, store, CompactionOptions{
+		ExpandProtectTail: 3,
+	})
+	if err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	if scorer.calls != 1 || report.MessagesCompacted != 1 {
+		t.Fatalf("report = %+v (scorer.calls=%d), want only expired expand compacted", report, scorer.calls)
+	}
+	if !strings.Contains(s.History[3].Content.Text, "[[elided id=") {
+		t.Error("expired expand result at index 3 should be compacted")
+	}
+	if s.History[4].Content.Text != skillText {
+		t.Error("activate_skill at index 4 must stay permanently protected")
+	}
+	if s.History[7].Content.Text != recentExpand {
+		t.Error("recent expand result at index 7 inside ExpandProtectTail must stay untouched")
+	}
+}
+
+// StripOldReasoning drops ReasoningContent from completed prior turns (or
+// older messages under RewalkFrozen), preserving post-user reasoning for
+// interleaved thinking and preserving ShadowOnly.
+func TestCompactContextStripOldReasoning(t *testing.T) {
+	reason := strings.Repeat("chain of thought token ", 80)
+	build := func() *Session {
+		return newCompactSession([]client.ChatMessage{
+			cmpStamped(cmpSystem("sys"), 0),
+			cmpStamped(cmpUser("turn 1"), 1),
+			{
+				Role:             "assistant",
+				ReasoningContent: reason,
+				ToolCalls:        []client.ToolCall{cmpToolCall("c1")},
+			},
+			cmpStamped(cmpToolResult("c1", "ok"), 3),
+			cmpStamped(cmpUser("turn 2"), 4),
+			{
+				Role:             "assistant",
+				ReasoningContent: reason,
+				ToolCalls:        []client.ToolCall{cmpToolCall("c2")},
+			},
+			cmpStamped(cmpToolResult("c2", "ok"), 6),
+		})
+	}
+
+	shadowSess := build()
+	shadowRep, err := shadowSess.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, compaction.NewStore(), CompactionOptions{
+		StripOldReasoning: true,
+		ShadowOnly:        true,
+	})
+	if err != nil {
+		t.Fatalf("shadow CompactContext() error = %v", err)
+	}
+	if shadowRep.TokensSaved <= 0 || shadowRep.MessagesCompacted != 1 {
+		t.Errorf("shadow report = %+v, want saved prior-turn reasoning tokens", shadowRep)
+	}
+	if shadowSess.History[2].ReasoningContent != reason {
+		t.Error("ShadowOnly must not strip ReasoningContent")
+	}
+
+	s := build()
+	rep, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, compaction.NewStore(), CompactionOptions{
+		StripOldReasoning: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	wantTokensAfter := historyMessageTokens(s.History)
+	if rep.TokensAfter != wantTokensAfter || rep.TokensSaved != rep.TokensBefore-wantTokensAfter {
+		t.Errorf("token math mismatch: report=%+v actualAfter=%d", rep, wantTokensAfter)
+	}
+	if s.History[2].ReasoningContent != "" {
+		t.Error("completed-turn reasoning at index 2 must be stripped")
+	}
+	if s.History[5].ReasoningContent != reason {
+		t.Error("current-turn reasoning at index 5 (after last user) must stay intact")
+	}
+
+	// Single-user-turn loop during RewalkFrozen strips older reasoning while
+	// keeping trailing emergencyProtectTail (2) intact.
+	single := newCompactSession([]client.ChatMessage{
+		cmpStamped(cmpSystem("sys"), 0),
+		cmpStamped(cmpUser("long autonomous run"), 1),
+		{Role: "assistant", ReasoningContent: reason, ToolCalls: []client.ToolCall{cmpToolCall("s1")}},
+		cmpStamped(cmpToolResult("s1", "ok"), 3),
+		{Role: "assistant", ReasoningContent: reason, ToolCalls: []client.ToolCall{cmpToolCall("s2")}},
+		cmpStamped(cmpToolResult("s2", "ok"), 5),
+	})
+	if _, err := single.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, compaction.NewStore(), CompactionOptions{
+		StripOldReasoning: true,
+		RewalkFrozen:      true,
+	}); err != nil {
+		t.Fatalf("RewalkFrozen CompactContext() error = %v", err)
+	}
+	if single.History[2].ReasoningContent != "" {
+		t.Error("RewalkFrozen must strip older single-turn reasoning at index 2")
+	}
+	if single.History[4].ReasoningContent != reason {
+		t.Error("RewalkFrozen must preserve recent reasoning within emergencyProtectTail")
+	}
+}
+
+// ElideOldWriteArgs relocates large write_file/target_edit argument payloads
+// on older completed tool calls into valid JSON pointers without slice aliasing.
+func TestCompactContextElideOldWriteArgs(t *testing.T) {
+	fileBody := strings.Repeat("package demo\nfunc Line() {}\n", 100)
+	searchBlock := strings.Repeat("old_code_line()\n", 100)
+	replaceBlock := strings.Repeat("new_code_line()\n", 100)
+
+	writeArgs, _ := json.Marshal(map[string]any{"path": "a.go", "content": fileBody})
+	editArgs, _ := json.Marshal(map[string]any{"file": "b.go", "search": searchBlock, "replace": replaceBlock})
+	smallArgs, _ := json.Marshal(map[string]any{"path": "c.go", "content": "small"})
+	recentArgs, _ := json.Marshal(map[string]any{"path": "d.go", "content": fileBody})
+
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("sys"), 0),
+		cmpStamped(cmpUser("edit files"), 1),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{Index: 0, ID: "call_w", Type: "function", Function: client.FunctionCall{Name: "write_file", Arguments: string(writeArgs)}},
+			{Index: 1, ID: "call_e", Type: "function", Function: client.FunctionCall{Name: "target_edit", Arguments: string(editArgs)}},
+			{Index: 2, ID: "call_small", Type: "function", Function: client.FunctionCall{Name: "write_file", Arguments: string(smallArgs)}},
+		}), 2),
+		cmpStamped(cmpToolResult("call_w", "ok"), 3),
+		cmpStamped(cmpToolResult("call_e", "ok"), 4),
+		cmpStamped(cmpToolResult("call_small", "ok"), 5),
+		cmpStamped(cmpUser("recent edit"), 6),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{Index: 0, ID: "call_recent", Type: "function", Function: client.FunctionCall{Name: "write_file", Arguments: string(recentArgs)}},
+		}), 7),
+		cmpStamped(cmpToolResult("call_recent", "ok"), 8),
+	}
+	s := newCompactSession(fixture)
+	aliasedSlice := s.History[2].ToolCalls
+	origArg0 := aliasedSlice[0].Function.Arguments
+	store := compaction.NewStore()
+
+	rep, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, store, CompactionOptions{
+		ElideOldWriteArgs: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactContext() error = %v", err)
+	}
+	if rep.MessagesCompacted != 1 || rep.SegmentsElided != 3 || rep.TokensSaved <= 0 {
+		t.Fatalf("report = %+v, want 1 message / 3 elided write-arg fields", rep)
+	}
+	if aliasedSlice[0].Function.Arguments != origArg0 {
+		t.Fatal("CompactContext mutated caller's shared ToolCalls slice instead of cloning")
+	}
+
+	var gotWrite map[string]any
+	if err := json.Unmarshal([]byte(s.History[2].ToolCalls[0].Function.Arguments), &gotWrite); err != nil {
+		t.Fatalf("elided write_file args must stay valid JSON: %v", err)
+	}
+	ptrStr, _ := gotWrite["content"].(string)
+	if !strings.HasPrefix(ptrStr, "[[elided id=") {
+		t.Fatalf("write_file content = %q, want [[elided ...]] pointer", ptrStr)
+	}
+	p, ok := compaction.ParsePointer(ptrStr)
+	if !ok {
+		t.Fatalf("ParsePointer(%q) failed", ptrStr)
+	}
+	if restored, ok := store.Get(p.ID); !ok || restored != fileBody {
+		t.Errorf("store.Get(%q) mismatch (ok=%v)", p.ID, ok)
+	}
+
+	var gotEdit map[string]any
+	if err := json.Unmarshal([]byte(s.History[2].ToolCalls[1].Function.Arguments), &gotEdit); err != nil {
+		t.Fatalf("elided target_edit args must stay valid JSON: %v", err)
+	}
+	for _, k := range []string{"search", "replace"} {
+		v, _ := gotEdit[k].(string)
+		if !strings.HasPrefix(v, "[[elided id=") {
+			t.Errorf("target_edit %s = %q, want [[elided ...]] pointer", k, v)
+		}
+	}
+	if s.History[2].ToolCalls[2].Function.Arguments != string(smallArgs) {
+		t.Error("small write_file args must stay untouched")
+	}
+	if s.History[7].ToolCalls[0].Function.Arguments != string(recentArgs) {
+		t.Error("recent write_file inside protect tail must stay untouched")
+	}
+	wantAfter := historyMessageTokens(s.History)
+	if rep.TokensAfter != wantAfter {
+		t.Errorf("TokensAfter = %d, want exact %d", rep.TokensAfter, wantAfter)
+	}
+}
+
+// EvictOldestTurns archives oldest turn groups atomically, preserves system prompt
+// and trailing units, clamps CompactionHighWater safely, and avoids stacking markers.
+func TestSessionEvictOldestTurns(t *testing.T) {
+	fixture := []client.ChatMessage{
+		cmpStamped(cmpSystem("system prompt"), 0),
+		cmpStamped(cmpUser(cmpLongText("u1", 2)), 1),
+		cmpStamped(cmpAssistantWithCalls(cmpLongText("a1", 2), []client.ToolCall{cmpToolCall("c1")}), 2),
+		cmpStamped(cmpToolResult("c1", cmpLongText("t1", 2)), 3),
+		cmpStamped(cmpUser(cmpLongText("u2", 2)), 4),
+		cmpStamped(cmpAssistantWithCalls(cmpLongText("a2", 2), []client.ToolCall{cmpToolCall("c2")}), 5),
+		cmpStamped(cmpToolResult("c2", cmpLongText("t2", 2)), 6),
+		cmpStamped(cmpUser("latest user"), 7),
+		cmpStamped(cmpAssistant("latest reply"), 8),
+	}
+	s := newCompactSession(fixture)
+	s.SetCompactionHighWater(6) // froze through index 5
+	store := compaction.NewStore()
+
+	rep, err := s.EvictOldestTurns(store, 200)
+	if err != nil {
+		t.Fatalf("EvictOldestTurns() error = %v", err)
+	}
+	if rep.MessagesEvicted <= 0 || rep.TokensSaved <= 0 || rep.ArchiveID == "" {
+		t.Fatalf("unexpected EvictionReport: %+v", rep)
+	}
+	if s.History[0].Role != "system" {
+		t.Errorf("History[0] Role = %q, want system", s.History[0].Role)
+	}
+	if !strings.HasPrefix(s.History[1].Content.String(), evictionMarkerPrefix) {
+		t.Errorf("History[1] = %q, want eviction marker", s.History[1].Content.String())
+	}
+	if archived, ok := store.Get(rep.ArchiveID); !ok || !strings.Contains(archived, "u1 segment 00") {
+		t.Errorf("archive record missing or incomplete (ok=%v)", ok)
+	}
+	// Eviction never leaves orphaned tool results.
+	if sanitized := SanitizeForRequest(s.History); len(sanitized) != len(s.History) {
+		t.Errorf("SanitizeForRequest changed history length (%d -> %d); turn boundary broken", len(s.History), len(sanitized))
+	}
+	// High-water mark clamped safely so CompactContext never trips ErrFrozenPrefix.
+	if _, err := s.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, store, CompactionOptions{}); err != nil {
+		t.Fatalf("CompactContext after EvictOldestTurns failed: %v", err)
+	}
+
+	// Second eviction absorbs the old marker cleanly (markers never stack).
+	rep2, err := s.EvictOldestTurns(store, 200)
+	if err != nil {
+		t.Fatalf("second EvictOldestTurns() error = %v", err)
+	}
+	if rep2.MessagesEvicted <= 0 {
+		t.Fatalf("expected second eviction to evict another real unit: %+v", rep2)
+	}
+	markers := 0
+	for _, msg := range s.History {
+		if strings.HasPrefix(msg.Content.String(), evictionMarkerPrefix) {
+			markers++
+		}
+	}
+	if markers != 1 {
+		t.Errorf("marker count = %d, want exactly 1 (markers must never stack)", markers)
 	}
 }

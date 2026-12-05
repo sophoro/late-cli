@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"late/internal/client"
 	"late/internal/common"
+	"late/internal/session"
 )
 
 // context400Body is the OpenAI context-exhaustion error body.
@@ -41,19 +43,30 @@ func lengthSSEBody() string {
 	return "data: " + contextLengthChunk + "\n\ndata: [DONE]\n\n"
 }
 
-// countingCompactor records compaction invocations and returns a fixed
-// outcome. Runs off RunLoop's goroutine; the counter is atomic.
+// countingCompactor records compaction invocations and requests, returning a
+// fixed outcome. Runs off RunLoop's goroutine; access is synchronized.
 type countingCompactor struct {
 	runs atomic.Int64
 	free bool
+	mu   sync.Mutex
+	reqs []ContextCompactionRequest
 }
 
-func (c *countingCompactor) compact(ctx context.Context) (CompactionReport, error) {
+func (c *countingCompactor) compact(ctx context.Context, req ContextCompactionRequest) (CompactionReport, error) {
 	c.runs.Add(1)
+	c.mu.Lock()
+	c.reqs = append(c.reqs, req)
+	c.mu.Unlock()
 	if !c.free {
 		return CompactionReport{}, nil
 	}
 	return CompactionReport{TokensSaved: 500, MessagesCompacted: 2}, nil
+}
+
+func (c *countingCompactor) requests() []ContextCompactionRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]ContextCompactionRequest(nil), c.reqs...)
 }
 
 // mustContextClient builds a client whose context window is explicitly
@@ -123,6 +136,9 @@ func TestRunLoopContextGuardCompactsAndRetries(t *testing.T) {
 	}
 	if got := compactor.runs.Load(); got != 1 {
 		t.Errorf("compactor ran %d times, want exactly 1", got)
+	}
+	if reqs := compactor.requests(); len(reqs) != 1 || reqs[0].Session != sess || !reqs[0].Emergency {
+		t.Errorf("compactor requests = %+v, want single emergency request for sess", reqs)
 	}
 	if !compactedBeforeSecond.Load() {
 		t.Error("the second request must be served only after the compaction ran")
@@ -333,6 +349,9 @@ func TestRunLoopPredictiveCompactionBeforeFirstRequest(t *testing.T) {
 	if got := compactor.runs.Load(); got != 1 {
 		t.Errorf("compactor ran %d times, want exactly 1 (predictive, capped)", got)
 	}
+	if reqs := compactor.requests(); len(reqs) != 1 || reqs[0].Session != sess || reqs[0].Emergency {
+		t.Errorf("compactor requests = %+v, want single non-emergency predictive request for sess", reqs)
+	}
 	if got := rs.postCount(); got != 1 {
 		t.Errorf("server got %d POSTs, want 1 (the predictive run avoids the doomed request)", got)
 	}
@@ -375,6 +394,80 @@ func TestRunLoopPredictiveCompactionSkippedWithoutWindowOrHook(t *testing.T) {
 		}
 		if got := rs.postCount(); got != 1 {
 			t.Errorf("server got %d POSTs, want 1 (no heuristic → the request proceeds as always)", got)
+		}
+	})
+}
+
+// TestRunLoopContextGuardTargetsSubagentSession verifies that RunLoop hands
+// its own session (not a fixed root session) and the right Emergency mode to
+// the installed ContextCompactor on both reactive and predictive triggers.
+func TestRunLoopContextGuardTargetsSubagentSession(t *testing.T) {
+	t.Run("reactive passes subagent session with Emergency true", func(t *testing.T) {
+		var failureServed atomic.Bool
+		compactor := &countingCompactor{free: true}
+		installCompactor(t, compactor.compact)
+		rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if !failureServed.CompareAndSwap(false, true) {
+				serveSSE(w)
+				return
+			}
+			serveStatus(w, http.StatusBadRequest, "This model's maximum context length is 8192 tokens")
+		})
+
+		rootSess := newRetryTestSession(t, rs.server.URL)
+		subClient := client.NewClient(client.Config{BaseURL: rs.server.URL})
+		subSess := session.NewSubagentSession(subClient, "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent("subagent task")},
+		}, "")
+
+		res, err := RunLoop(noRetryCtx(t), subSess, 1, nil, nil, nil, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("RunLoop returned error: %v", err)
+		}
+		if res != "Hello world" {
+			t.Errorf("result = %q, want %q", res, "Hello world")
+		}
+		reqs := compactor.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("got %d compaction requests, want 1", len(reqs))
+		}
+		if reqs[0].Session != subSess || reqs[0].Session == rootSess {
+			t.Errorf("compactor targeted session %p, want subSess %p (not rootSess %p)", reqs[0].Session, subSess, rootSess)
+		}
+		if !reqs[0].Emergency {
+			t.Error("reactive context-exceeded recovery must set Emergency=true")
+		}
+	})
+
+	t.Run("predictive passes subagent session with Emergency false", func(t *testing.T) {
+		compactor := &countingCompactor{free: true}
+		installCompactor(t, compactor.compact)
+		rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serveSSE(w)
+		})
+
+		rootSess := newRetryTestSession(t, rs.server.URL)
+		subSess := session.NewSubagentSession(mustContextClient(t, rs.server.URL, 100), "", []client.ChatMessage{
+			{Role: "user", Content: client.TextContent("subagent task")},
+			{
+				Role:      "assistant",
+				Content:   client.TextContent(strings.Repeat("verbose subagent output ", 200)),
+				ToolCalls: []client.ToolCall{{Index: 0, ID: "call_1", Type: "function", Function: client.FunctionCall{Name: "Bash", Arguments: `{}`}}},
+			},
+		}, "")
+
+		if _, err := RunLoop(noRetryCtx(t), subSess, 1, nil, nil, nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("RunLoop returned error: %v", err)
+		}
+		reqs := compactor.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("got %d compaction requests, want 1", len(reqs))
+		}
+		if reqs[0].Session != subSess || reqs[0].Session == rootSess {
+			t.Errorf("compactor targeted session %p, want subSess %p (not rootSess %p)", reqs[0].Session, subSess, rootSess)
+		}
+		if reqs[0].Emergency {
+			t.Error("predictive pre-request compaction must set Emergency=false")
 		}
 	})
 }

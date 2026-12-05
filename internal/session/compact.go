@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -39,10 +40,12 @@ import (
 //     rewritten. A walk that would mutate a message below the mark (a stale
 //     mark over a shrunken history) fails loudly with ErrFrozenPrefix and
 //     changes nothing — the reference's FrozenPrefixError analog.
-//   - Pointer-bearing messages are final: any message whose content carries
-//     an [[elided …]] pointer (compaction.FindPointers) is skipped
-//     entirely — never re-segmented, never re-scored, never rewritten — so
-//     an earlier run's pointers cannot be nested or invalidated.
+//   - Existing pointers are preserved: [[elided …]] pointer lines inside a
+//     partially-compacted message (e.g., from tool-result admission) are kept
+//     verbatim — never re-segmented, never re-scored, never nested — while any
+//     non-pointer text regions around them exceeding minCompactChars remain
+//     compactable. Messages holding only pointers (and <= minCompactChars of
+//     non-pointer text) are skipped without touching the scorer.
 //   - Only a completing mutating walk advances the high-water mark (to the
 //     history length it covered): shadow runs mutate nothing and report
 //     only, mid-walk scorer aborts leave the mark where it was, and a
@@ -126,6 +129,21 @@ const (
 	// (compaction.DecisionClient.ScoreBatch fills every id; this only guards
 	// against a non-conforming HistoryScorer.)
 	keepScoreFallback = 1.0
+
+	// defaultWriteArgsProtectTail keeps the most recent N history messages'
+	// write_file / target_edit argument payloads inline so the model retains
+	// immediate visibility of recent edits.
+	defaultWriteArgsProtectTail = 4
+
+	// emergencyProtectTail keeps at least the trailing 2 history messages'
+	// reasoning and write-tool arguments intact even during RewalkFrozen
+	// emergency recovery.
+	emergencyProtectTail = 2
+
+	// evictionMarkerPrefix marks a synthetic user message emitted by
+	// EvictOldestTurns so subsequent evictions absorb and replace it instead
+	// of stacking markers.
+	evictionMarkerPrefix = "[context eviction:"
 )
 
 // HistoryScorer scores one batch of segments against an ongoing task. It is
@@ -260,6 +278,44 @@ type CompactionOptions struct {
 	// tripwires — the run summary itself remains the caller's append, as
 	// main.go's runner does).
 	ShadowLog *compaction.ShadowLog
+	// BypassTripwire disables the per-message Gate.MaxElideFraction veto. It
+	// is intended only for emergency ContextExceededError recovery, where
+	// refusing to compact a 100%-stale message forces an immediate unrecoverable
+	// failure. Protected-kind floors (GateFloorFor), the frozen prefix,
+	// protected tools, and pure-prose assistant protections remain active.
+	BypassTripwire bool
+	// RecencyWindow leaves the trailing N history messages unfrozen when
+	// advancing CompactionHighWater at the end of a completed mutating walk,
+	// so outputs that were still relevant on an earlier pass can be
+	// re-evaluated once later turns make them stale. Zero freezes through the
+	// entire covered history length (legacy behavior).
+	RecencyWindow int
+	// RewalkFrozen allows an emergency walk to revisit messages below
+	// CompactionHighWater starting at index 1 (preserving index 0 / system
+	// prompt byte-identical). Intended only for emergency ContextExceededError
+	// recovery when the uncovered tail alone cannot free enough room.
+	RewalkFrozen bool
+	// IsSuperseded optionally reports whether a tool call's output has been
+	// superseded by a later call whose replacement is already in context
+	// (Compaction Pipeline's SupersessionIndex). Non-protected tool results
+	// matching IsSuperseded elide directly without spending scorer calls or
+	// tripping MaxElideFraction.
+	IsSuperseded func(callID string) bool
+	// ExpandProtectTail protects expand tool results only while they fall
+	// within the trailing N history messages (i >= len(History)-ExpandProtectTail).
+	// When <= 0 (default), expand results remain permanently protected.
+	// activate_skill results stay permanently protected regardless.
+	ExpandProtectTail int
+	// StripOldReasoning clears ReasoningContent on assistant messages from
+	// completed earlier turns (strictly before the last user message on normal
+	// runs to keep active-turn interleaved thinking intact, or outside
+	// emergencyProtectTail when RewalkFrozen is true).
+	StripOldReasoning bool
+	// ElideOldWriteArgs relocates large (> minCompactChars) string payloads
+	// inside completed write_file ("content") and target_edit ("search",
+	// "replace") ToolCalls arguments into store on older assistant messages,
+	// keeping Function.Arguments valid JSON with [[elided …]] pointer values.
+	ElideOldWriteArgs bool
 }
 
 // CompactionReport summarizes one CompactContext run. In shadow mode the
@@ -389,6 +445,9 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 		return report, fmt.Errorf("compaction: high-water mark %d is beyond the %d-message history: %w", mark, len(s.History), ErrFrozenPrefix)
 	}
 	frozen := max(mark, frozenPrefix(len(s.History), opts.FrozenPercent))
+	if opts.RewalkFrozen && len(s.History) > 0 {
+		frozen = 1
+	}
 	// The scoring boundary is report material, not just a loop bound: every
 	// return path from here on (the nil-store return, both mid-walk aborts,
 	// and the clean tail) carries it, so a run that saved nothing can say how
@@ -397,7 +456,7 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 	// each return.
 	report.FrozenPrefix = frozen
 	// startLen is the history length this walk covers: a completing walk
-	// advances the mark to it (never mid-walk, never in shadow mode).
+	// advances the mark up to startLen (minus any RecencyWindow).
 	startLen := len(s.History)
 	report.MessagesScanned = len(s.History) - frozen
 
@@ -408,7 +467,7 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 	// key even when the walk stops early: the run summary the caller appends
 	// to the shadow log uses this digest, and the per-segment decisions the
 	// scorer logs share it.
-	task := compactionTask(s.History)
+	task := s.compactionTaskLocked()
 	report.TaskHash = compaction.HashTask(task)
 
 	if store == nil {
@@ -429,8 +488,20 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 	// activate_skill results unelidable on the tool-output path, and here
 	// the honest equivalent is to never even score them (a kept decision is
 	// guaranteed, not scored into).
+	lastUserIdx := -1
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+
 	originTool := make(map[string]string)
+	completedToolCalls := make(map[string]bool)
 	for i := range s.History {
+		if s.History[i].Role == "tool" && s.History[i].ToolCallID != "" {
+			completedToolCalls[s.History[i].ToolCallID] = true
+		}
 		for _, tc := range s.History[i].ToolCalls {
 			if tc.ID != "" && tc.Function.Name != "" {
 				originTool[tc.ID] = tc.Function.Name
@@ -439,204 +510,232 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 	}
 
 	for i := frozen; i < len(s.History); i++ {
-		// Unreachable while frozen >= mark holds (it is how frozen is
-		// computed); fail loudly rather than silently mutate the anchor if
-		// that computation ever regresses.
-		if i < mark {
+		// Unreachable while frozen >= mark holds (unless RewalkFrozen is armed
+		// for emergency recovery); fail loudly rather than silently mutate the
+		// anchor if that invariant ever regresses.
+		if !opts.RewalkFrozen && i < mark {
 			return report, fmt.Errorf("compaction: message %d sits below the high-water mark %d: %w", i, mark, ErrFrozenPrefix)
 		}
 		msg := &s.History[i]
+		msgCompacted := false
+
+		// Feature 2: strip ReasoningContent from completed prior turns (or
+		// non-tail assistant turns in RewalkFrozen emergency recovery).
+		if opts.StripOldReasoning && msg.Role == "assistant" && msg.ReasoningContent != "" {
+			stripEligible := (!opts.RewalkFrozen && lastUserIdx >= 0 && i < lastUserIdx) ||
+				(opts.RewalkFrozen && i < len(s.History)-emergencyProtectTail)
+			if stripEligible {
+				report.TokensAfter -= common.EstimateTokenCount(msg.ReasoningContent)
+				if !opts.ShadowOnly {
+					msg.ReasoningContent = ""
+				}
+				msgCompacted = true
+			}
+		}
+
+		// Feature 3: relocate oversized write_file / target_edit payloads in
+		// older completed ToolCalls arguments while keeping valid JSON.
+		if opts.ElideOldWriteArgs && msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
+			writeTail := max(opts.RecencyWindow, defaultWriteArgsProtectTail)
+			if opts.RewalkFrozen {
+				writeTail = emergencyProtectTail
+			}
+			if i < len(s.History)-writeTail {
+				updated, savedTok, elidedArgFields, storedArgBytes, changed := elideWriteToolCallArgs(msg.ToolCalls, completedToolCalls, store, opts.ShadowOnly)
+				if changed {
+					report.TokensAfter -= savedTok
+					report.SegmentsElided += elidedArgFields
+					report.StoreSize += storedArgBytes
+					if !opts.ShadowOnly {
+						msg.ToolCalls = updated
+					}
+					msgCompacted = true
+				}
+			}
+		}
+
+		// Feature 1: activate_skill stays permanently protected; expand results
+		// stay protected while within ExpandProtectTail (or permanently when <= 0).
+		skipContent := false
 		if msg.Role == "tool" {
-			if name, ok := originTool[msg.ToolCallID]; ok && protectedHistoryTool(name) {
-				// A protected tool's result (the skill's instructions, or
-				// bytes the agent explicitly asked back through expand):
-				// never re-segmented, never scored, never rewritten.
-				continue
-			}
-		}
-		// Already-elided messages are final: their pointers stand in history
-		// and their originals live in the store. Re-scoring one would let a
-		// pointer line become segment text and nest new pointers.
-		if len(compaction.FindPointers(msg.Content.Text)) > 0 {
-			continue
-		}
-		if !compactableContent(msg) {
-			continue
-		}
-		segs := compaction.SegmentSegments(msg.Content.Text, minCompactChars)
-		if len(segs) == 0 {
-			continue
-		}
-		items := make(map[string]compaction.Item, len(segs))
-		for _, seg := range segs {
-			items[seg.ID] = compaction.Item{Text: seg.Text, Tokens: seg.Tokens}
-		}
-		scores, err := scorer.ScoreBatch(ctx, task, items)
-		if err != nil {
-			var ae *compaction.Error
-			if errors.As(err, &ae) && ae.Kind == compaction.KindAuth {
-				// Auth (the reference's JevAuthError: 401/403 — bad or
-				// missing API key) is a session-level failure: no later
-				// message can score either, so continuing the walk would
-				// only fire one doomed request per message. Stop right
-				// here and surface the typed error; everything already
-				// rewritten stays rewritten.
-				return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
-			}
-			if !scoresComplete(items, scores) {
-				// Wholesale failure: the scorer returned no usable scores
-				// for this message. Fail-open mid-walk: stop the walk.
-				// Messages already rewritten stay rewritten — their pointers
-				// and stored originals are valid — and the error says how
-				// far the walk got.
-				return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
-			}
-			// Fail-open complete: every requested id came back (the
-			// pipeline's contract — unscoreable items are answered with
-			// keep-scores), so the scores are usable. Keep the walk going;
-			// the scorer's errors surface at the end.
-			walkErrs = append(walkErrs, err)
-		}
-		scored++
-		report.MessagesScored++
-
-		// Reference flush_run pattern (shared with the tool-output path via
-		// compaction.BuildElidedRun): consecutive below-threshold segments
-		// group into ONE run sharing a single record and pointer; kept
-		// segments flush the pending run and keep their exact text in place.
-		// Pointer lines stand exactly where the runs stood, so
-		// compaction.Reconstruct of the compacted text (with the store)
-		// restores the original byte for byte. Pointers are content
-		// addressed: id = ContentID(runText, salt="", "r"). The salt is
-		// empty deliberately — content addressing is per-text, and the
-		// history walk has no stable origin ref to namespace it with; the
-		// same run text always maps to the same id.
-		var (
-			pointers   []string
-			stored     int
-			elidedSegs int
-			b          strings.Builder
-			run        []compaction.Segment
-		)
-		flushRun := func() {
-			if len(run) == 0 {
-				return
-			}
-			er := compaction.BuildElidedRun(run, "")
-			pointers = append(pointers, er.Pointer)
-			stored += len(er.Text)
-			elidedSegs += er.Segments
-			if !opts.ShadowOnly {
-				// The record mirrors the reference store.py Record for a
-				// history-elided run: kind elided_segment, origin
-				// "history" (the walk has no finer ref to attribute the
-				// run to), the run's token count and pointer summary, and
-				// the contributing segment ids the outcomes ledger
-				// attributes back to. CreatedTurn stays 0 — turn plumbing
-				// does not exist yet.
-				store.PutRecord(compaction.Record{
-					ID:          er.ID,
-					Text:        er.Text,
-					Kind:        compaction.RecordKindElidedSegment,
-					Origin:      compaction.Origin{Source: compaction.OriginSourceHistory},
-					Tokens:      er.Tokens,
-					CreatedTurn: 0,
-					Summary:     er.Summary,
-					SegmentIDs:  er.SegmentIDs,
-				})
-			}
-			b.WriteString(er.Pointer)
-			b.WriteString("\n")
-			run = run[:0]
-		}
-		// Per-segment scores and the elide floor — the gate's protected-kind
-		// floor when a gate is set (compaction.GateFloorFor: the protected
-		// floor for stacktrace/diff segments, else the keep threshold), the
-		// flat Threshold for the legacy nil-gate walk — then the shared
-		// paragraph-atomicity decision (same rule as the tool-output path):
-		// pieces cut from the same oversized paragraph share ONE decision,
-		// made on the minimum sibling score — one low piece elides the whole
-		// paragraph (stored whole, restorable whole through the pointer), so
-		// a cut JSON blob is never partially elided into an unparseable
-		// remnant, and pieces above the floor keep the paragraph fully.
-		segScores := make([]float64, len(segs))
-		segFloors := make([]float64, len(segs))
-		for i, seg := range segs {
-			score, ok := scores[seg.ID]
-			if !ok {
-				score = keepScoreFallback
-			}
-			segScores[i] = score
-			if opts.Gate != nil {
-				segFloors[i] = compaction.GateFloorFor(*opts.Gate, seg.Kind)
-			} else {
-				segFloors[i] = opts.Threshold
-			}
-		}
-		elide := compaction.AtomicElideDecisions(segs, segScores, segFloors)
-
-		// The max-elide-fraction tripwire (the tool-output path's gate
-		// guard, mirrored per MESSAGE): a scorer that wants to drop more
-		// than MaxElideFraction of a message's tokens is wrong more often
-		// than not — and one broken score map could gut a message
-		// wholesale. Distrust it: elide nothing in the message, count the
-		// tripwire in the report, and shadow-log the override when a log is
-		// threaded. The gate owns the decision: the legacy nil-gate walk
-		// never trips.
-		if opts.Gate != nil && opts.Gate.MaxElideFraction > 0 {
-			var totalTokens, elidedTokens int
-			for i, seg := range segs {
-				totalTokens += seg.Tokens
-				if elide[i] {
-					elidedTokens += seg.Tokens
-				}
-			}
-			if totalTokens > 0 && float64(elidedTokens) > opts.Gate.MaxElideFraction*float64(totalTokens) {
-				for i := range elide {
-					elide[i] = false
-				}
-				report.Tripwires++
-				if opts.ShadowLog != nil {
-					// Best-effort, exactly like the pipeline's logTripwire:
-					// logging must not be able to break compaction, and the
-					// tripwire has already done its job by the time this
-					// runs.
-					_ = opts.ShadowLog.Append(compaction.ShadowEntry{
-						TS:       time.Now(),
-						TaskHash: report.TaskHash,
-						Tokens:   totalTokens,
-						Type:     compaction.EntryTypeTripwire,
-						Action:   compaction.TripwireAction,
-					})
-				}
+			if name, ok := originTool[msg.ToolCallID]; ok && protectedHistoryTool(name, i, len(s.History), opts.ExpandProtectTail) {
+				skipContent = true
 			}
 		}
 
-		for i, seg := range segs {
-			if !elide[i] {
+		if !skipContent && compactableContent(msg) {
+			// Existing [[elided …]] pointer lines (such as admission pointers)
+			// are preserved verbatim so pointers are never re-scored or nested,
+			// while non-pointer spans exceeding minCompactChars remain eligible.
+			pieces, segs := segmentMessagePreservingPointers(msg.Content.Text, minCompactChars)
+			if len(segs) > 0 {
+				superseded := msg.Role == "tool" && msg.ToolCallID != "" &&
+					opts.IsSuperseded != nil && opts.IsSuperseded(msg.ToolCallID)
+
+				var scores map[string]float64
+				if !superseded {
+					items := make(map[string]compaction.Item, len(segs))
+					for _, seg := range segs {
+						items[seg.ID] = compaction.Item{Text: seg.Text, Tokens: seg.Tokens}
+					}
+					var err error
+					scores, err = scorer.ScoreBatch(ctx, task, items)
+					if err != nil {
+						var ae *compaction.Error
+						if errors.As(err, &ae) && ae.Kind == compaction.KindAuth {
+							if msgCompacted {
+								report.MessagesCompacted++
+							}
+							if !opts.ShadowOnly && report.MessagesCompacted > 0 {
+								s.historyGen.Add(1)
+							}
+							return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
+						}
+						if !scoresComplete(items, scores) {
+							if msgCompacted {
+								report.MessagesCompacted++
+							}
+							if !opts.ShadowOnly && report.MessagesCompacted > 0 {
+								s.historyGen.Add(1)
+							}
+							return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
+						}
+						walkErrs = append(walkErrs, err)
+					}
+					scored++
+					report.MessagesScored++
+				}
+
+				// Attribute relocated tool results to their producing tool + call id so
+				// recall/expand/retrieve keep full provenance alongside extracted names.
+				origin := compaction.Origin{Source: compaction.OriginSourceHistory}
+				if msg.Role == "tool" && msg.ToolCallID != "" {
+					origin.Ref = msg.ToolCallID
+					if name, ok := originTool[msg.ToolCallID]; ok {
+						origin.Source = compaction.OriginSourceToolPrefix + name
+					}
+				}
+
+				var (
+					pointers   []string
+					stored     int
+					elidedSegs int
+					b          strings.Builder
+					run        []compaction.Segment
+				)
+				flushRun := func() {
+					if len(run) == 0 {
+						return
+					}
+					er := compaction.BuildElidedRun(run, "")
+					pointers = append(pointers, er.Pointer)
+					stored += len(er.Text)
+					elidedSegs += er.Segments
+					if !opts.ShadowOnly {
+						names := compaction.ExtractNames(er.Text, compaction.DefaultNameLimit)
+						if len(names) == 0 {
+							names = nil
+						}
+						store.PutRecord(compaction.Record{
+							ID:          er.ID,
+							Text:        er.Text,
+							Kind:        compaction.RecordKindElidedSegment,
+							Origin:      origin,
+							Tokens:      er.Tokens,
+							CreatedTurn: 0,
+							Summary:     er.Summary,
+							SegmentIDs:  er.SegmentIDs,
+							Names:       names,
+						})
+					}
+					b.WriteString(er.Pointer)
+					b.WriteString("\n")
+					run = run[:0]
+				}
+
+				var elide []bool
+				if superseded {
+					elide = make([]bool, len(segs))
+					for k := range elide {
+						elide[k] = true
+					}
+				} else {
+					segScores := make([]float64, len(segs))
+					segFloors := make([]float64, len(segs))
+					for k, seg := range segs {
+						score, ok := scores[seg.ID]
+						if !ok {
+							score = keepScoreFallback
+						}
+						segScores[k] = score
+						if opts.Gate != nil {
+							segFloors[k] = compaction.GateFloorFor(*opts.Gate, seg.Kind)
+						} else {
+							segFloors[k] = opts.Threshold
+						}
+					}
+					elide = compaction.AtomicElideDecisions(segs, segScores, segFloors)
+
+					if opts.Gate != nil && opts.Gate.MaxElideFraction > 0 && !opts.BypassTripwire {
+						var totalTokens, elidedTokens int
+						for k, seg := range segs {
+							totalTokens += seg.Tokens
+							if elide[k] {
+								elidedTokens += seg.Tokens
+							}
+						}
+						if totalTokens > 0 && float64(elidedTokens) > opts.Gate.MaxElideFraction*float64(totalTokens) {
+							for k := range elide {
+								elide[k] = false
+							}
+							report.Tripwires++
+							if opts.ShadowLog != nil {
+								_ = opts.ShadowLog.Append(compaction.ShadowEntry{
+									TS:       time.Now(),
+									TaskHash: report.TaskHash,
+									Tokens:   totalTokens,
+									Type:     compaction.EntryTypeTripwire,
+									Action:   compaction.TripwireAction,
+								})
+							}
+						}
+					}
+				}
+
+				for _, p := range pieces {
+					if p.segIdx < 0 {
+						flushRun()
+						b.WriteString(p.literal)
+						continue
+					}
+					if !elide[p.segIdx] {
+						flushRun()
+						b.WriteString(segs[p.segIdx].Text)
+						continue
+					}
+					run = append(run, segs[p.segIdx])
+				}
 				flushRun()
-				b.WriteString(seg.Text)
-				continue
+				if len(pointers) > 0 {
+					compacted := b.String()
+					report.SegmentsElided += elidedSegs
+					report.StoreSize += stored
+					report.TokensAfter -= common.EstimateTokenCount(msg.Content.Text) - common.EstimateTokenCount(compacted)
+					if !opts.ShadowOnly {
+						msg.Content = client.TextContent(compacted)
+					}
+					msgCompacted = true
+				}
 			}
-			run = append(run, seg)
 		}
-		flushRun()
-		if len(pointers) == 0 {
-			continue
-		}
-		compacted := b.String()
 
-		report.MessagesCompacted++
-		report.SegmentsElided += elidedSegs
-		report.StoreSize += stored
-		// Only Content.Text changes, so the per-message token delta is the
-		// text delta — exact for both the mutating and the shadow run.
-		report.TokensAfter -= common.EstimateTokenCount(msg.Content.Text) - common.EstimateTokenCount(compacted)
-		if !opts.ShadowOnly {
-			// In-place content swap: Role, ToolCalls, ToolCallID
-			// and ReasoningContent are preserved; only Content shrinks.
-			msg.Content = client.TextContent(compacted)
+		if msgCompacted {
+			report.MessagesCompacted++
 		}
+	}
+
+	if !opts.ShadowOnly && report.MessagesCompacted > 0 {
+		s.historyGen.Add(1)
 	}
 
 	report.TokensSaved = report.TokensBefore - report.TokensAfter
@@ -650,7 +749,7 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 	// compacted version of which never reached disk: the next run starts at
 	// the mark and can never re-walk them. With this order a crash in the
 	// gap leaves the mark where it was, and the next run re-walks the
-	// uncovered tail, where pointer-bearing messages are skipped and
+	// uncovered tail, where existing pointer lines are preserved verbatim and
 	// PutRecord is idempotent, so nothing is ever rewritten twice. A failed
 	// history save keeps the mark (and reports the error); a failed mark
 	// write surfaces via UpdateCompactionHighWater, which rolls its
@@ -667,8 +766,15 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 				walkErrs = append(walkErrs, fmt.Errorf("saving compacted history: %w", err))
 			}
 		}
-		if saveErr == nil && startLen > mark {
-			if err := s.UpdateCompactionHighWater(startLen); err != nil {
+		advanceTo := startLen
+		if opts.RecencyWindow > 0 {
+			advanceTo = startLen - opts.RecencyWindow
+			if advanceTo < frozen {
+				advanceTo = frozen
+			}
+		}
+		if saveErr == nil && advanceTo > mark {
+			if err := s.UpdateCompactionHighWater(advanceTo); err != nil {
 				walkErrs = append(walkErrs, fmt.Errorf("persisting compaction high-water mark: %w", err))
 			}
 		}
@@ -679,14 +785,17 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 }
 
 // protectedHistoryTool reports whether a tool result produced by toolName
-// must never be compacted by the history walk: activate_skill
-// (compaction.ProtectedTool — the result IS the skill's instructions, what
-// the agent was told to follow) and expand (tool.ExpandToolName — the agent
-// explicitly asked those bytes back, so eliding them would undo a request
-// the agent just made). Such results are skipped before segmentation: a
-// kept decision is guaranteed, not scored into.
-func protectedHistoryTool(toolName string) bool {
-	return compaction.ProtectedTool(toolName) || toolName == tool.ExpandToolName
+// at msgIdx must not have its Content compacted: activate_skill is always
+// protected, and expand results are protected while within expandProtectTail
+// (or permanently when expandProtectTail <= 0).
+func protectedHistoryTool(toolName string, msgIdx, historyLen, expandProtectTail int) bool {
+	if compaction.ProtectedTool(toolName) {
+		return true
+	}
+	if toolName == tool.ExpandToolName {
+		return expandProtectTail <= 0 || msgIdx >= historyLen-expandProtectTail
+	}
+	return false
 }
 
 // scoresComplete reports whether scores answers every id in items — the
@@ -759,12 +868,130 @@ func compactableContent(msg *client.ChatMessage) bool {
 // against: the last user message's content truncated to maxTaskChars runes,
 // or compactionTaskFallback when the history has no user message.
 func compactionTask(history []client.ChatMessage) string {
+	return compactionTaskWithStep(history, "")
+}
+
+// compactionTaskWithStep refines the scoring task for long multi-step runs:
+// when an active unfinished todo exists or multiple assistant turns have
+// elapsed since the last user message, it combines the user goal with the
+// current active step so completed work naturally cools down. Single-turn
+// histories without an active todo keep the exact last-user-message task.
+func compactionTaskWithStep(history []client.ChatMessage, activeTodo string) string {
+	lastUserIdx := -1
+	userText := ""
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].Role == "user" {
-			return truncateRunes(history[i].Content.String(), maxTaskChars)
+			txt := history[i].Content.String()
+			if strings.HasPrefix(txt, evictionMarkerPrefix) {
+				continue
+			}
+			lastUserIdx = i
+			userText = txt
+			break
 		}
 	}
-	return compactionTaskFallback
+	if lastUserIdx < 0 {
+		if activeTodo != "" {
+			return formatTaskWithStep("", activeTodo)
+		}
+		if step := latestAssistantStep(history); step != "" {
+			return formatTaskWithStep("", step)
+		}
+		return compactionTaskFallback
+	}
+	if activeTodo != "" {
+		return formatTaskWithStep(userText, activeTodo)
+	}
+	assistantTurns := 0
+	for i := lastUserIdx + 1; i < len(history); i++ {
+		if history[i].Role == "assistant" {
+			assistantTurns++
+		}
+	}
+	if assistantTurns < 2 {
+		return truncateRunes(userText, maxTaskChars)
+	}
+	if step := latestAssistantStep(history[lastUserIdx+1:]); step != "" {
+		return formatTaskWithStep(userText, step)
+	}
+	return truncateRunes(userText, maxTaskChars)
+}
+
+func formatTaskWithStep(userText, step string) string {
+	goal := truncateRunes(strings.TrimSpace(userText), 200)
+	cur := truncateRunes(strings.TrimSpace(step), 280)
+	if goal == "" {
+		return truncateRunes("Current step: "+cur, maxTaskChars)
+	}
+	return truncateRunes(goal+"\nCurrent step: "+cur, maxTaskChars)
+}
+
+func latestAssistantStep(tail []client.ChatMessage) string {
+	for i := len(tail) - 1; i >= 0; i-- {
+		msg := tail[i]
+		if msg.Role != "assistant" {
+			continue
+		}
+		text := stripPointerLines(msg.Content.String())
+		text = strings.Join(strings.Fields(text), " ")
+		if text != "" {
+			return text
+		}
+		if len(msg.ToolCalls) > 0 {
+			names := make([]string, 0, len(msg.ToolCalls))
+			for _, tc := range msg.ToolCalls {
+				if tc.Function.Name != "" {
+					names = append(names, tc.Function.Name)
+				}
+			}
+			if len(names) > 0 {
+				return "calling " + strings.Join(names, ", ")
+			}
+		}
+	}
+	return ""
+}
+
+func stripPointerLines(text string) string {
+	spans := compaction.FindPointerLineSpans(text)
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		b.WriteString(text[pos:sp[0]])
+		b.WriteByte(' ')
+		pos = sp[1]
+	}
+	b.WriteString(text[pos:])
+	return b.String()
+}
+
+func (s *Session) activeTodoText() string {
+	if s == nil || s.Registry == nil {
+		return ""
+	}
+	t := s.Registry.Get("list_todos")
+	if t == nil {
+		return ""
+	}
+	provider, ok := t.(interface{ GetTodos() []common.TodoItem })
+	if !ok {
+		return ""
+	}
+	for _, item := range provider.GetTodos() {
+		if !item.Done {
+			if txt := strings.TrimSpace(item.Text); txt != "" {
+				return txt
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Session) compactionTaskLocked() string {
+	return compactionTaskWithStep(s.History, s.activeTodoText())
 }
 
 // truncateRunes cuts s to at most max runes, rune-safe and without a suffix.
@@ -788,10 +1015,404 @@ func historyMessageTokens(history []client.ChatMessage) int {
 }
 
 // CompactionTask exports the scorer's task derivation for wiring that
-// lives outside the session package (the recall tool's task digest): the
-// last user message's content, truncated, or the standard fallback.
+// lives outside the session package (the recall tool's task digest).
 func (s *Session) CompactionTask() string {
 	s.historyMu.Lock()
 	defer s.historyMu.Unlock()
-	return compactionTask(s.History)
+	return s.compactionTaskLocked()
+}
+
+// compactPiece is either a verbatim literal span (segIdx == -1, e.g. an
+// existing [[elided …]] pointer line or untouched interstitial whitespace) or
+// a reference to segs[segIdx] produced from a non-pointer region.
+type compactPiece struct {
+	literal string
+	segIdx  int
+}
+
+// segmentMessagePreservingPointers segments only the non-pointer regions of
+// text when text already carries [[elided …]] pointers (such as admission
+// pointers). Existing pointer lines are returned as verbatim literal pieces so
+// they are never passed to the scorer or nested inside new pointers, while
+// segment IDs, byte offsets, 1-based line numbers, and paragraph atomicity
+// groups are kept disjoint across regions. Messages without enough non-pointer
+// text (> maxSegChars) return (nil, nil) so pointer-only messages skip scoring.
+func segmentMessagePreservingPointers(text string, maxSegChars int) ([]compactPiece, []compaction.Segment) {
+	pointerSpans := compaction.FindPointerLineSpans(text)
+	if len(pointerSpans) == 0 {
+		segs := compaction.SegmentSegments(text, maxSegChars)
+		if len(segs) == 0 {
+			return nil, nil
+		}
+		pieces := make([]compactPiece, 0, len(segs)+2)
+		if segs[0].StartByte > 0 {
+			pieces = append(pieces, compactPiece{literal: text[:segs[0].StartByte], segIdx: -1})
+		}
+		for i := range segs {
+			pieces = append(pieces, compactPiece{segIdx: i})
+		}
+		if lastEnd := segs[len(segs)-1].EndByte; lastEnd < len(text) {
+			pieces = append(pieces, compactPiece{literal: text[lastEnd:], segIdx: -1})
+		}
+		return pieces, segs
+	}
+
+	pointerBytes := 0
+	for _, sp := range pointerSpans {
+		pointerBytes += sp[1] - sp[0]
+	}
+	if len(text)-pointerBytes <= maxSegChars {
+		return nil, nil
+	}
+
+	var (
+		pieces    []compactPiece
+		segs      []compaction.Segment
+		pos       int
+		cursor    int
+		newlines  int
+		nextSegID int
+		nextGroup int
+	)
+
+	appendRegion := func(regionStart, regionEnd int) {
+		if regionStart >= regionEnd {
+			return
+		}
+		regionText := text[regionStart:regionEnd]
+		regionSegs := compaction.SegmentSegments(regionText, maxSegChars)
+		if len(regionSegs) == 0 {
+			pieces = append(pieces, compactPiece{literal: regionText, segIdx: -1})
+			return
+		}
+		newlines += strings.Count(text[cursor:regionStart], "\n")
+		cursor = regionStart
+		if regionSegs[0].StartByte > 0 {
+			pieces = append(pieces, compactPiece{literal: regionText[:regionSegs[0].StartByte], segIdx: -1})
+		}
+		maxGroupInRegion := 0
+		for _, seg := range regionSegs {
+			nextSegID++
+			seg.ID = fmt.Sprintf("seg-%d", nextSegID)
+			seg.StartByte += regionStart
+			seg.EndByte += regionStart
+			seg.LineStart += newlines
+			seg.LineEnd += newlines
+			if seg.Group > 0 {
+				if seg.Group > maxGroupInRegion {
+					maxGroupInRegion = seg.Group
+				}
+				seg.Group += nextGroup
+			}
+			segs = append(segs, seg)
+			pieces = append(pieces, compactPiece{segIdx: len(segs) - 1})
+		}
+		nextGroup += maxGroupInRegion
+		if lastEnd := regionSegs[len(regionSegs)-1].EndByte; lastEnd < len(regionText) {
+			pieces = append(pieces, compactPiece{literal: regionText[lastEnd:], segIdx: -1})
+		}
+	}
+
+	for _, sp := range pointerSpans {
+		appendRegion(pos, sp[0])
+		pieces = append(pieces, compactPiece{literal: text[sp[0]:sp[1]], segIdx: -1})
+		pos = sp[1]
+	}
+	appendRegion(pos, len(text))
+
+	if len(segs) == 0 {
+		return nil, nil
+	}
+	return pieces, segs
+}
+
+// elideWriteToolCallArgs elides oversized (> minCompactChars) string payload
+// fields inside completed write_file ("content") and target_edit ("search",
+// "replace") arguments, keeping Function.Arguments valid JSON and cloning calls
+// before mutating.
+func elideWriteToolCallArgs(calls []client.ToolCall, completed map[string]bool, store ElideStore, shadowOnly bool) (updated []client.ToolCall, tokensSaved, elidedFields, storedBytes int, changed bool) {
+	if store == nil || len(calls) == 0 {
+		return calls, 0, 0, 0, false
+	}
+
+	targetKeysFor := func(name string) []string {
+		switch strings.ToLower(name) {
+		case "write_file":
+			return []string{"content"}
+		case "target_edit":
+			return []string{"search", "replace"}
+		default:
+			return nil
+		}
+	}
+
+	for idx, tc := range calls {
+		if tc.ID == "" || !completed[tc.ID] {
+			continue
+		}
+		keys := targetKeysFor(tc.Function.Name)
+		if len(keys) == 0 || len(tc.Function.Arguments) <= minCompactChars {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &obj); err != nil || obj == nil {
+			continue
+		}
+
+		var pending []compaction.Record
+		for _, k := range keys {
+			val, ok := obj[k].(string)
+			if !ok || len(val) <= minCompactChars || len(compaction.FindPointers(val)) > 0 {
+				continue
+			}
+			tok := common.EstimateTokenCount(val)
+			summary := compaction.Summarise(val, compaction.SummaryMaxChars)
+			id := compaction.ContentID(val, "arg:"+tc.Function.Name, "r")
+			ptr := compaction.FormatPointer(compaction.Pointer{
+				ID:      id,
+				Tokens:  tok,
+				Summary: summary,
+			})
+			obj[k] = ptr
+			names := compaction.ExtractNames(val, compaction.DefaultNameLimit)
+			if len(names) == 0 {
+				names = nil
+			}
+			pending = append(pending, compaction.Record{
+				ID:      id,
+				Text:    val,
+				Kind:    compaction.RecordKindElidedSegment,
+				Origin:  compaction.Origin{Source: compaction.OriginSourceToolPrefix + tc.Function.Name, Ref: tc.ID},
+				Tokens:  tok,
+				Summary: summary,
+				Names:   names,
+			})
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		marshaled, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		newArgs := string(marshaled)
+		oldTok := common.EstimateTokenCount(tc.Function.Arguments)
+		newTok := common.EstimateTokenCount(newArgs)
+		if newTok >= oldTok {
+			continue
+		}
+
+		if !changed {
+			updated = make([]client.ToolCall, len(calls))
+			copy(updated, calls)
+			changed = true
+		}
+		updated[idx].Function.Arguments = newArgs
+		tokensSaved += oldTok - newTok
+		elidedFields += len(pending)
+		for _, rec := range pending {
+			storedBytes += len(rec.Text)
+			if !shadowOnly {
+				store.PutRecord(rec)
+			}
+		}
+	}
+	return updated, tokensSaved, elidedFields, storedBytes, changed
+}
+
+// EvictionReport summarizes one last-resort EvictOldestTurns pass.
+type EvictionReport struct {
+	MessagesEvicted int
+	TokensBefore    int
+	TokensAfter     int
+	TokensSaved     int
+	ArchiveID       string
+}
+
+// EvictOldestTurns is the last-resort emergency fallback when lossless JEV
+// compaction still cannot fit history into the model's context window. It
+// archives the oldest atomic turn groups (preserving leading system prompt and
+// at least the trailing two non-marker turn units, and never splitting an
+// assistant(ToolCalls)->tool group) into store, replaces them with a single
+// compact user marker carrying the archive pointer, and clamps
+// CompactionHighWater safely.
+func (s *Session) EvictOldestTurns(store ElideStore, targetTokensToFree int) (EvictionReport, error) {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+
+	tokensBefore := historyMessageTokens(s.History)
+	startIdx := 0
+	if len(s.History) > 0 && s.History[0].Role == "system" {
+		startIdx = 1
+	}
+
+	type turnUnit struct {
+		start  int
+		end    int
+		tokens int
+		marker bool
+	}
+	var units []turnUnit
+	for i := startIdx; i < len(s.History); {
+		if s.History[i].Role == "assistant" {
+			end := i + 1
+			for end < len(s.History) && s.History[end].Role == "tool" {
+				end++
+			}
+			tok := 0
+			for k := i; k < end; k++ {
+				tok += common.EstimateMessageTokens(s.History[k])
+			}
+			units = append(units, turnUnit{start: i, end: end, tokens: tok})
+			i = end
+			continue
+		}
+		tok := common.EstimateMessageTokens(s.History[i])
+		isMarker := s.History[i].Role == "user" && strings.HasPrefix(s.History[i].Content.String(), evictionMarkerPrefix)
+		units = append(units, turnUnit{start: i, end: i + 1, tokens: tok, marker: isMarker})
+		i++
+	}
+
+	const minKeepUnits = 2
+	keptNonMarker := 0
+	maxEvictUnitIdx := 0
+	for k := len(units) - 1; k >= 0; k-- {
+		if !units[k].marker {
+			keptNonMarker++
+			if keptNonMarker == minKeepUnits {
+				maxEvictUnitIdx = k
+				break
+			}
+		}
+	}
+	if maxEvictUnitIdx <= 0 {
+		return EvictionReport{TokensBefore: tokensBefore, TokensAfter: tokensBefore}, nil
+	}
+
+	if targetTokensToFree <= 0 {
+		targetTokensToFree = max(1, tokensBefore*25/100)
+	}
+
+	evictUnitEnd := 0
+	evictedTokens := 0
+	evictedRealMsgs := 0
+	for evictUnitEnd < maxEvictUnitIdx {
+		u := units[evictUnitEnd]
+		evictedTokens += u.tokens
+		if !u.marker {
+			evictedRealMsgs += u.end - u.start
+		}
+		evictUnitEnd++
+		if evictedRealMsgs > 0 && evictedTokens >= targetTokensToFree {
+			break
+		}
+	}
+	if evictedRealMsgs == 0 {
+		return EvictionReport{TokensBefore: tokensBefore, TokensAfter: tokensBefore}, nil
+	}
+
+	evictEnd := units[evictUnitEnd-1].end
+
+	var arch strings.Builder
+	for idx := startIdx; idx < evictEnd; idx++ {
+		m := s.History[idx]
+		fmt.Fprintf(&arch, "=== [%d] %s", idx, m.Role)
+		if m.ToolCallID != "" {
+			fmt.Fprintf(&arch, " (%s)", m.ToolCallID)
+		}
+		arch.WriteString(" ===\n")
+		if text := m.Content.String(); text != "" {
+			arch.WriteString(text)
+			if !strings.HasSuffix(text, "\n") {
+				arch.WriteByte('\n')
+			}
+		}
+		for _, tc := range m.ToolCalls {
+			fmt.Fprintf(&arch, "tool_call %s(%s): %s\n", tc.Function.Name, tc.ID, tc.Function.Arguments)
+		}
+		if m.ReasoningContent != "" {
+			fmt.Fprintf(&arch, "reasoning: %s\n", m.ReasoningContent)
+		}
+	}
+	archiveText := arch.String()
+
+	var archiveID string
+	var markerText string
+	if store != nil {
+		archTokens := common.EstimateTokenCount(archiveText)
+		summary := compaction.Summarise(archiveText, compaction.SummaryMaxChars)
+		archiveID = compaction.ContentID(archiveText, "evict", "r")
+		names := compaction.ExtractNames(archiveText, compaction.DefaultNameLimit)
+		if len(names) == 0 {
+			names = nil
+		}
+		store.PutRecord(compaction.Record{
+			ID:      archiveID,
+			Text:    archiveText,
+			Kind:    compaction.RecordKindElidedSegment,
+			Origin:  compaction.Origin{Source: compaction.OriginSourceHistory},
+			Tokens:  archTokens,
+			Summary: summary,
+			Names:   names,
+		})
+		ptrLine := compaction.FormatPointer(compaction.Pointer{
+			ID:      archiveID,
+			Tokens:  archTokens,
+			Summary: summary,
+		})
+		markerText = fmt.Sprintf("%s %d earlier messages archived (~%d tokens); use expand tool with id=%s if details are needed]\n%s",
+			evictionMarkerPrefix, evictedRealMsgs, evictedTokens, archiveID, ptrLine)
+	} else {
+		markerText = fmt.Sprintf("%s %d earlier messages omitted (~%d tokens) to fit context window]",
+			evictionMarkerPrefix, evictedRealMsgs, evictedTokens)
+	}
+
+	markerMsg := client.ChatMessage{
+		Role:      "user",
+		Content:   client.TextContent(markerText),
+		Timestamp: time.Now().Format(time.RFC3339),
+	}
+	newHistory := make([]client.ChatMessage, 0, startIdx+1+len(s.History)-evictEnd)
+	newHistory = append(newHistory, s.History[:startIdx]...)
+	newHistory = append(newHistory, markerMsg)
+	newHistory = append(newHistory, s.History[evictEnd:]...)
+	s.History = newHistory
+	s.historyGen.Add(1)
+
+	removedCount := evictEnd - startIdx
+	if oldMark := s.CompactionHighWater(); oldMark > startIdx {
+		var newMark int
+		if oldMark <= evictEnd {
+			newMark = startIdx + 1
+		} else {
+			newMark = oldMark - (removedCount - 1)
+		}
+		if newMark > len(s.History) {
+			newMark = len(s.History)
+		}
+		s.ClampCompactionHighWater(newMark)
+	}
+
+	var errs []error
+	var saveErr error
+	if s.HistoryPath != "" {
+		if err := SaveHistory(s.HistoryPath, s.History); err != nil {
+			saveErr = err
+			errs = append(errs, fmt.Errorf("saving evicted history: %w", err))
+		}
+		if !s.skipMetadata && saveErr == nil {
+			if err := s.UpdateSessionMetadata(); err != nil {
+				errs = append(errs, fmt.Errorf("updating session metadata after eviction: %w", err))
+			}
+		}
+	}
+
+	tokensAfter := historyMessageTokens(s.History)
+	return EvictionReport{
+		MessagesEvicted: evictedRealMsgs,
+		TokensBefore:    tokensBefore,
+		TokensAfter:     tokensAfter,
+		TokensSaved:     tokensBefore - tokensAfter,
+		ArchiveID:       archiveID,
+	}, errors.Join(errs...)
 }

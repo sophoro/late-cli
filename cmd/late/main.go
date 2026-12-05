@@ -1168,7 +1168,7 @@ func main() {
 	// this closure with one wrapping the history runner (mutating mode
 	// only), and recovery starts working with no executor change.
 	// Process-wide like every executor hook (root + subagents share it).
-	executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
+	executor.SetContextCompactor(func(ctx context.Context, _ executor.ContextCompactionRequest) (executor.CompactionReport, error) {
 		return executor.CompactionReport{}, executor.ErrCompactionUnavailable
 	})
 
@@ -1275,8 +1275,9 @@ func main() {
 			// expand tool's id space.
 			compactionStore = compaction.NewStore()
 		}
-		historyRunner := historyCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
-			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate)
+		historyRunner := newHistoryCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
+			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate,
+			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded)
 		// ONE wrapper around the ONE shared runner, and it is the wrapper —
 		// not the inner runner — that every caller gets: the manual
 		// /jev-compact-context command and the auto-trigger through
@@ -1298,14 +1299,22 @@ func main() {
 		// companion of the byte-level 413 one-shot below (which only fires
 		// for a bare 413 whose body does not name the limit).
 		//
-		// It installs the WRAPPED runner on purpose: a guard-driven
-		// compaction rewrites the same history and spends the same scoring
-		// requests as a manual one, and a footer that stayed silent through
-		// it would understate what compaction did to this session.
-		executor.SetContextCompactor(func(ctx context.Context) (executor.CompactionReport, error) {
-			report, err := compactedRunner(ctx)
-			return toExecutorCompactionReport(report), err
-		})
+		// It installs the session-aware runner on purpose: root and subagents
+		// each pass their own session (and Emergency flag) into RunLoop's
+		// safeguard so a subagent compacts its own history rather than the root's,
+		// while still feeding the shared footer counters.
+		executor.SetContextCompactor(newExecutorContextCompactor(
+			sess,
+			compactionPipeline.HistoryScorer(),
+			compactionStore,
+			compactionMode != appconfig.CompactionModeEnabled,
+			compactionThreshold,
+			compactionShadowLog,
+			historyGate,
+			defaultCompactionRecencyWindow,
+			compactionPipeline.IsSuperseded,
+			pushCompaction,
+		))
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
 		// compaction can actually shrink history: mode "enabled" (after the
 		// shadow fallback above, which downgrades to shadow when the
@@ -2062,27 +2071,38 @@ func toExecutorCompactionReport(r session.CompactionReport) executor.CompactionR
 // which resets history but not the store. FrozenPrefix only ever moves on an
 // applied run (a shadow walk advances no high-water mark), so it is
 // overwritten, not added.
+func recordCompactionRun(report session.CompactionReport, err error, store *compaction.Store, updateFrozenPrefix bool, push func(mut func(*tui.CompactionFacts))) {
+	if push == nil {
+		return
+	}
+	push(func(f *tui.CompactionFacts) {
+		f.Runs++
+		if !report.ShadowOnly {
+			f.TokensSaved += report.TokensSaved
+			f.SegmentsElided += report.SegmentsElided
+			if store != nil {
+				f.StoreSize = store.Len()
+			}
+			if updateFrozenPrefix {
+				f.FrozenPrefix = report.FrozenPrefix
+			}
+		}
+		// A tripwire is a veto the gate exercised even when it kept
+		// everything: the count is the evidence that the scorer was
+		// distrusted, so it accumulates in both modes.
+		f.Tripwires += report.Tripwires
+		f.LastRun = time.Now()
+		f.LastErr = ""
+		if err != nil {
+			f.LastErr = err.Error()
+		}
+	})
+}
+
 func countCompactionRun(inner tui.CompactionRunner, store *compaction.Store, push func(mut func(*tui.CompactionFacts))) tui.CompactionRunner {
 	return func(ctx context.Context) (session.CompactionReport, error) {
 		report, err := inner(ctx)
-		push(func(f *tui.CompactionFacts) {
-			f.Runs++
-			if !report.ShadowOnly {
-				f.TokensSaved += report.TokensSaved
-				f.SegmentsElided += report.SegmentsElided
-				f.StoreSize = store.Len()
-				f.FrozenPrefix = report.FrozenPrefix
-			}
-			// A tripwire is a veto the gate exercised even when it kept
-			// everything: the count is the evidence that the scorer was
-			// distrusted, so it accumulates in both modes.
-			f.Tripwires += report.Tripwires
-			f.LastRun = time.Now()
-			f.LastErr = ""
-			if err != nil {
-				f.LastErr = err.Error()
-			}
-		})
+		recordCompactionRun(report, err, store, true, push)
 		return report, err
 	}
 }
@@ -2179,52 +2199,170 @@ func applyAdmissionEvent(f *tui.CompactionFacts, ev compaction.AdmissionEvent) {
 // max-elide-fraction-tripwire calls the tool-output path makes (and threads
 // the shadow log down for the walk's own tripwire entries); nil keeps the
 // legacy flat-threshold walk (tests that pin that behavior pass nil).
-func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig) func(context.Context) (session.CompactionReport, error) {
-	return func(ctx context.Context) (session.CompactionReport, error) {
-		report, err := sess.CompactContext(ctx, scorer, store, session.CompactionOptions{
-			Threshold:  threshold,
-			ShadowOnly: shadow,
-			Gate:       gate,
-			ShadowLog:  shadowLog,
-		})
-		if !shadow {
-			// The walk mutated (or partially mutated — a mid-walk scorer
-			// failure leaves consistent pointers and stored originals)
-			// history: persist it even when err != nil. PersistHistory reads
-			// the history under historyMu (a plain session.SaveHistory of
-			// sess.History raced the snapshot ticker's copy) and is
-			// generation-checked; for a fully-walked session it rewrites the
-			// same bytes the walk itself just persisted.
-			if saveErr := sess.PersistHistory(); saveErr != nil {
-				err = errors.Join(err, fmt.Errorf("saving compacted history: %w", saveErr))
+// defaultCompactionRecencyWindow keeps the trailing N messages unfrozen
+// after each history compaction pass so outputs that were still relevant on
+// an earlier turn can be re-evaluated once later steps make them stale.
+const defaultCompactionRecencyWindow = 6
+
+// defaultExpandProtectTail keeps recent expand results inline for N messages
+// before letting subsequent compaction passes relocate them again.
+const defaultExpandProtectTail = 8
+
+type historyCompactionParams struct {
+	shadow            bool
+	threshold         float64
+	shadowLog         *compaction.ShadowLog
+	gate              *compaction.GateConfig
+	bypassTripwire    bool
+	rewalkFrozen      bool
+	recencyWindow     int
+	isSuperseded      func(string) bool
+	expandProtectTail int
+	stripOldReasoning bool
+	elideOldWriteArgs bool
+	allowEmergencyEvict bool
+}
+
+func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, p historyCompactionParams) (session.CompactionReport, error) {
+	report, err := sess.CompactContext(ctx, scorer, store, session.CompactionOptions{
+		Threshold:         p.threshold,
+		ShadowOnly:        p.shadow,
+		Gate:              p.gate,
+		ShadowLog:         p.shadowLog,
+		BypassTripwire:    p.bypassTripwire,
+		RewalkFrozen:      p.rewalkFrozen,
+		RecencyWindow:     p.recencyWindow,
+		IsSuperseded:      p.isSuperseded,
+		ExpandProtectTail: p.expandProtectTail,
+		StripOldReasoning: p.stripOldReasoning,
+		ElideOldWriteArgs: p.elideOldWriteArgs,
+	})
+	if p.allowEmergencyEvict && !p.shadow {
+		needEvict := err != nil || (report.TokensSaved <= 0 && report.MessagesCompacted == 0)
+		targetFree := 0
+		if !needEvict && sess.Client() != nil {
+			if ctxSize := sess.Client().ContextSize(); ctxSize > 0 {
+				if curTokens := sess.EstimatedTokens(); curTokens > ctxSize*90/100 {
+					needEvict = true
+					targetFree = curTokens - ctxSize*70/100
+				}
 			}
+		}
+		if needEvict {
+			evRep, evErr := sess.EvictOldestTurns(store, targetFree)
+			if evRep.MessagesEvicted > 0 && evRep.TokensSaved > 0 {
+				if err != nil {
+					common.LogErrorf("compaction", "emergency turn eviction recovered after JEV compaction failure: %v", err)
+					err = nil
+				}
+				if report.TokensBefore == 0 {
+					report.TokensBefore = evRep.TokensBefore
+				}
+				report.TokensAfter = evRep.TokensAfter
+				report.TokensSaved = report.TokensBefore - report.TokensAfter
+				report.MessagesCompacted += evRep.MessagesEvicted
+			}
+			if evErr != nil {
+				err = errors.Join(err, evErr)
+			}
+		}
+	}
+	if !p.shadow {
+		// The walk mutated (or partially mutated — a mid-walk scorer
+		// failure leaves consistent pointers and stored originals)
+		// history: persist it even when err != nil. PersistHistory reads
+		// the history under historyMu (a plain session.SaveHistory of
+		// sess.History raced the snapshot ticker's copy) and is
+		// generation-checked; for a fully-walked session it rewrites the
+		// same bytes the walk itself just persisted, and is a no-op for
+		// in-memory subagents without a HistoryPath.
+		if saveErr := sess.PersistHistory(); saveErr != nil {
+			err = errors.Join(err, fmt.Errorf("saving compacted history: %w", saveErr))
+		}
+	}
+	if err != nil {
+		// Durable record of the failure (walk aborts, save failures):
+		// the toast/TUI notice is ephemeral, the error log is not.
+		// Best-effort — never fails the run.
+		common.LogErrorf("compaction", "history compaction run failed (shadow=%v): %v", p.shadow, err)
+	}
+	if p.shadowLog != nil {
+		run := compaction.RunSummary{
+			Shadow:       p.shadow,
+			Scanned:      report.MessagesScanned,
+			Scored:       report.MessagesScored,
+			Elided:       report.SegmentsElided,
+			TokensBefore: report.TokensBefore,
+			TokensAfter:  report.TokensAfter,
+			TokensSaved:  report.TokensSaved,
 		}
 		if err != nil {
-			// Durable record of the failure (walk aborts, save failures):
-			// the toast/TUI notice is ephemeral, the error log is not.
-			// Best-effort — never fails the run.
-			common.LogErrorf("compaction", "history compaction run failed (shadow=%v): %v", shadow, err)
+			run.Err = err.Error()
 		}
-		if shadowLog != nil {
-			run := compaction.RunSummary{
-				Shadow:       shadow,
-				Scanned:      report.MessagesScanned,
-				Scored:       report.MessagesScored,
-				Elided:       report.SegmentsElided,
-				TokensBefore: report.TokensBefore,
-				TokensAfter:  report.TokensAfter,
-				TokensSaved:  report.TokensSaved,
-			}
-			if err != nil {
-				run.Err = err.Error()
-			}
-			// Best-effort: a logging failure must never fail the compaction
-			// itself, so it only surfaces as a warning.
-			if appendErr := shadowLog.AppendRun(report.TaskHash, run); appendErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: compaction run summary not logged (%v)\n", appendErr)
-			}
+		// Best-effort: a logging failure must never fail the compaction
+		// itself, so it only surfaces as a warning.
+		if appendErr := p.shadowLog.AppendRun(report.TaskHash, run); appendErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: compaction run summary not logged (%v)\n", appendErr)
 		}
-		return report, err
+	}
+	return report, err
+}
+
+func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig) func(context.Context) (session.CompactionReport, error) {
+	return func(ctx context.Context) (session.CompactionReport, error) {
+		return runSessionHistoryCompaction(ctx, sess, scorer, store, historyCompactionParams{
+			shadow:    shadow,
+			threshold: threshold,
+			shadowLog: shadowLog,
+			gate:      gate,
+		})
+	}
+}
+
+func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool) func(context.Context) (session.CompactionReport, error) {
+	return func(ctx context.Context) (session.CompactionReport, error) {
+		return runSessionHistoryCompaction(ctx, sess, scorer, store, historyCompactionParams{
+			shadow:            shadow,
+			threshold:         threshold,
+			shadowLog:         shadowLog,
+			gate:              gate,
+			recencyWindow:     recencyWindow,
+			isSuperseded:      isSuperseded,
+			expandProtectTail: defaultExpandProtectTail,
+			stripOldReasoning: true,
+			elideOldWriteArgs: true,
+		})
+	}
+}
+
+// newExecutorContextCompactor returns the process-wide executor safeguard
+// compactor. It compacts req.Session (falling back to rootSess when nil),
+// enables expand expiry, prior-turn reasoning stripping, write-arg elision,
+// and — on reactive Emergency recovery — tripwire bypass, frozen re-walk, and
+// last-resort oldest-turn eviction, updating the TUI footer facts while
+// updating FrozenPrefix only for root.
+func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts))) executor.ContextCompactor {
+	return func(ctx context.Context, req executor.ContextCompactionRequest) (executor.CompactionReport, error) {
+		target := req.Session
+		if target == nil {
+			target = rootSess
+		}
+		report, err := runSessionHistoryCompaction(ctx, target, scorer, store, historyCompactionParams{
+			shadow:              shadow,
+			threshold:           threshold,
+			shadowLog:           shadowLog,
+			gate:                gate,
+			bypassTripwire:      req.Emergency,
+			rewalkFrozen:        req.Emergency,
+			recencyWindow:       recencyWindow,
+			isSuperseded:        isSuperseded,
+			expandProtectTail:   defaultExpandProtectTail,
+			stripOldReasoning:   true,
+			elideOldWriteArgs:   true,
+			allowEmergencyEvict: req.Emergency,
+		})
+		recordCompactionRun(report, err, store, target == rootSess, push)
+		return toExecutorCompactionReport(report), err
 	}
 }
 

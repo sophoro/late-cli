@@ -200,6 +200,38 @@ func TestFindPointers(t *testing.T) {
 	}
 }
 
+// TestFindPointerLineSpans: byte spans match Reconstruct's pointerLineRe
+// boundaries (including trailing newline when present) and return nil when
+// no pointers exist.
+func TestFindPointerLineSpans(t *testing.T) {
+	if got := FindPointerLineSpans("no pointers here\nnor here"); got != nil {
+		t.Errorf("FindPointerLineSpans(pointerless) = %v, want nil", got)
+	}
+
+	p1 := FormatPointer(Pointer{ID: "r:aaaa0001", Lines: &[2]int{1, 2}, Tokens: 10, Summary: "first"})
+	p2 := FormatPointer(Pointer{ID: "r:aaaa0002", Lines: &[2]int{7, 8}, Tokens: 20, Summary: `second "quoted"`})
+	text := "kept prose\n" + p1 + "\nmore prose\n" + p2
+
+	spans := FindPointerLineSpans(text)
+	if len(spans) != 2 {
+		t.Fatalf("FindPointerLineSpans() = %d spans, want 2: %v", len(spans), spans)
+	}
+	if got, want := text[spans[0][0]:spans[0][1]], p1+"\n"; got != want {
+		t.Errorf("span[0] = %q, want %q", got, want)
+	}
+	if got, want := text[spans[1][0]:spans[1][1]], p2; got != want {
+		t.Errorf("span[1] = %q, want %q", got, want)
+	}
+
+	store := NewStore()
+	store.PutRecord(Record{ID: "r:aaaa0001", Text: "ORIG1\n"})
+	store.PutRecord(Record{ID: "r:aaaa0002", Text: "ORIG2"})
+	wantRestored := "kept prose\nORIG1\nmore prose\nORIG2"
+	if got := Reconstruct(text, store); got != wantRestored {
+		t.Errorf("Reconstruct() = %q, want %q", got, wantRestored)
+	}
+}
+
 // TestSummarise ports _summarise's contract: the first non-blank line,
 // whitespace-flattened, cut at a word boundary within limit runes with a
 // "…" suffix.
