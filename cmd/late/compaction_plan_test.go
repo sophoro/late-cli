@@ -434,29 +434,160 @@ func TestBuildPlanRefusesEveryScorerSignature(t *testing.T) {
 // did. Same shape as the signature cases — that symmetry is the point: whatever
 // the reason the evidence gives, the plan's answer is one refusal line and no
 // write.
+//
+// The cases are the CAUSES, because `blocked` is set in exactly two places in
+// internal/compaction/assess.go (`a.Spread.Degenerate`, then `backendName == ""`)
+// and one sentence covering both named the wrong one: a run whose log held 11,832
+// admit decisions was told its "spread is not a constant" and that the log
+// "cannot support a threshold choice at all". Both are disprovable from the file
+// in front of the user, and a refusal a reader can disprove is a refusal they stop
+// reading. So each cause is pinned to its own sentence here — mustSay for the
+// cause that fired, mustNotSay for the one that did not.
 func TestBuildPlanRefusesABlockedSufficiencyVerdict(t *testing.T) {
 	const sentinel = `{"theme":"gruvbox","compaction-mode":"shadow","compaction-threshold":0.35}`
-	f := newPlanWriteFixture(t, sentinel)
 
-	a := evidenceGateAssessment()
-	a.Sufficiency = compaction.VerdictBlocked
-	plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, sentinel), a, evidenceGateKnobs())
+	tests := []struct {
+		name string
+		// mutate adds the ONE blocker to an otherwise trustworthy assessment.
+		mutate func(*compaction.Assessment)
+		// knobs defaults to evidenceGateKnobs() (a real backend).
+		knobs func() resolvedCompactionKnobs
+		// mustSay[0] is the phrase apply must quote back; the rest are the cause's
+		// own words.
+		mustSay []string
+		// mustNotSay is what makes this a truthful-message test rather than a
+		// keyword test: another cause's diagnosis must not appear.
+		mustNotSay []string
+		// wantRefusals pins the count when the case is about NOT saying twice.
+		// Zero means "at least one", which every case already requires.
+		wantRefusals int
+	}{
+		{
+			// Nothing was ever scored: there is no measurement here to disqualify,
+			// so the line says that and names what would fill the log.
+			name: "no admit decisions to judge",
+			mutate: func(a *compaction.Assessment) {
+				a.Decisions = 0
+				a.Sufficiency = compaction.VerdictBlocked
+			},
+			mustSay: []string{"blocked", planKeyThreshold, "nothing scored to judge",
+				"holds 0 admit decisions", "/home/u/.config/late/compaction-shadow.jsonl"},
+			mustNotSay: []string{"cannot support a threshold choice at all", "spread is not a constant",
+				"this run resolved no scoring backend"},
+		},
+		{
+			// The other emptiness: no file at all. Same sentence, other half of the
+			// parenthetical, path included because it is the file to go and look at.
+			name: "no shadow log at all",
+			mutate: func(a *compaction.Assessment) {
+				a.LogPresent = false
+				a.Decisions = 0
+				a.Sufficiency = compaction.VerdictBlocked
+			},
+			mustSay:    []string{"nothing scored to judge", "there is no shadow log at /home/u/.config/late/compaction-shadow.jsonl"},
+			mustNotSay: []string{"holds 0 admit decisions"},
+		},
+		{
+			// THE REGRESSION. The log carries decisions — thousands — and the only
+			// thing missing is a backend for THIS run, so the message has to say
+			// that and nothing harsher about the log itself.
+			name: "decisions recorded, no backend resolved for this run",
+			mutate: func(a *compaction.Assessment) {
+				a.Decisions = 11832
+				// compaction.Assess echoes the caller's resolved backend verbatim
+				// (internal/compaction/assess.go), so an empty Backend IS this run
+				// having resolved nothing — it is not a claim that the log was
+				// scored without a scorer.
+				a.Backend = ""
+				a.Spread = compaction.ScoreSpread{Samples: 11832, Min: 0.02, Max: 0.97, Mean: 0.44}
+				a.Sufficiency = compaction.VerdictBlocked
+			},
+			knobs: func() resolvedCompactionKnobs {
+				k := evidenceGateKnobs()
+				k.backend = "" // nothing resolved: this run has no scorer
+				return k
+			},
+			mustSay: []string{"blocked", planKeyThreshold, "this run resolved no scoring backend",
+				"11832 admit decisions were recorded under whatever backend was configured then",
+				"cannot re-verify", "-check-compaction"},
+			mustNotSay: []string{"cannot support a threshold choice at all", "spread is not a constant",
+				"nothing scored to judge", "no shadow log"},
+		},
+		{
+			// The degenerate cause belongs to the scorer, and the signature refusal
+			// above it already refused this exact spread with the remedy that fits
+			// it. A second, vaguer sentence about the same evidence would be two
+			// diagnoses of one fact — so the sufficiency rule stays quiet.
+			name: "a degenerate spread is refused once, by the signature line",
+			mutate: func(a *compaction.Assessment) {
+				a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.44, Max: 0.445, Mean: 0.44, Degenerate: true}
+				a.Sufficiency = compaction.VerdictBlocked
+			},
+			mustSay:      []string{"degenerate", planKeyThreshold},
+			mustNotSay:   []string{"cannot support a threshold choice at all", "spread is not a constant"},
+			wantRefusals: 1,
+		},
+		{
+			// A blocked verdict whose cause the plan cannot read (a state the engine
+			// does not produce today) keeps the generic line: it quotes the verdict
+			// and invents no cause.
+			name: "an unreadable cause keeps the generic refusal",
+			mutate: func(a *compaction.Assessment) {
+				a.Spread = compaction.ScoreSpread{Samples: 140, Min: 0.02, Max: 0.97, Mean: 0.44}
+				a.Sufficiency = compaction.VerdictBlocked
+			},
+			mustSay:      []string{"blocked", planKeyThreshold, "cannot support a threshold choice"},
+			mustNotSay:   []string{"this run resolved no scoring backend", "nothing scored to judge", "scorer signature"},
+			wantRefusals: 1,
+		},
+	}
 
-	if len(plan.Refusals) == 0 {
-		t.Fatalf("a blocked assessment produced no refusal; the plan would have written %v", changeActions(plan.Changes))
-	}
-	joined := strings.Join(plan.Refusals, "\n")
-	for _, want := range []string{"blocked", planKeyThreshold, "cannot support a threshold choice"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("refusals %q must say %q", joined, want)
-		}
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanWriteFixture(t, sentinel)
+			a := evidenceGateAssessment()
+			tc.mutate(&a)
+			knobs := evidenceGateKnobs
+			if tc.knobs != nil {
+				knobs = tc.knobs
+			}
+			plan := buildPlan(&appconfig.Config{ContextSizeTokens: 32768}, rawConfig(t, sentinel), a, knobs())
 
-	written, backup, err := applySetupPlan(&appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
-	if msg := assertPlanRefused(t, written, backup, err); !strings.Contains(msg, "blocked") {
-		t.Errorf("apply's refusal must carry the verdict it refused on, got:\n%s", msg)
+			if len(plan.Refusals) == 0 {
+				t.Fatalf("a blocked assessment produced no refusal; the plan would have written %v", changeActions(plan.Changes))
+			}
+			if tc.wantRefusals > 0 && len(plan.Refusals) != tc.wantRefusals {
+				t.Errorf("refusals = %q, want exactly %d line(s)", plan.Refusals, tc.wantRefusals)
+			}
+			// THE PREVIEW SURVIVES every cause, as it does for the signature cases.
+			if !hasChangeKey(plan.Changes, planKeyThreshold) {
+				t.Fatalf("the sufficiency gate dropped the row it refused (%v)", changeActions(plan.Changes))
+			}
+			joined := strings.Join(plan.Refusals, "\n")
+			for _, want := range tc.mustSay {
+				if !strings.Contains(joined, want) {
+					t.Errorf("refusals %q must say %q", joined, want)
+				}
+			}
+			for _, banned := range tc.mustNotSay {
+				if strings.Contains(joined, banned) {
+					t.Errorf("refusals %q must NOT say %q — that is another cause's diagnosis", joined, banned)
+				}
+			}
+			for i, line := range plan.Refusals {
+				if strings.ContainsAny(line, "\n") {
+					t.Errorf("refusal %d is not a single line: %q", i, line)
+				}
+			}
+
+			// And every cause reaches the disk the same way: refused, before it.
+			written, backup, err := applySetupPlan(&appconfig.Config{Theme: "gruvbox", CompactionMode: "shadow", CompactionThreshold: 0.35}, plan, nil, f.durableHost(), false)
+			if msg := assertPlanRefused(t, written, backup, err); !strings.Contains(msg, tc.mustSay[0]) {
+				t.Errorf("apply's refusal must carry the cause it refused on (%q), got:\n%s", tc.mustSay[0], msg)
+			}
+			f.assertNothingTouchedDisk(t)
+		})
 	}
-	f.assertNothingTouchedDisk(t)
 }
 
 // TestBuildPlanRefusesAPlanBuiltByTheOfflineScorer is rule (f) case 3, defect

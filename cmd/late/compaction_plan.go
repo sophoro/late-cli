@@ -261,12 +261,37 @@ const (
 	// came straight to the plan would otherwise wonder why no mode row is there.
 	planSignatureRefusal = "refusing to write %s: the score data cannot support a threshold choice — the spread carries a scorer signature: %s — and that same scorer health is why no compaction-mode change is proposed either"
 
-	// planSufficiencyRefusal is the Step 3.2/3.4 gate: the engine set the verdict
-	// to blocked, which it does for exactly two reasons — no scoring backend
-	// resolved, or a spread with no information in it — and both are answerable.
-	// %s = the keys, %s = the verdict word, so the refusal quotes the report
-	// rather than paraphrasing it, and the reader can match the two.
+	// planSufficiencyRefusal is the Step 3.2/3.4 gate for the case where the
+	// blocked verdict's CAUSE is not readable off the assessment — which the
+	// engine cannot produce today (see planBlockedSufficiencyRefusal for the two
+	// causes it does produce), so this line is what a hand-built or future
+	// Assessment gets: it quotes the verdict, names no cause it has not measured,
+	// and gives the remedy that covers every cause at once. %s = the keys,
+	// %s = the verdict word, so the refusal quotes the report rather than
+	// paraphrasing it, and the reader can match the two.
 	planSufficiencyRefusal = "refusing to write %s: the assessment's sufficiency verdict is %s, so this shadow log cannot support a threshold choice at all; what would change that is a scorer that resolved (Step 1/Step 2) producing admit decisions whose spread is not a constant (Step 3.3/3.4), then -compaction-assess again"
+
+	// planNothingScoredRefusal is the same gate when the blocked verdict rests on
+	// an EMPTY log (no file, or a file with no admit decisions in it): there is no
+	// measurement here at all, which is a different answer from "the measurement
+	// is unusable", and the user's next step is different too. %s = the keys,
+	// %s = the verdict word, %s = which emptiness it is, with its path
+	// (planNothingScoredDetail).
+	planNothingScoredRefusal = "refusing to write %s: the assessment's sufficiency verdict is %s and there is nothing scored to judge (%s), so there is no measurement here for a threshold to summarise; what would change that is compaction-mode shadow with a backend that resolved (Step 1/Step 2) scoring tool results until admit decisions accumulate, then -compaction-assess again"
+
+	// planNoBackendThisRunRefusal is the same gate when the log DOES carry
+	// decisions and THIS run resolved no backend to re-score them with. The two
+	// facts are separable and conflating them was the defect: the shadow log is
+	// append-only across runs and backends, so a log full of admit decisions
+	// proves a backend resolved WHEN THEY WERE RECORDED, and calling that log one
+	// that "cannot support a threshold choice at all" — or claiming its "spread is
+	// not a constant" — is a claim about evidence this run never touched. What is
+	// missing is this run's scorer, so this is the only line that may say so, and
+	// it may not call the log unusable, only unverifiable here. %s = the keys,
+	// %s = the verdict word, %d = the decisions the log carries. The remedy is the
+	// preflight that vets a backend end to end (-check-compaction,
+	// docs/jev-compaction.md), because "no" without a next step is a dead end.
+	planNoBackendThisRunRefusal = "refusing to write %s: the assessment's sufficiency verdict is %s because this run resolved no scoring backend — the log's %d admit decisions were recorded under whatever backend was configured then, and this assessment will not endorse a threshold it cannot re-verify; configure a backend and vet it with -check-compaction (Step 1/Step 2), then -compaction-assess again"
 
 	// planOfflineBackendRefusal is defect #F2: a scripted log is a wiring check,
 	// and an advisory beside a successful write was not a strong enough answer —
@@ -615,6 +640,8 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 	// rollout. `blocked` is different in kind — the engine sets it only for a
 	// scorer that measured nothing (no backend) or one number (a degenerate
 	// spread), never for a small sample — and that is the line this gate walks.
+	// WHICH of those two fired is the refusal's business, not the gate's: see
+	// planBlockedSufficiencyRefusal.
 	// The next reader will be tempted to widen it to `thin`; the answer is above,
 	// and TestBuildPlanThinEvidenceStillAppliesItsFallback is the regression that
 	// keeps the gate from creeping.
@@ -750,7 +777,8 @@ func buildPlan(cfg *appconfig.Config, raw map[string]json.RawMessage, a compacti
 // would report a failure nobody is being asked to act on.
 //
 //   - a scorer signature — the scores were never a measurement (Step 3.3);
-//   - sufficiency blocked — the engine refused to judge the log at all;
+//   - sufficiency blocked — the engine refused to judge the log at all, FOR THE
+//     REASON IT ACTUALLY REFUSED (planBlockedSufficiencyRefusal);
 //   - the offline scripted scorer in force — the scores are a wiring check.
 //
 // It is a PURE function of (assessment, resolved knobs, changes) so a test can
@@ -768,20 +796,100 @@ func planEvidenceRefusals(a compaction.Assessment, resolved resolvedCompactionKn
 	}
 
 	var refusals []string
-	// The signature case FIRST: it is the one whose remedy is in the gateway, and
-	// a log that trips it usually trips sufficiency too (a degenerate spread sets
-	// VerdictBlocked in the engine), so the scorer sentence leads and the
-	// sufficiency sentence below says what the log would have to gain.
-	if signature := planScorerSignature(a.Spread); signature != "" {
+	// The signature case FIRST: it is the one whose remedy is in the gateway. Its
+	// text is computed here and handed DOWN to the sufficiency rule, because that
+	// rule has to know whether the scorer sentence above already refused the very
+	// evidence it is about to describe (see planBlockedSufficiencyRefusal).
+	signature := planScorerSignature(a.Spread)
+	if signature != "" {
 		refusals = append(refusals, fmt.Sprintf(planSignatureRefusal, keys, signature))
 	}
 	if a.Sufficiency == compaction.VerdictBlocked {
-		refusals = append(refusals, fmt.Sprintf(planSufficiencyRefusal, keys, string(a.Sufficiency)))
+		if line := planBlockedSufficiencyRefusal(a, resolved, keys, signature); line != "" {
+			refusals = append(refusals, line)
+		}
 	}
 	if resolved.backend == appconfig.CompactionBackendOffline {
 		refusals = append(refusals, fmt.Sprintf(planOfflineBackendRefusal, keys))
 	}
 	return refusals
+}
+
+// planBlockedSufficiencyRefusal says WHY the engine set Sufficiency =
+// VerdictBlocked, in the one line that refuses the write, and returns "" when
+// another refusal already said it.
+//
+// WHY THE CAUSE HAS TO BE NAMED AT ALL. `blocked` is set in exactly two places in
+// internal/compaction/assess.go — `if a.Spread.Degenerate` and
+// `if backendName == ""` (both AFTER the sufficiency bar, so a small sample is
+// `thin`/`empty` and never `blocked`) — and one sentence covering both told the
+// reader of a log holding twelve thousand admit decisions that its spread "is not
+// a constant" and that the log "cannot support a threshold choice at all". Neither
+// was measured: the spread over those rows is a spread, and the blocker was that
+// THIS run resolved no backend to re-verify them with. A refusal the reader can
+// disprove from their own log is a refusal they stop believing, so each cause now
+// gets its own sentence and each names its own remedy.
+//
+// THE THREE ANSWERS, in the order the causes nest:
+//
+//   - nothing scored (no log, or a log with zero admit decisions) — there is no
+//     measurement to disqualify, so say the log is empty and what fills it;
+//   - decisions exist and this run resolved no backend — the log is usable
+//     evidence recorded by some other run's scorer; what is missing is this run's,
+//     and the fix is to configure and vet one;
+//   - the spread carries a scorer signature — planScorerSignature already refused
+//     exactly this evidence with the signature's own remedy, and its sentence ends
+//     by explaining why no mode change is proposed either. Emitting a second,
+//     vaguer line about the same spread would put two diagnoses of one fact on
+//     screen, so it returns "" and the signature line stands alone.
+//
+// Anything else keeps the generic planSufficiencyRefusal: the verdict is quoted,
+// and no cause is invented for a state the engine does not produce.
+func planBlockedSufficiencyRefusal(a compaction.Assessment, resolved resolvedCompactionKnobs, keys, signature string) string {
+	switch {
+	case a.Decisions == 0:
+		return fmt.Sprintf(planNothingScoredRefusal, keys, string(a.Sufficiency), planNothingScoredDetail(a))
+	case !planBackendResolved(a, resolved):
+		return fmt.Sprintf(planNoBackendThisRunRefusal, keys, string(a.Sufficiency), a.Decisions)
+	case signature != "":
+		return ""
+	default:
+		return fmt.Sprintf(planSufficiencyRefusal, keys, string(a.Sufficiency))
+	}
+}
+
+// planBackendResolved answers "did THIS run resolve a scoring backend?", which is
+// the question the engine's second blocker asked (internal/compaction/assess.go
+// blocks on `backendName == ""`).
+//
+// resolved.backend is the authority — it is appconfig.ResolveCompactionBackend as
+// main.go resolved it for this process, the same string onceCompactionAssess
+// hands to compaction.Assess, which echoes it into Assessment.Backend. That echo
+// is consulted too, and only so: in a real run the two are the same string by
+// construction, so requiring both to be empty can never soften a true blocker,
+// while it stops a caller that filled one field and not the other from being
+// told its backend is missing.
+func planBackendResolved(a compaction.Assessment, resolved resolvedCompactionKnobs) bool {
+	return resolved.backend != "" || a.Backend != ""
+}
+
+// planNothingScoredDetail spells WHICH emptiness the run met, path included, so
+// the refusal points at the file the user has to make non-empty rather than at
+// "the log" in the abstract. Assessment.ShadowPath is what compaction.Assess
+// resolved (DefaultShadowPath when the caller passed ""), which is the path that
+// was actually stat'ed; the empty case is a hand-built Assessment that resolved
+// nothing, and the sentence drops the path rather than printing "at ".
+func planNothingScoredDetail(a compaction.Assessment) string {
+	if !a.LogPresent {
+		if a.ShadowPath == "" {
+			return "there is no shadow log to read"
+		}
+		return "there is no shadow log at " + a.ShadowPath
+	}
+	if a.ShadowPath == "" {
+		return "the shadow log holds 0 admit decisions"
+	}
+	return fmt.Sprintf("the shadow log at %s holds 0 admit decisions", a.ShadowPath)
 }
 
 // planEvidenceKeys returns the keys of `changes` whose VALUE came from the
