@@ -22,6 +22,7 @@ func TestResolveCompactionBackend(t *testing.T) {
 		{"zero config", &Config{}, "", false},
 		{"explicit empty", &Config{CompactionBackend: ""}, "", false},
 		{"offline", &Config{CompactionBackend: CompactionBackendOffline}, CompactionBackendOffline, false},
+		{"stale", &Config{CompactionBackend: CompactionBackendStale}, CompactionBackendStale, false},
 		{"invalid value", &Config{CompactionBackend: "typesafe"}, "", true},
 		{"wrong case", &Config{CompactionBackend: "Offline"}, "", true},
 		{"garbage", &Config{CompactionBackend: "bogus"}, "", true},
@@ -53,9 +54,42 @@ func TestIsValidCompactionBackend(t *testing.T) {
 	if !IsValidCompactionBackend(CompactionBackendOffline) {
 		t.Errorf("IsValidCompactionBackend(%q) = false, want true", CompactionBackendOffline)
 	}
-	for _, invalid := range []string{"", "gateway", "OFFLINE", " offline", "scripted"} {
+	if !IsValidCompactionBackend(CompactionBackendStale) {
+		t.Errorf("IsValidCompactionBackend(%q) = false, want true", CompactionBackendStale)
+	}
+	for _, invalid := range []string{"", "gateway", "OFFLINE", " offline", "scripted", "STALE"} {
 		if IsValidCompactionBackend(invalid) {
 			t.Errorf("IsValidCompactionBackend(%q) = true, want false", invalid)
 		}
+	}
+}
+
+func TestResolveCompactionCacheEconomics(t *testing.T) {
+	// Default: off.
+	if econ, warn := ResolveCompactionCacheEconomics(nil); econ != nil || warn != "" {
+		t.Fatalf("nil config = (%+v, %q), want (nil, \"\")", econ, warn)
+	}
+	if econ, warn := ResolveCompactionCacheEconomics(&Config{}); econ != nil || warn != "" {
+		t.Fatalf("zero config = (%+v, %q), want (nil, \"\")", econ, warn)
+	}
+	// Enabled with defaults.
+	econ, warn := ResolveCompactionCacheEconomics(&Config{CompactionCacheGuard: true})
+	if econ == nil || warn != "" {
+		t.Fatalf("enabled defaults = (%+v, %q), want non-nil with no warning", econ, warn)
+	}
+	if econ.EffectivePressurePercent() != 80 || econ.WritePrice() != 3.75 {
+		t.Errorf("unexpected defaults: %+v", econ)
+	}
+	// Invalid values warn cleanly and fall back.
+	econBad, warnBad := ResolveCompactionCacheEconomics(&Config{
+		CompactionCacheGuard:      true,
+		CompactionCachePriceInput: -1,
+		CompactionPressurePercent: 150,
+	})
+	if econBad == nil || warnBad == "" {
+		t.Fatalf("invalid fields = (%+v, %q), want fallback + warning", econBad, warnBad)
+	}
+	if econBad.EffectivePressurePercent() != 80 {
+		t.Errorf("invalid pressure fallback = %d, want 80", econBad.EffectivePressurePercent())
 	}
 }

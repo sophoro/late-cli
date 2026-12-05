@@ -41,6 +41,8 @@ late -check-compaction
 | `--mode` | `logprob` | `logprob` (yes/no token softmax), `json` (self-reported 0–100), `static` (no model) |
 | `--chat-url` | `http://127.0.0.1:8080/v1` | OpenAI-compatible base of the chat server |
 | `--chat-model` | — | served model name (required for chat modes) |
+| `--chat-api-key` | `$CHAT_API_KEY` | optional bearer token sent to `--chat-url` (redacted from error output) |
+| `--batch-json` | `false` | when `--mode json`, batch each request into a cache-aware `TEMPLATES` catalog call (`--mode json` only) |
 | `--max-concurrency` | `4` | simultaneous chat calls per decisions request |
 | `--max-requests` | `16` | in-flight requests before answering 429 + Retry-After |
 | `--deadline` | `25s` | per-request budget; clamped below late's 30s attempt timeout; unanswered keys are dropped on expiry |

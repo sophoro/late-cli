@@ -244,3 +244,35 @@ func TestRecallValidation(t *testing.T) {
 		t.Errorf("empty-store RecallForAgent = %q, want the empty line", line)
 	}
 }
+
+func TestStalePipelineLexicalRecallAndActionRender(t *testing.T) {
+	p := NewStalePipeline(PipelineOptions{})
+	store := NewStore()
+	p.EnableRelocation(store, 0.35)
+
+	p.ObserveToolCall("edit_42", "write_file", `{"path":"pkg/auth/token.go","content":"func VerifyJWT() bool { return true }"}`)
+	store.PutRecord(Record{
+		ID:      "r:noise",
+		Kind:    RecordKindElidedSegment,
+		Text:    "unrelated database migration output",
+		Summary: "unrelated",
+		Tokens:  10,
+	})
+
+	rendered, err := p.RecallForAgent(context.Background(), "VerifyJWT", "", "", "", "")
+	if err != nil {
+		t.Fatalf("RecallForAgent in stale mode error = %v", err)
+	}
+	if !strings.Contains(rendered, "your own edit") || !strings.Contains(rendered, "VerifyJWT") {
+		t.Errorf("expected action edit hit in stale RecallForAgent, got:\n%s", rendered)
+	}
+
+	hits, err := p.ProactiveRecall(context.Background(), "Please check VerifyJWT again", store)
+	if err != nil {
+		t.Fatalf("ProactiveRecall error = %v", err)
+	}
+	block := ProactiveRecallBlock(hits)
+	if !strings.Contains(block, `<recalled note="verbatim from earlier in this session, found for this message">`) || !strings.Contains(block, "VerifyJWT") {
+		t.Errorf("unexpected ProactiveRecallBlock:\n%s", block)
+	}
+}

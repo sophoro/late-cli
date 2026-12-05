@@ -542,7 +542,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		// Exactly one compaction run may be in flight (Model.CompactionRunning
 		// guards both the manual command and the auto-trigger); it just ended.
 		m.CompactionRunning = false
-		if !msg.report.ShadowOnly {
+		if !msg.report.ShadowOnly && !msg.report.DeclinedByCacheEconomics {
 			// The walk rewrote (possibly partially, on a mid-walk scorer
 			// failure) the root session's history: invalidate the root
 			// state's render and token caches so the transcript re-renders
@@ -569,6 +569,8 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		case msg.err != nil:
 			s.StatusText = fmt.Sprintf("compaction failed after scoring %d/%d messages: %v",
 				msg.report.MessagesScored, msg.report.MessagesScanned, msg.err)
+		case msg.report.DeclinedByCacheEconomics:
+			s.StatusText = "compaction skipped (cache break-even guard)"
 		case msg.report.ShadowOnly:
 			s.StatusText = fmt.Sprintf("shadow report: would save ~%d tokens, %d segments elided (scored %d/%d messages; enable compaction-mode to apply)",
 				msg.report.TokensSaved, msg.report.SegmentsElided,
@@ -2383,12 +2385,16 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 // Model.CompactionRunning — the shared in-flight guard — beforehand; a nil
 // Compactor (compaction unavailable) yields a nil command.
 func (m *Model) startCompaction() tea.Cmd {
+	return m.startCompactionWithContext(context.Background())
+}
+
+func (m *Model) startCompactionWithContext(ctx context.Context) tea.Cmd {
 	runner := m.Compactor
 	if runner == nil {
 		return nil
 	}
 	return func() tea.Msg {
-		report, err := runner(context.Background())
+		report, err := runner(ctx)
 		return compactionResultMsg{report: report, err: err}
 	}
 }
@@ -2453,7 +2459,8 @@ func (m *Model) maybeJevAutoCompact(s *AppState) tea.Cmd {
 	m.CompactionRunning = true
 	s.AutocompactDisarmed = true
 	s.StatusText = "compacting context..."
-	return m.startCompaction()
+	usagePercent := s.CumulativeTokenCount * 100 / maxTokens
+	return m.startCompactionWithContext(session.WithAutoCompactionMeta(context.Background(), usagePercent))
 }
 
 // payloadRecoveryStatus is the status shown while the one-shot 413 recovery

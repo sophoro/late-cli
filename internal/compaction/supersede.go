@@ -11,8 +11,11 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+
+	"late/internal/common"
 )
 
 // Footprint kinds — what one tool call did.
@@ -54,6 +57,90 @@ var (
 		"search_content": true, "find_files": true}
 	runTools = map[string]bool{"bash": true, "shell": true, "powershell": true}
 )
+
+// IsWriteTool reports whether toolName belongs to the write/edit tool class.
+func IsWriteTool(toolName string) bool {
+	return writeTools[strings.ToLower(toolName)]
+}
+
+var actionPathArgKeys = []string{"filePath", "file_path", "path", "filename"}
+
+// ActionRecord turns an observed write/edit tool call into a verbatim memory
+// Record (reference serve.py action_record) so recall can recover the agent's
+// own earlier edits after history compaction or turn eviction.
+func ActionRecord(toolName, callID string, args map[string]any, turn int) (*Record, bool) {
+	if !IsWriteTool(toolName) || callID == "" || len(args) == 0 {
+		return nil, false
+	}
+	filePath := ""
+	for _, k := range actionPathArgKeys {
+		if s, ok := args[k].(string); ok && strings.TrimSpace(s) != "" {
+			filePath = strings.TrimSpace(s)
+			break
+		}
+	}
+	isPathKey := func(k string) bool {
+		for _, pk := range actionPathArgKeys {
+			if k == pk {
+				return true
+			}
+		}
+		return false
+	}
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		if isPathKey(k) {
+			continue
+		}
+		if s, ok := args[k].(string); ok && strings.TrimSpace(s) != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	sort.Strings(keys)
+	body := make([]string, 0, len(keys))
+	for _, k := range keys {
+		body = append(body, fmt.Sprintf("%s:\n%s", k, args[k].(string)))
+	}
+	header := strings.TrimSpace(toolName + " " + filePath)
+	text := header + "\n" + strings.Join(body, "\n")
+
+	seenNames := map[string]bool{}
+	var names []string
+	addName := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" || seenNames[n] {
+			return
+		}
+		seenNames[n] = true
+		names = append(names, n)
+	}
+	if filePath != "" {
+		addName(filePath)
+		addName(path.Base(filePath))
+	}
+	for _, n := range ExtractNames(text, DefaultNameLimit) {
+		addName(n)
+	}
+
+	target := filePath
+	if target == "" {
+		target = "a file"
+	}
+	id := ContentID(text, callID, "a")
+	return &Record{
+		ID:          id,
+		Text:        text,
+		Kind:        RecordKindAction,
+		Origin:      Origin{Source: OriginSourceToolPrefix + strings.ToLower(toolName), Ref: callID, Turn: turn},
+		Tokens:      common.EstimateTokenCount(text),
+		CreatedTurn: turn,
+		Summary:     fmt.Sprintf("your own %s of %s", toolName, target),
+		Names:       names,
+	}, true
+}
 
 // Footprints reports what one tool call viewed, wrote, ran or searched.
 // args is the decoded tool-call argument object (nil when absent); cwd is

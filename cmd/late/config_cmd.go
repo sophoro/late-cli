@@ -39,6 +39,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
 )
@@ -921,6 +922,15 @@ func configResolveValue(cfg *appconfig.Config, key string) (value string, warnin
 		// only — printing it twice (once per key ResolveAutocompact answers)
 		// would read as two separate problems.
 		return strconv.Itoa(percent), w, true
+	case "compaction-cache-guard":
+		econ, w := appconfig.ResolveCompactionCacheEconomics(cfg)
+		return strconv.FormatBool(econ != nil), w, true
+	case "compaction-pressure-percent":
+		econ, w := appconfig.ResolveCompactionCacheEconomics(cfg)
+		if econ == nil {
+			return strconv.Itoa(compaction.DefaultPressurePercent), w, true
+		}
+		return strconv.Itoa(econ.EffectivePressurePercent()), w, true
 	}
 	return "", "", false
 }

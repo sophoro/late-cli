@@ -44,6 +44,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -56,8 +57,14 @@ type chatConfig struct {
 	BaseURL string
 	// Model is the served model name.
 	Model string
+	// APIKey optionally sets Authorization: Bearer <key> on requests to chatURL
+	// (scrubbed from any returned error text).
+	APIKey string
 	// JSON selects self-reported-confidence mode over logprob mode.
 	JSON bool
+	// BatchJSON packs an entire decisions request into one cache-aware
+	// template-catalog JSON call when JSON mode is enabled.
+	BatchJSON bool
 	// HTTPClient is optional (tests inject their own).
 	HTTPClient *http.Client
 }
@@ -95,7 +102,13 @@ func newChatAnswerer(cfg chatConfig) (*chatAnswerer, error) {
 		client = &http.Client{Timeout: chatAttemptTimeout}
 	}
 	return &chatAnswerer{
-		cfg:  chatConfig{BaseURL: strings.TrimRight(cfg.BaseURL, "/"), Model: cfg.Model, JSON: cfg.JSON},
+		cfg: chatConfig{
+			BaseURL:   strings.TrimRight(cfg.BaseURL, "/"),
+			Model:     cfg.Model,
+			APIKey:    cfg.APIKey,
+			JSON:      cfg.JSON,
+			BatchJSON: cfg.BatchJSON,
+		},
 		http: client,
 	}, nil
 }
@@ -413,13 +426,17 @@ func (r *chatResponse) emittedLogprob() float64 {
 }
 
 func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, grammar string, format json.RawMessage) (*chatResponse, error) {
+	return a.callMessages(ctx, []chatMessage{{Role: "user", Content: prompt}}, maxTokens, grammar, format)
+}
+
+func (a *chatAnswerer) callMessages(ctx context.Context, messages []chatMessage, maxTokens int, grammar string, format json.RawMessage) (*chatResponse, error) {
 	constrained := !a.noConstraints.Load()
 	if !constrained {
 		grammar, format = "", nil
 	}
 	reqBody := chatRequest{
 		Model:          a.cfg.Model,
-		Messages:       []chatMessage{{Role: "user", Content: prompt}},
+		Messages:       messages,
 		Temperature:    0,
 		MaxTokens:      maxTokens,
 		Grammar:        grammar,
@@ -435,7 +452,7 @@ func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, g
 	}
 	outcome, err := a.post(ctx, reqBody)
 	if err != nil {
-		return nil, err
+		return nil, a.scrubError(err)
 	}
 	// Structured-constraint rejection: strip the constraint fields
 	// (grammar, response_format, and the thinking-off pair) once (latched)
@@ -443,22 +460,48 @@ func (a *chatAnswerer) call(ctx context.Context, prompt string, maxTokens int, g
 	// answer.
 	if (outcome.status == http.StatusBadRequest || outcome.status == http.StatusUnprocessableEntity) && constrained {
 		a.noConstraints.Store(true)
-		return a.call(ctx, prompt, maxTokens, "", nil)
+		return a.callMessages(ctx, messages, maxTokens, "", nil)
 	}
 	if outcome.status >= 500 || outcome.status == http.StatusTooManyRequests {
 		return nil, fmt.Errorf("chat server %d: %w", outcome.status, ErrUnavailable)
 	}
 	if outcome.status != http.StatusOK {
-		return nil, fmt.Errorf("chat server %d: %s", outcome.status, truncateForLog(string(outcome.body), 120))
+		return nil, fmt.Errorf("chat server %d: %s", outcome.status, a.scrubSecret(truncateForLog(string(outcome.body), 120)))
 	}
 	var cr chatResponse
 	if err := json.Unmarshal(outcome.body, &cr); err != nil {
-		return nil, fmt.Errorf("chat response decode: %w (body %s)", err, truncateForLog(string(outcome.body), 120))
+		return nil, fmt.Errorf("chat response decode: %w (body %s)", err, a.scrubSecret(truncateForLog(string(outcome.body), 120)))
 	}
 	if len(cr.Choices) == 0 {
 		return nil, fmt.Errorf("chat response carried no choices")
 	}
 	return &cr, nil
+}
+
+func (a *chatAnswerer) scrubSecret(s string) string {
+	if a.cfg.APIKey == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, a.cfg.APIKey, "[REDACTED]")
+}
+
+func (a *chatAnswerer) scrubError(err error) error {
+	if err == nil || a.cfg.APIKey == "" {
+		return err
+	}
+	msg := err.Error()
+	clean := a.scrubSecret(msg)
+	if clean == msg {
+		return err
+	}
+	if errorsIsUnavailable(err) {
+		return fmt.Errorf("%s: %w", clean, ErrUnavailable)
+	}
+	return fmt.Errorf("%s", clean)
+}
+
+func errorsIsUnavailable(err error) bool {
+	return err != nil && strings.Contains(err.Error(), ErrUnavailable.Error())
 }
 
 func (a *chatAnswerer) post(ctx context.Context, body chatRequest) (callOutcome, error) {
@@ -471,6 +514,9 @@ func (a *chatAnswerer) post(ctx context.Context, body chatRequest) (callOutcome,
 		return callOutcome{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if a.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	}
 	resp, err := a.http.Do(req)
 	if err != nil {
 		// Cancellation/deadline propagates as-is (per-key omission); any
@@ -588,3 +634,317 @@ func gbnfEscape(s string) string {
 }
 
 func round6(f float64) float64 { return math.Round(f*1e6) / 1e6 }
+
+// -- batch JSON (cache-aware template-catalog layout) -------------------------
+
+var _ BatchAnswerer = (*chatAnswerer)(nil)
+
+func (a *chatAnswerer) SupportsBatch() bool {
+	return a.cfg.JSON && a.cfg.BatchJSON
+}
+
+type templateSpec struct {
+	sig          string
+	qType        string
+	instructions string
+	trueDesc     string
+	falseDesc    string
+	options      []Option
+}
+
+func buildBatchPrompts(task string, units []Unit) (sysPrompt, userPrompt string, unitErrs []error) {
+	unitErrs = make([]error, len(units))
+
+	specBySig := map[string]templateSpec{}
+	sigs := make([]string, 0)
+	unitSig := make([]string, len(units))
+
+	for i, u := range units {
+		// Strip DecisionClient's per-item scoping prefix so identical questions
+		// across multiple items deduplicate onto one shared template T<n>.
+		instructions := strings.TrimPrefix(u.Q.Instructions, "Considering item "+u.Item.Ref+" only: ")
+		switch u.Q.Type {
+		case TypeNoul:
+			tDesc, fDesc, err := u.Q.NoulCriteria()
+			if err != nil {
+				unitErrs[i] = err
+				continue
+			}
+			sig := TypeNoul + "\x00" + instructions + "\x00" + tDesc + "\x00" + fDesc
+			if _, ok := specBySig[sig]; !ok {
+				specBySig[sig] = templateSpec{
+					sig:          sig,
+					qType:        TypeNoul,
+					instructions: instructions,
+					trueDesc:     tDesc,
+					falseDesc:    fDesc,
+				}
+				sigs = append(sigs, sig)
+			}
+			unitSig[i] = sig
+		case TypeChoice:
+			opts, err := u.Q.ChoiceOptions()
+			if err != nil {
+				unitErrs[i] = err
+				continue
+			}
+			var optSig strings.Builder
+			for _, o := range opts {
+				optSig.WriteString(o.Name)
+				optSig.WriteByte('\x01')
+				optSig.WriteString(o.Criterion)
+				optSig.WriteByte('\x02')
+			}
+			sig := TypeChoice + "\x00" + instructions + "\x00" + optSig.String()
+			if _, ok := specBySig[sig]; !ok {
+				specBySig[sig] = templateSpec{
+					sig:          sig,
+					qType:        TypeChoice,
+					instructions: instructions,
+					options:      opts,
+				}
+				sigs = append(sigs, sig)
+			}
+			unitSig[i] = sig
+		default:
+			unitErrs[i] = fmt.Errorf("batch json mode: unknown question type %q", u.Q.Type)
+		}
+	}
+
+	sort.Strings(sigs)
+	tidBySig := make(map[string]string, len(sigs))
+	var sbSys strings.Builder
+	sbSys.WriteString("You answer batched judgment questions about items in a task.\n")
+	sbSys.WriteString("Reply with ONLY a single JSON object mapping each question key to its verdict:\n")
+	sbSys.WriteString(`- For noul templates: {"p": <integer 0..100 probability of true>}` + "\n")
+	sbSys.WriteString(`- For choice templates: {"answer": "<exact option name>"}` + "\n\nTEMPLATES:\n")
+	for idx, sig := range sigs {
+		tid := fmt.Sprintf("T%d", idx+1)
+		tidBySig[sig] = tid
+		sp := specBySig[sig]
+		sbSys.WriteString(fmt.Sprintf("%s [%s]: %s\n", tid, sp.qType, sp.instructions))
+		if sp.qType == TypeNoul {
+			sbSys.WriteString(fmt.Sprintf("  \"true\" means: %s\n", sp.trueDesc))
+			sbSys.WriteString(fmt.Sprintf("  \"false\" means: %s\n", sp.falseDesc))
+		} else {
+			sbSys.WriteString("  Options:\n")
+			for _, o := range sp.options {
+				if o.Criterion != "" {
+					sbSys.WriteString(fmt.Sprintf("  - %s: %s\n", o.Name, o.Criterion))
+				} else {
+					sbSys.WriteString(fmt.Sprintf("  - %s\n", o.Name))
+				}
+			}
+		}
+	}
+
+	itemTextByRef := map[string]string{}
+	var refs []string
+	type qLine struct {
+		key string
+		tid string
+		ref string
+	}
+	var qLines []qLine
+	for i, u := range units {
+		if unitErrs[i] != nil {
+			continue
+		}
+		if _, ok := itemTextByRef[u.Item.Ref]; !ok {
+			itemTextByRef[u.Item.Ref] = u.Item.Text
+			refs = append(refs, u.Item.Ref)
+		}
+		qLines = append(qLines, qLine{key: u.Key, tid: tidBySig[unitSig[i]], ref: u.Item.Ref})
+	}
+	sort.Strings(refs)
+	sort.Slice(qLines, func(i, j int) bool { return qLines[i].key < qLines[j].key })
+
+	var sbUser strings.Builder
+	sbUser.WriteString("TASK:\n")
+	sbUser.WriteString(task)
+	sbUser.WriteString("\n\nITEMS:\n")
+	for _, ref := range refs {
+		sbUser.WriteString(fmt.Sprintf("--- item %s ---\n%s\n", ref, itemTextByRef[ref]))
+	}
+	sbUser.WriteString("\nQUESTIONS:\n")
+	for _, ql := range qLines {
+		sbUser.WriteString(fmt.Sprintf("%q: %s on item %s\n", ql.key, ql.tid, ql.ref))
+	}
+	return sbSys.String(), sbUser.String(), unitErrs
+}
+
+func stripJSONCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+		trimmed = trimmed[nl+1:]
+	} else {
+		return trimmed
+	}
+	if end := strings.LastIndex(trimmed, "```"); end >= 0 {
+		trimmed = trimmed[:end]
+	}
+	return strings.TrimSpace(trimmed)
+}
+
+func parseBatchJSONObject(content string) (map[string]json.RawMessage, error) {
+	cleaned := stripJSONCodeFence(content)
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (a *chatAnswerer) AnswerBatch(ctx context.Context, task string, units []Unit) ([]AnswerResult, []error) {
+	outs := make([]AnswerResult, len(units))
+	sysPrompt, userPrompt, errs := buildBatchPrompts(task, units)
+
+	validCount := 0
+	for _, e := range errs {
+		if e == nil {
+			validCount++
+		}
+	}
+	if validCount == 0 {
+		return outs, errs
+	}
+
+	maxTokens := validCount * 28
+	if maxTokens < 256 {
+		maxTokens = 256
+	}
+	if maxTokens > 4096 {
+		maxTokens = 4096
+	}
+
+	msgs := []chatMessage{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: userPrompt},
+	}
+	jsonObjFormat := json.RawMessage(`{"type":"json_object"}`)
+
+	res, err := a.callMessages(ctx, msgs, maxTokens, "", jsonObjFormat)
+	if err != nil {
+		for i := range units {
+			if errs[i] == nil {
+				errs[i] = err
+			}
+		}
+		return outs, errs
+	}
+
+	verdicts, parseErr := parseBatchJSONObject(res.Content())
+	if parseErr != nil && !a.noConstraints.Load() {
+		// Retry once without response_format in case JSON mode mangled output
+		// (mirroring upstream LLMJudgeClient).
+		if retryRes, retryErr := a.callMessages(ctx, msgs, maxTokens, "", nil); retryErr == nil {
+			if v2, err2 := parseBatchJSONObject(retryRes.Content()); err2 == nil {
+				verdicts = v2
+				parseErr = nil
+				res = retryRes
+			}
+		}
+	}
+	if parseErr != nil {
+		for i := range units {
+			if errs[i] == nil {
+				errs[i] = fmt.Errorf("batch json decode: %w", parseErr)
+			}
+		}
+		return outs, errs
+	}
+
+	usageAttached := false
+	for i, u := range units {
+		if errs[i] != nil {
+			continue
+		}
+		raw, ok := verdicts[u.Key]
+		if !ok {
+			errs[i] = fmt.Errorf("batch json missing key %q", u.Key)
+			continue
+		}
+		var payload []byte
+		switch u.Q.Type {
+		case TypeNoul:
+			var pVal *float64
+			var obj struct {
+				P *float64 `json:"p"`
+			}
+			if err := json.Unmarshal(raw, &obj); err == nil && obj.P != nil {
+				pVal = obj.P
+			} else {
+				var bare float64
+				if err := json.Unmarshal(raw, &bare); err == nil {
+					pVal = &bare
+				}
+			}
+			if pVal == nil {
+				errs[i] = fmt.Errorf("batch json: no numeric p for key %q", u.Key)
+				continue
+			}
+			pct := *pVal
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+			b, mErr := json.Marshal(NoulAnswer{Type: TypeNoul, Noul: pct / 100.0})
+			if mErr != nil {
+				errs[i] = mErr
+				continue
+			}
+			payload = b
+		case TypeChoice:
+			opts, _ := u.Q.ChoiceOptions()
+			var picked string
+			var obj struct {
+				Answer string `json:"answer"`
+			}
+			if err := json.Unmarshal(raw, &obj); err == nil && obj.Answer != "" {
+				picked = obj.Answer
+			} else {
+				var bare string
+				if err := json.Unmarshal(raw, &bare); err == nil {
+					picked = bare
+				}
+			}
+			matched := ""
+			for _, o := range opts {
+				if picked == o.Name {
+					matched = o.Name
+					break
+				}
+			}
+			if matched == "" {
+				for _, o := range opts {
+					if strings.EqualFold(picked, o.Name) {
+						matched = o.Name
+						break
+					}
+				}
+			}
+			if matched == "" {
+				errs[i] = fmt.Errorf("batch json: choice %q matches no option for key %q", picked, u.Key)
+				continue
+			}
+			b, mErr := json.Marshal(ChoiceAnswer{Type: TypeChoice, Choice: matched})
+			if mErr != nil {
+				errs[i] = mErr
+				continue
+			}
+			payload = b
+		}
+		ar := AnswerResult{Payload: payload}
+		if !usageAttached {
+			ar.PromptTokens = res.Usage.PromptTokens
+			ar.CompletionTokens = res.Usage.CompletionTokens
+			usageAttached = true
+		}
+		outs[i] = ar
+	}
+	return outs, errs
+}

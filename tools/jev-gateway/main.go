@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -26,6 +27,8 @@ func main() {
 	mode := flag.String("mode", "logprob", "answerer mode: logprob (yes/no token softmax, llama.cpp/vLLM), json (self-reported 0-100 confidence), static (no model: 0.5 / first option)")
 	chatURL := flag.String("chat-url", "http://127.0.0.1:8080/v1", "OpenAI-compatible base URL of the local chat server")
 	chatModel := flag.String("chat-model", "", "model name the chat server serves (required for --mode logprob|json)")
+	chatAPIKey := flag.String("chat-api-key", os.Getenv("CHAT_API_KEY"), "optional bearer token sent to --chat-url (defaults to $CHAT_API_KEY)")
+	batchJSON := flag.Bool("batch-json", false, "when --mode json, batch each decisions request into one cache-aware template-catalog call")
 	maxConcurrency := flag.Int("max-concurrency", 4, "simultaneous chat calls per decisions request")
 	maxRequests := flag.Int("max-requests", 16, "simultaneous decisions requests before answering 429 + Retry-After")
 	deadline := flag.Duration("deadline", 25*time.Second, "end-to-end budget per decisions request (keep under late's 30s attempt timeout); unanswered keys are dropped on expiry")
@@ -47,10 +50,15 @@ func main() {
 	case "static":
 		answerer = StaticAnswerer{}
 	case "logprob", "json":
+		if *batchJSON && *mode != "json" {
+			log.Printf("jev-gateway: --batch-json only applies to --mode json (ignoring in %q mode)", *mode)
+		}
 		a, err := newChatAnswerer(chatConfig{
-			BaseURL: *chatURL,
-			Model:   *chatModel,
-			JSON:    *mode == "json",
+			BaseURL:   *chatURL,
+			Model:     *chatModel,
+			APIKey:    *chatAPIKey,
+			JSON:      *mode == "json",
+			BatchJSON: *batchJSON && *mode == "json",
 		})
 		if err != nil {
 			log.Fatalf("jev-gateway: %v", err)

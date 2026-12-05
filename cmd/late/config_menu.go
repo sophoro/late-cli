@@ -984,6 +984,13 @@ func (m configMenuModel) compactionPreflightCmd() (tea.Cmd, string, bool) {
 			cfg, _, _ := readCompactionDestination(dest)
 			resolved = resolveCompactionKnobsFrom(cfg)
 		}
+		if resolved.backend == appconfig.CompactionBackendStale {
+			return configMenuRunMsg{
+				step: configStepPreflight,
+				body: `backend "stale": judge-free supersession/staleness compaction requires no remote scorer — OK`,
+				code: 0,
+			}
+		}
 		report, ok := compactionPreflight(resolved.backend == appconfig.CompactionBackendOffline, compactionCheckTimeout)
 		code := 0
 		if !ok {

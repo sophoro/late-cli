@@ -41,6 +41,13 @@ type Answerer interface {
 	Answer(ctx context.Context, in AnswerInput) (AnswerResult, error)
 }
 
+// BatchAnswerer optionally answers multiple units in a single chat call (used
+// by --mode json --batch-json with a cached template-catalog system prompt).
+type BatchAnswerer interface {
+	SupportsBatch() bool
+	AnswerBatch(ctx context.Context, task string, units []Unit) ([]AnswerResult, []error)
+}
+
 // StaticAnswerer is the model-free mode: every noul question answers 0.5
 // and every choice question picks the alphabetically-first option. 0.5 is
 // deliberately mid-scale — above late's 0.35 elision default (so ordinary

@@ -2,6 +2,9 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
+	"strings"
 
 	"late/internal/compaction"
 )
@@ -67,4 +70,64 @@ func (s *Session) retrievedBlockForRequest() string {
 	s.retrievedMu.Lock()
 	defer s.retrievedMu.Unlock()
 	return s.retrievedBlock
+}
+
+// InjectProactiveRecall triggers 2-stage recall on p/store only when a new
+// non-empty user message appears in history (never re-scoring inner tool turns
+// of the same user message), keeping the staged block byte-stable across tool
+// calls for prompt-cache reuse. Scoring failures clear the staged block
+// without advancing the seen user-message key so later turns retry.
+func (s *Session) InjectProactiveRecall(ctx context.Context, p *compaction.Pipeline, store *compaction.Store) (int, error) {
+	if p == nil || store == nil {
+		s.retrievedMu.Lock()
+		s.retrievedBlock = ""
+		s.lastProactiveUserKey = ""
+		s.retrievedMu.Unlock()
+		return 0, nil
+	}
+
+	s.historyMu.Lock()
+	lastIdx := -1
+	lastText := ""
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role != "user" {
+			continue
+		}
+		txt := strings.TrimSpace(s.History[i].Content.String())
+		if txt == "" || strings.HasPrefix(txt, evictionMarkerPrefix) {
+			continue
+		}
+		lastIdx = i
+		lastText = txt
+		break
+	}
+	s.historyMu.Unlock()
+
+	if lastIdx < 0 {
+		s.retrievedMu.Lock()
+		s.retrievedBlock = ""
+		s.lastProactiveUserKey = ""
+		s.retrievedMu.Unlock()
+		return 0, nil
+	}
+
+	key := fmt.Sprintf("%d:%x", lastIdx, sha256.Sum256([]byte(lastText)))
+	s.retrievedMu.Lock()
+	same := s.lastProactiveUserKey == key
+	s.retrievedMu.Unlock()
+	if same {
+		return 0, nil
+	}
+
+	hits, err := p.ProactiveRecall(ctx, lastText, store)
+	if err != nil {
+		s.setRetrievedBlock("")
+		return 0, err
+	}
+	block := compaction.ProactiveRecallBlock(hits)
+	s.retrievedMu.Lock()
+	s.lastProactiveUserKey = key
+	s.retrievedBlock = block
+	s.retrievedMu.Unlock()
+	return len(hits), nil
 }
