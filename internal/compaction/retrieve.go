@@ -253,6 +253,9 @@ func RetrievedBlock(records []Record) string {
 // note). A nil store is an empty digest (nil, nil); a nil pipeline (or one
 // without a client) is an error, like every other pipeline entry point.
 func (p *Pipeline) Retrieve(ctx context.Context, taskDigest string, store *Store, k int, budgetTokens int, threshold float64) ([]Record, error) {
+	if p.IsStaleOnly() {
+		return nil, nil
+	}
 	if p == nil || p.client == nil {
 		return nil, fmt.Errorf("compaction: pipeline has no decision client")
 	}

@@ -124,7 +124,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	start := time.Now()
-	results := g.fanOut(ctx, units, req.State.Task)
+	var results []unitResult
+	if ba, ok := g.answ.(BatchAnswerer); ok && ba.SupportsBatch() {
+		results = g.runBatch(ctx, ba, units, req.State.Task)
+	} else {
+		results = g.fanOut(ctx, units, req.State.Task)
+	}
 
 	resp := Response{Answers: map[string]json.RawMessage{}}
 	var answered, omitted, unavailable, skipped int
@@ -211,6 +216,44 @@ func (g *Gateway) fanOut(ctx context.Context, units []Unit, task string) []unitR
 		}(i, u)
 	}
 	wg.Wait()
+	return results
+}
+
+func (g *Gateway) runBatch(ctx context.Context, ba BatchAnswerer, units []Unit, task string) []unitResult {
+	results := make([]unitResult, len(units))
+	var eligibleIdx []int
+	var eligibleUnits []Unit
+	for i, u := range units {
+		if g.cfg.MaxItemTokens > 0 && estimateTokens(u.Item.Text) > g.cfg.MaxItemTokens {
+			results[i] = unitResult{err: errItemTooLarge}
+			continue
+		}
+		eligibleIdx = append(eligibleIdx, i)
+		eligibleUnits = append(eligibleUnits, u)
+	}
+	if len(eligibleUnits) == 0 {
+		return results
+	}
+	if len(eligibleUnits) == 1 {
+		u := eligibleUnits[0]
+		out, err := g.answ.Answer(ctx, AnswerInput{Task: task, Unit: u})
+		results[eligibleIdx[0]] = unitResult{out: out, err: err}
+		return results
+	}
+	if g.cfg.LogPrompts {
+		log.Printf("jev-gateway: batch-json answering %d units", len(eligibleUnits))
+	}
+	outs, errs := ba.AnswerBatch(ctx, task, eligibleUnits)
+	for pos, origIdx := range eligibleIdx {
+		var res unitResult
+		if pos < len(outs) {
+			res.out = outs[pos]
+		}
+		if pos < len(errs) {
+			res.err = errs[pos]
+		}
+		results[origIdx] = res
+	}
 	return results
 }
 

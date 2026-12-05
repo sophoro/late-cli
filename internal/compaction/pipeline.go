@@ -150,6 +150,27 @@ func newPipelineWithScorer(scorer Scorer, shadow *ShadowLog, maxSegChars int) *P
 	return &Pipeline{client: scorer, shadow: shadow, maxSegChars: max, now: time.Now, warnTo: os.Stderr}
 }
 
+// StaleBackendName is the compaction-backend value that selects judge-free
+// supersession and stale-after-edit compaction without any scoring backend.
+const StaleBackendName = "stale"
+
+// NewStalePipeline builds a Pipeline configured for judge-free ("stale")
+// compaction: tool-output admission passes through untouched, ObserveToolCall
+// builds supersession + stale relations and Action Memory records, and
+// history compaction elides only outdated outputs (plus prior reasoning and
+// old write args) without consulting any scorer.
+func NewStalePipeline(opts PipelineOptions) *Pipeline {
+	p := newPipelineWithScorer(nil, opts.Shadow, opts.MaxSegChars)
+	p.backendName = StaleBackendName
+	return p
+}
+
+// IsStaleOnly reports whether p runs in judge-free ("stale") mode without a
+// scoring client.
+func (p *Pipeline) IsStaleOnly() bool {
+	return p != nil && p.backendName == StaleBackendName && p.client == nil
+}
+
 // noteAuthFailure records an auth rejection: compaction scoring is disabled
 // for the rest of the session (the reference's JevAuthError policy — a bad
 // or missing key will not heal within the session), and one clear warning is
@@ -447,6 +468,9 @@ func scoreTask(toolName string) string {
 // and CompactToolOutput stops calling the backend entirely.
 func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string) (SegmentScores, error) {
 	var out SegmentScores
+	if p.IsStaleOnly() {
+		return out, nil
+	}
 	if p == nil || p.client == nil {
 		return out, fmt.Errorf("compaction: pipeline has no decision client")
 	}

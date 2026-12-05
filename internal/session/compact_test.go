@@ -2775,3 +2775,139 @@ func TestSessionEvictOldestTurns(t *testing.T) {
 		t.Errorf("marker count = %d, want exactly 1 (markers must never stack)", markers)
 	}
 }
+
+func TestSessionCompactContextStaleOnlyAndProtectedRole(t *testing.T) {
+	p := compaction.NewStalePipeline(compaction.PipelineOptions{})
+	store := compaction.NewStore()
+	p.EnableRelocation(store, 0.35)
+	p.ObserveToolCall("c_stale", "read_file", `{"path":"foo.go"}`)
+	p.ObserveToolCall("c_edit", "target_edit", `{"path":"foo.go","search":"a","replace":"b"}`)
+
+	staleBody := cmpLongText("stale file contents", 2)
+	freshBody := cmpLongText("fresh read contents", 2)
+	s := newCompactSession([]client.ChatMessage{
+		cmpStamped(cmpUser("update foo"), 0),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{ID: "c_stale", Type: "function", Function: client.FunctionCall{Name: "read_file", Arguments: `{"path":"foo.go"}`}},
+			{ID: "c_edit", Type: "function", Function: client.FunctionCall{Name: "target_edit", Arguments: `{"path":"foo.go"}`}},
+			{ID: "c_fresh", Type: "function", Function: client.FunctionCall{Name: "read_file", Arguments: `{"path":"bar.go"}`}},
+		}), 1),
+		cmpStamped(cmpToolResult("c_stale", staleBody), 2),
+		cmpStamped(cmpToolResult("c_fresh", freshBody), 3),
+	})
+
+	rep, err := s.CompactContext(context.Background(), nil, store, CompactionOptions{
+		StaleOnly: true,
+		OutdatedReason: func(id string) string {
+			return p.OutdatedReason(id, true)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StaleOnly CompactContext error = %v", err)
+	}
+	if rep.MessagesScored != 0 || rep.SegmentsElided == 0 {
+		t.Fatalf("unexpected StaleOnly report = %+v", rep)
+	}
+	if !strings.Contains(s.History[2].Content.Text, "out of date") || !strings.Contains(s.History[2].Content.Text, "[[elided id=") {
+		t.Errorf("stale tool output = %q, want outdated pointer", s.History[2].Content.Text)
+	}
+	if s.History[3].Content.Text != freshBody {
+		t.Error("non-outdated tool output must remain untouched in StaleOnly mode")
+	}
+	if restored := compaction.Reconstruct(s.History[2].Content.Text, store); restored != staleBody {
+		t.Errorf("Reconstruct mismatch: got %d bytes, want %d", len(restored), len(staleBody))
+	}
+
+	// Protected role ("change_site") stays protected before an edit, and becomes
+	// score-elidable once an edit tool call follows it in history.
+	protectedHist := []client.ChatMessage{
+		cmpStamped(cmpUser("check code"), 0),
+		cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+			{ID: "c_cs", Type: "function", Function: client.FunctionCall{Name: "read_file", Arguments: `{"path":"site.go"}`}},
+		}), 1),
+		cmpStamped(cmpToolResult("c_cs", freshBody), 2),
+	}
+	sProt := newCompactSession(protectedHist)
+	scorerZero := &stubScorer{fallback: 0.0}
+	if _, err := sProt.CompactContext(context.Background(), scorerZero, store, CompactionOptions{
+		IsProtectedRole: func(id string) bool { return id == "c_cs" },
+	}); err != nil {
+		t.Fatalf("protected pre-edit CompactContext error = %v", err)
+	}
+	if sProt.History[2].Content.Text != freshBody {
+		t.Fatal("change_site output must stay protected before any edit tool call")
+	}
+	sProt.History = append(sProt.History, cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{
+		{ID: "c_later_edit", Type: "function", Function: client.FunctionCall{Name: "target_edit", Arguments: `{"path":"site.go"}`}},
+	}), 3))
+	if _, err := sProt.CompactContext(context.Background(), scorerZero, store, CompactionOptions{
+		RewalkFrozen:    true,
+		IsProtectedRole: func(id string) bool { return id == "c_cs" },
+	}); err != nil {
+		t.Fatalf("post-edit CompactContext error = %v", err)
+	}
+	if !strings.Contains(sProt.History[2].Content.Text, "[[elided id=") {
+		t.Fatal("change_site output should become elidable once an edit follows it")
+	}
+}
+
+func TestSessionCompactContextCacheEconomicsGuard(t *testing.T) {
+	// With high tail cost relative to saved tokens (50:1 cheap-model cache ratio),
+	// proactive auto-compaction below PressurePercent declines without mutating
+	// history, store, or CompactionHighWater; at >= PressurePercent it proceeds.
+	smallDrop := cmpLongText("small stale", 2)
+	bigKeptTail := cmpLongText("huge kept tail", 20)
+	mk := func() (*Session, *compaction.Store) {
+		hist := []client.ChatMessage{
+			cmpStamped(cmpUser("goal"), 0),
+			cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{{ID: "c_small", Type: "function", Function: client.FunctionCall{Name: "bash"}}}), 1),
+			cmpStamped(cmpToolResult("c_small", smallDrop), 2),
+			cmpStamped(cmpAssistantWithCalls("", []client.ToolCall{{ID: "c_big", Type: "function", Function: client.FunctionCall{Name: "read_file"}}}), 3),
+			cmpStamped(cmpToolResult("c_big", bigKeptTail), 4),
+		}
+		return newCompactSession(hist), compaction.NewStore()
+	}
+
+	econ := &compaction.CacheEconomics{
+		PriceInput:      1.0,
+		PriceCacheRead:  0.02, // 50:1 ratio
+		ExpectedTurns:   30,
+		PressurePercent: 80,
+	}
+
+	sDecline, storeDecline := mk()
+	repDecline, err := sDecline.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, storeDecline, CompactionOptions{
+		OutdatedReason:      func(id string) string { if id == "c_small" { return "superseded" }; return "" },
+		Economics:           econ,
+		ContextUsagePercent: 60,
+	})
+	if err != nil {
+		t.Fatalf("guarded CompactContext error = %v", err)
+	}
+	if !repDecline.DeclinedByCacheEconomics || repDecline.TokensSaved != 0 || repDecline.MessagesCompacted != 0 {
+		t.Fatalf("expected DeclinedByCacheEconomics with zero mutations, got %+v", repDecline)
+	}
+	if sDecline.History[2].Content.Text != smallDrop {
+		t.Error("declined run must leave History[2] untouched")
+	}
+	if storeDecline.Len() != 0 {
+		t.Errorf("declined run must leave store empty, got Len=%d", storeDecline.Len())
+	}
+	if sDecline.CompactionHighWater() != 0 {
+		t.Errorf("declined run must leave CompactionHighWater untouched, got %d", sDecline.CompactionHighWater())
+	}
+
+	// Same history & economics, but usage >= PressurePercent (85 >= 80) -> commits!
+	sPressure, storePressure := mk()
+	repPressure, err := sPressure.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, storePressure, CompactionOptions{
+		OutdatedReason:      func(id string) string { if id == "c_small" { return "superseded" }; return "" },
+		Economics:           econ,
+		ContextUsagePercent: 85,
+	})
+	if err != nil {
+		t.Fatalf("pressure CompactContext error = %v", err)
+	}
+	if repPressure.DeclinedByCacheEconomics || repPressure.TokensSaved <= 0 || storePressure.Len() == 0 {
+		t.Fatalf("expected pressure override to commit compaction, got %+v store=%d", repPressure, storePressure.Len())
+	}
+}

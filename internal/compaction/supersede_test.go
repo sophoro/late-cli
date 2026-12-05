@@ -255,3 +255,65 @@ func TestPipelineIsSuperseded(t *testing.T) {
 		t.Error("latest bash call must not be superseded")
 	}
 }
+
+func TestOutdatedReasonAndActionMemory(t *testing.T) {
+	p := NewStalePipeline(PipelineOptions{})
+	store := NewStore()
+	p.EnableRelocation(store, 0.35)
+
+	p.ObserveToolCall("read_a", "read_file", `{"path":"internal/foo.go"}`)
+	p.ObserveToolCall("edit_a", "target_edit", `{"path":"internal/foo.go","search":"oldFunc()","replace":"newFunc()"}`)
+
+	if reason := p.OutdatedReason("read_a", false); reason != "" {
+		t.Errorf("OutdatedReason(false) on stale-only = %q, want empty", reason)
+	}
+	if reason := p.OutdatedReason("read_a", true); reason == "" {
+		t.Error("OutdatedReason(true) on stale-after-edit should be non-empty")
+	}
+
+	// Action Memory stored verbatim on ObserveToolCall for edit_a.
+	recs := store.Records()
+	var found *Record
+	for _, r := range recs {
+		if r.Kind == RecordKindAction && r.Origin.Ref == "edit_a" {
+			found = r
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected ActionRecord in store after ObserveToolCall, got %+v", recs)
+	}
+	if !strings.Contains(found.Text, "newFunc()") || !strings.Contains(found.Summary, "internal/foo.go") {
+		t.Errorf("unexpected ActionRecord: text=%q summary=%q", found.Text, found.Summary)
+	}
+	// Deterministic ContentID across identical calls.
+	rec2, ok := ActionRecord("target_edit", "edit_a", map[string]any{
+		"replace": "newFunc()", "path": "internal/foo.go", "search": "oldFunc()",
+	}, 0)
+	if !ok || rec2.ID != found.ID {
+		t.Errorf("ActionRecord not deterministic: ok=%v id1=%q id2=%q", ok, found.ID, rec2.ID)
+	}
+}
+
+func TestPipelineProtectedRoleForCall(t *testing.T) {
+	p := NewOfflinePipeline(PipelineOptions{})
+	store := NewStore()
+	p.EnableRelocation(store, 0.35)
+
+	store.PutRecord(Record{
+		ID:     "o:cs",
+		Kind:   RecordKindToolOutput,
+		Text:   "func target() {}",
+		Origin: Origin{Source: "tool:read_file", Ref: "call_cs"},
+		Profile: &ProfileAgg{
+			Role:         "change_site",
+			RolePresence: map[string]float64{"change_site": 0.9},
+		},
+	})
+	if !p.IsProtectedRoleForCall("call_cs", nil, 0) {
+		t.Error("change_site call should be protected by default")
+	}
+	if p.IsProtectedRoleForCall("call_missing", nil, 0) {
+		t.Error("missing call must not report protected")
+	}
+}

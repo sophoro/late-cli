@@ -36,7 +36,8 @@ func (t *RecallTool) Description() string {
 	return "Search earlier tool output from this task, including output that was elided or " +
 		"is no longer in the conversation. Describe what you are looking for; optionally " +
 		"narrow by a file/function/error name it mentions, what kind of output it was, or " +
-		"what it was for. Returns original text."
+		"what it was for. Also finds your own earlier edits, verbatim, if you need to make " +
+		"the same change again. Returns original text."
 }
 
 func (t *RecallTool) Parameters() json.RawMessage {

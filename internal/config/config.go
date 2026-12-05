@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"late/internal/common"
+	"late/internal/compaction"
 	"late/internal/pathutil"
 	"os"
 	"path/filepath"
@@ -169,6 +170,13 @@ const DefaultCompactionProtectedFloorPercent = 5
 // package stays free of a compaction import).
 const CompactionBackendOffline = "offline"
 
+// CompactionBackendStale is the compaction-backend value that selects
+// judge-free supersession and stale-after-edit compaction (no JEV scoring
+// backend, no API key, no network requests). Tool outputs pass through
+// un-scored while superseded/stale outputs, prior reasoning, and old write
+// args compact losslessly into Store and remain recoverable via expand/recall.
+const CompactionBackendStale = "stale"
+
 // DefaultCompactionInjectionThresholdPercent is the injection-probability
 // quarantine threshold (as a percentage) when config.json does not set
 // compaction-injection-threshold-percent: the reference's tuned 0.8.
@@ -305,16 +313,15 @@ type Config struct {
 	// warning (see ResolveCompactionProtectedFloor).
 	CompactionProtectedFloor int `json:"compaction-protected-floor,omitempty"`
 
-	// CompactionBackend selects where compaction scores come from. The only
-	// value today is CompactionBackendOffline ("offline"): the deterministic
-	// scripted scorer — no API key, no network, demos and tests only (its
-	// scores are content hashes, not judgments). Empty (unset) keeps the
-	// env-based backend resolution (JEV_API / auto-detection) that
-	// compaction.ResolveBackendEnv performs. A set value WINS over the env
-	// — the config entry is the explicit statement about where scoring
-	// happens, so JEV_API is only consulted when this entry is absent.
-	// Invalid values warn and fall back to the env-based resolution (see
-	// ResolveCompactionBackend).
+	// CompactionBackend selects where compaction scores come from. Supported
+	// explicit values are CompactionBackendOffline ("offline", deterministic
+	// scripted scorer for demos/tests) and CompactionBackendStale ("stale",
+	// judge-free supersession + stale-after-edit compaction with zero scorer
+	// calls). Empty (unset) keeps the env-based backend resolution
+	// (JEV_API / auto-detection) that compaction.ResolveBackendEnv performs.
+	// A set value WINS over the env — JEV_API is only consulted when this entry
+	// is absent. Invalid values warn and fall back to the env-based resolution
+	// (see ResolveCompactionBackend).
 	CompactionBackend string `json:"compaction-backend,omitempty"`
 
 	// CompactionRetrieval enables the retrieve() read side of the compaction
@@ -376,6 +383,17 @@ type Config struct {
 	// with a warning. Admission path only, matching the reference (whose
 	// per-source thresholds apply to tool outputs, not the history walk).
 	CompactionThresholds map[string]float64 `json:"compaction-thresholds,omitempty"`
+
+	// CompactionCacheGuard enables the cache break-even guard for proactive
+	// auto-compaction (off by default; manual /jev-compact-context and emergency
+	// recovery always compact unconditionally). Enable on cloud-billed APIs to
+	// avoid rewriting a large tail when remaining-turn savings don't pay back
+	// the cache-write cost, while still compacting at CompactionPressurePercent.
+	CompactionCacheGuard      bool    `json:"compaction-cache-guard,omitempty"`
+	CompactionCachePriceInput float64 `json:"compaction-cache-price-input,omitempty"`
+	CompactionCachePriceRead  float64 `json:"compaction-cache-price-read,omitempty"`
+	CompactionCachePriceWrite float64 `json:"compaction-cache-price-write,omitempty"`
+	CompactionPressurePercent int     `json:"compaction-pressure-percent,omitempty"`
 
 	// ShowInfoBar toggles the single-line info row rendered below the
 	// TUI status bar (model, approval mode, todos, subagents, turn time). Toggled
@@ -828,9 +846,9 @@ func ResolveCompactionProtectedFloor(cfg *Config) (percent int, warning string) 
 }
 
 // IsValidCompactionBackend reports whether backend is one of the accepted
-// compaction-backend values (offline).
+// compaction-backend values (offline, stale).
 func IsValidCompactionBackend(backend string) bool {
-	return backend == CompactionBackendOffline
+	return backend == CompactionBackendOffline || backend == CompactionBackendStale
 }
 
 // ResolveCompactionBackend returns the effective compaction-backend value
@@ -844,6 +862,8 @@ func IsValidCompactionBackend(backend string) bool {
 //     from the environment as before.
 //   - ("offline", "") — the offline scripted scorer; the caller builds the
 //     offline pipeline and never resolves a backend or needs a key.
+//   - ("stale", "") — judge-free supersession/staleness compaction; the
+//     caller builds the stale-only pipeline and never resolves a backend.
 //   - ("", warning) — an unrecognized value: the config entry is ignored
 //     with the warning, and the caller falls back to the env-based
 //     resolution.
@@ -857,8 +877,45 @@ func ResolveCompactionBackend(cfg *Config) (backend string, warning string) {
 	if IsValidCompactionBackend(cfg.CompactionBackend) {
 		return cfg.CompactionBackend, ""
 	}
-	return "", fmt.Sprintf("ignoring invalid config.json compaction-backend %q (known values: %s); resolving the backend from the environment",
-		cfg.CompactionBackend, CompactionBackendOffline)
+	return "", fmt.Sprintf("ignoring invalid config.json compaction-backend %q (known values: %s, %s); resolving the backend from the environment",
+		cfg.CompactionBackend, CompactionBackendOffline, CompactionBackendStale)
+}
+
+// ResolveCompactionCacheEconomics resolves the optional cache break-even guard
+// configuration. When CompactionCacheGuard is false (default) or cfg is nil,
+// it returns (nil, ""). Invalid price or pressure fields warn and fall back to
+// compaction package defaults.
+func ResolveCompactionCacheEconomics(cfg *Config) (*compaction.CacheEconomics, string) {
+	if cfg == nil || !cfg.CompactionCacheGuard {
+		return nil, ""
+	}
+	var warnings []string
+	econ := compaction.CacheEconomics{
+		PriceInput:      compaction.DefaultCachePriceInput,
+		PriceCacheRead:  compaction.DefaultCachePriceRead,
+		PressurePercent: compaction.DefaultPressurePercent,
+	}
+	if cfg.CompactionCachePriceInput > 0 {
+		econ.PriceInput = cfg.CompactionCachePriceInput
+	} else if cfg.CompactionCachePriceInput < 0 {
+		warnings = append(warnings, fmt.Sprintf("ignoring invalid config.json compaction-cache-price-input %v; using %v", cfg.CompactionCachePriceInput, econ.PriceInput))
+	}
+	if cfg.CompactionCachePriceRead > 0 {
+		econ.PriceCacheRead = cfg.CompactionCachePriceRead
+	} else if cfg.CompactionCachePriceRead < 0 {
+		warnings = append(warnings, fmt.Sprintf("ignoring invalid config.json compaction-cache-price-read %v; using %v", cfg.CompactionCachePriceRead, econ.PriceCacheRead))
+	}
+	if cfg.CompactionCachePriceWrite > 0 {
+		econ.PriceCacheWrite = cfg.CompactionCachePriceWrite
+	} else if cfg.CompactionCachePriceWrite < 0 {
+		warnings = append(warnings, fmt.Sprintf("ignoring invalid config.json compaction-cache-price-write %v; using %gx input", cfg.CompactionCachePriceWrite, compaction.DefaultCacheWriteMult))
+	}
+	if cfg.CompactionPressurePercent >= 1 && cfg.CompactionPressurePercent <= 100 {
+		econ.PressurePercent = cfg.CompactionPressurePercent
+	} else if cfg.CompactionPressurePercent != 0 {
+		warnings = append(warnings, fmt.Sprintf("ignoring invalid config.json compaction-pressure-percent %d; using %d", cfg.CompactionPressurePercent, econ.PressurePercent))
+	}
+	return &econ, strings.Join(warnings, "; ")
 }
 
 // ResolveCompactionRetrieval returns whether the compaction store's

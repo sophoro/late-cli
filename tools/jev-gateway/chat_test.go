@@ -378,3 +378,99 @@ func TestGateway_ChatModeEndToEnd(t *testing.T) {
 		t.Errorf("usage envelope empty: %+v", d.Usage)
 	}
 }
+
+func TestGateway_BatchJSONEndToEndAndRetryFallback(t *testing.T) {
+	var authHeaders []string
+	var bodies []map[string]any
+	f := &fakeChat{respond: func(attempt int, body map[string]any) (int, string) {
+		bodies = append(bodies, body)
+		// First call: simulate server rejecting response_format or mangling JSON -> retry without response_format.
+		if _, hasRF := body["response_format"]; hasRF {
+			return 200, chatReply(`not valid json at all`, "", 10, 2)
+		}
+		return 200, chatReply("```json\n{\"o:cafe1234:keep\":{\"p\":80},\"o:cafe1234:injection\":{\"p\":5},\"o:cafe1234:type\":{\"answer\":\"source_code\"},\"o:cafe1234:role\":{\"answer\":\"change_site\"}}\n```", "", 120, 30)
+	}}
+
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		f.ServeHTTP(w, r)
+	}))
+	defer chatSrv.Close()
+
+	ans, err := newChatAnswerer(chatConfig{
+		BaseURL:   chatSrv.URL + "/v1",
+		Model:     "cloud-judge",
+		APIKey:    "super-secret-token",
+		JSON:      true,
+		BatchJSON: true,
+	})
+	if err != nil {
+		t.Fatalf("newChatAnswerer error = %v", err)
+	}
+	gw := httptest.NewServer(NewGateway(ServerConfig{MaxConcurrency: 4}, ans))
+	defer gw.Close()
+
+	// Golden profile request has 5 keys; our fake omits o:cafe1234:lifetime (partial fail-open!).
+	resp := postJSON(t, gw.URL, readGolden(t, "request_profile.json"), "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	d := decode(t, resp)
+	if len(d.Answers) != 4 {
+		t.Fatalf("answers = %d, want 4 (omitting unreturned key): %v", len(d.Answers), d.Answers)
+	}
+	// Token usage must NOT be double-counted across the 4 answered keys.
+	if d.Usage.InputTokens != 120 || d.Usage.OutputTokens != 30 {
+		t.Errorf("usage = %+v, want exact single-call 120 in / 30 out", d.Usage)
+	}
+	// Verify system template catalog + Bearer header + secret scrubbing.
+	if len(bodies) != 2 {
+		t.Fatalf("chat attempts = %d, want 2 (json_object failure + unconstrained retry)", len(bodies))
+	}
+	msgs, _ := bodies[0]["messages"].([]any)
+	sysMsg := msgs[0].(map[string]any)["content"].(string)
+	if !strings.Contains(sysMsg, "TEMPLATES:") || !strings.Contains(sysMsg, "T1 ") {
+		t.Errorf("expected TEMPLATES catalog in system message, got:\n%s", sysMsg)
+	}
+	for _, ah := range authHeaders {
+		if ah != "Bearer super-secret-token" {
+			t.Errorf("Authorization header = %q, want Bearer token", ah)
+		}
+	}
+	if clean := ans.scrubSecret("error with super-secret-token inside"); strings.Contains(clean, "super-secret-token") {
+		t.Errorf("scrubSecret leaked API key: %q", clean)
+	}
+
+	// Verify multi-item deduplication collapses per-item prefixes onto one T1 template.
+	sysDedup, userDedup, errsDedup := buildBatchPrompts("task", []Unit{
+		{
+			Key:  "seg-1",
+			Item: Item{Ref: "seg-1", Text: "first"},
+			Q: Question{
+				Type:         TypeNoul,
+				Instructions: "Considering item seg-1 only: Keep?",
+				Criteria:     json.RawMessage(`{"true":"yes","false":"no"}`),
+			},
+		},
+		{
+			Key:  "seg-2",
+			Item: Item{Ref: "seg-2", Text: "second"},
+			Q: Question{
+				Type:         TypeNoul,
+				Instructions: "Considering item seg-2 only: Keep?",
+				Criteria:     json.RawMessage(`{"true":"yes","false":"no"}`),
+			},
+		},
+	})
+	for i, e := range errsDedup {
+		if e != nil {
+			t.Fatalf("dedup unit %d err = %v", i, e)
+		}
+	}
+	if strings.Contains(sysDedup, "T2 ") || !strings.Contains(sysDedup, "T1 [noul]: Keep?") {
+		t.Errorf("expected both items to collapse into single T1 template, got:\n%s", sysDedup)
+	}
+	if !strings.Contains(userDedup, `"seg-1": T1 on item seg-1`) || !strings.Contains(userDedup, `"seg-2": T1 on item seg-2`) {
+		t.Errorf("expected both questions to reference T1, got:\n%s", userDedup)
+	}
+}

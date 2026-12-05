@@ -158,6 +158,55 @@ type HistoryScorer interface {
 	ScoreBatch(ctx context.Context, task string, items map[string]compaction.Item) (map[string]float64, error)
 }
 
+// autoCompactionMetaKey carries auto-trigger context usage metadata through
+// Compactor contexts without altering tui.CompactionRunner's signature.
+type autoCompactionMetaKey struct{}
+
+// WithAutoCompactionMeta marks ctx as a proactive auto-compaction trigger at
+// the given context usage percentage (0-100).
+func WithAutoCompactionMeta(ctx context.Context, usagePercent int) context.Context {
+	return context.WithValue(ctx, autoCompactionMetaKey{}, usagePercent)
+}
+
+// AutoCompactionMeta reports the context usage percentage attached by
+// WithAutoCompactionMeta and whether ctx came from auto-compaction.
+func AutoCompactionMeta(ctx context.Context) (usagePercent int, isAuto bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(autoCompactionMetaKey{}).(int)
+	return v, ok
+}
+
+// stagingElideStore buffers ElideStore writes in memory during a speculative
+// cache-guarded compaction walk so a declined run leaves the real Store intact.
+type stagingElideStore struct {
+	backing ElideStore
+	puts    []struct{ id, text string }
+	records []compaction.Record
+}
+
+func (s *stagingElideStore) NextID() string {
+	return s.backing.NextID()
+}
+
+func (s *stagingElideStore) Put(id, text string) {
+	s.puts = append(s.puts, struct{ id, text string }{id: id, text: text})
+}
+
+func (s *stagingElideStore) PutRecord(rec compaction.Record) {
+	s.records = append(s.records, rec)
+}
+
+func (s *stagingElideStore) flush() {
+	for _, p := range s.puts {
+		s.backing.Put(p.id, p.text)
+	}
+	for _, r := range s.records {
+		s.backing.PutRecord(r)
+	}
+}
+
 // ElideStore is the write side of the elided-original store CompactContext
 // relocates runs into: PutRecord stores each elided run's full record under
 // the pointer's id so the expand tool can retrieve it (tool.ExpandStore
@@ -301,6 +350,20 @@ type CompactionOptions struct {
 	// matching IsSuperseded elide directly without spending scorer calls or
 	// tripping MaxElideFraction.
 	IsSuperseded func(callID string) bool
+	// OutdatedReason optionally returns why callID is out of date ("" when
+	// current) for both superseded and stale-after-edit relations. When set,
+	// it takes precedence over IsSuperseded and embeds the staleness reason in
+	// the elided pointer's summary.
+	OutdatedReason func(callID string) string
+	// StaleOnly runs judge-free compaction (compaction-backend "stale"):
+	// scorer.ScoreBatch is never called (scorer may be nil). Only outdated
+	// tool outputs (plus StripOldReasoning and ElideOldWriteArgs) compact.
+	StaleOnly bool
+	// IsProtectedRole optionally reports whether callID produced a protected
+	// role output (e.g. "change_site"). Non-outdated tool results matching it
+	// are kept out of scored elision until a later edit/write tool call
+	// appears in history.
+	IsProtectedRole func(callID string) bool
 	// ExpandProtectTail protects expand tool results only while they fall
 	// within the trailing N history messages (i >= len(History)-ExpandProtectTail).
 	// When <= 0 (default), expand results remain permanently protected.
@@ -316,6 +379,13 @@ type CompactionOptions struct {
 	// "replace") ToolCalls arguments into store on older assistant messages,
 	// keeping Function.Arguments valid JSON with [[elided …]] pointer values.
 	ElideOldWriteArgs bool
+	// Economics, when non-nil (on proactive auto-compaction runs), checks
+	// whether the token savings pay back the cache-write invalidation cost
+	// before committing mutations, unless ContextUsagePercent meets or exceeds
+	// Economics.EffectivePressurePercent().
+	Economics           *compaction.CacheEconomics
+	CurrentTurn         int
+	ContextUsagePercent int
 }
 
 // CompactionReport summarizes one CompactContext run. In shadow mode the
@@ -363,6 +433,10 @@ type CompactionReport struct {
 	// It is what makes a "nothing to do" report explain itself: the low-scoring
 	// material may simply be inside the prefix no run is allowed to re-score.
 	FrozenPrefix int
+	// DeclinedByCacheEconomics is true when a proactive cache-guarded walk
+	// found that the cache-write invalidation cost outweighed expected savings
+	// below window pressure, so history and store were left untouched.
+	DeclinedByCacheEconomics bool
 }
 
 // CompactContext compacts the session history in place (unless
@@ -384,7 +458,7 @@ type CompactionReport struct {
 // (SessionMeta.CompactionHighWater).
 func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, store ElideStore, opts CompactionOptions) (CompactionReport, error) {
 	var report CompactionReport
-	if scorer == nil {
+	if scorer == nil && !opts.StaleOnly {
 		// A wiring bug, reported as an all-zero report: the walk never
 		// started, so there is no scoring scope to report — no frozen
 		// prefix included (computing one would read a history this path
@@ -476,6 +550,18 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 		return report, nil
 	}
 
+	var (
+		origHistory     []client.ChatMessage
+		stagedStore     *stagingElideStore
+		writeStore      = store
+		firstMutatedIdx = -1
+	)
+	if opts.Economics != nil && !opts.ShadowOnly && !opts.RewalkFrozen {
+		origHistory = append([]client.ChatMessage(nil), s.History...)
+		stagedStore = &stagingElideStore{backing: store}
+		writeStore = stagedStore
+	}
+
 	scored := 0
 	var walkErrs []error
 
@@ -541,7 +627,7 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 				writeTail = emergencyProtectTail
 			}
 			if i < len(s.History)-writeTail {
-				updated, savedTok, elidedArgFields, storedArgBytes, changed := elideWriteToolCallArgs(msg.ToolCalls, completedToolCalls, store, opts.ShadowOnly)
+				updated, savedTok, elidedArgFields, storedArgBytes, changed := elideWriteToolCallArgs(msg.ToolCalls, completedToolCalls, writeStore, opts.ShadowOnly)
 				if changed {
 					report.TokensAfter -= savedTok
 					report.SegmentsElided += elidedArgFields
@@ -569,176 +655,237 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 			// while non-pointer spans exceeding minCompactChars remain eligible.
 			pieces, segs := segmentMessagePreservingPointers(msg.Content.Text, minCompactChars)
 			if len(segs) > 0 {
-				superseded := msg.Role == "tool" && msg.ToolCallID != "" &&
-					opts.IsSuperseded != nil && opts.IsSuperseded(msg.ToolCallID)
-
-				var scores map[string]float64
-				if !superseded {
-					items := make(map[string]compaction.Item, len(segs))
-					for _, seg := range segs {
-						items[seg.ID] = compaction.Item{Text: seg.Text, Tokens: seg.Tokens}
-					}
-					var err error
-					scores, err = scorer.ScoreBatch(ctx, task, items)
-					if err != nil {
-						var ae *compaction.Error
-						if errors.As(err, &ae) && ae.Kind == compaction.KindAuth {
-							if msgCompacted {
-								report.MessagesCompacted++
-							}
-							if !opts.ShadowOnly && report.MessagesCompacted > 0 {
-								s.historyGen.Add(1)
-							}
-							return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
-						}
-						if !scoresComplete(items, scores) {
-							if msgCompacted {
-								report.MessagesCompacted++
-							}
-							if !opts.ShadowOnly && report.MessagesCompacted > 0 {
-								s.historyGen.Add(1)
-							}
-							return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
-						}
-						walkErrs = append(walkErrs, err)
-					}
-					scored++
-					report.MessagesScored++
-				}
-
-				// Attribute relocated tool results to their producing tool + call id so
-				// recall/expand/retrieve keep full provenance alongside extracted names.
-				origin := compaction.Origin{Source: compaction.OriginSourceHistory}
+				outdatedWhy := ""
 				if msg.Role == "tool" && msg.ToolCallID != "" {
-					origin.Ref = msg.ToolCallID
-					if name, ok := originTool[msg.ToolCallID]; ok {
-						origin.Source = compaction.OriginSourceToolPrefix + name
+					if opts.OutdatedReason != nil {
+						outdatedWhy = opts.OutdatedReason(msg.ToolCallID)
+					} else if opts.IsSuperseded != nil && opts.IsSuperseded(msg.ToolCallID) {
+						outdatedWhy = "superseded"
 					}
 				}
+				superseded := outdatedWhy != ""
+				skipElide := (!superseded && opts.StaleOnly) ||
+					(!superseded && msg.Role == "tool" && msg.ToolCallID != "" &&
+						opts.IsProtectedRole != nil && opts.IsProtectedRole(msg.ToolCallID) &&
+						!hasLaterEditTool(s.History, i))
 
-				var (
-					pointers   []string
-					stored     int
-					elidedSegs int
-					b          strings.Builder
-					run        []compaction.Segment
-				)
-				flushRun := func() {
-					if len(run) == 0 {
-						return
-					}
-					er := compaction.BuildElidedRun(run, "")
-					pointers = append(pointers, er.Pointer)
-					stored += len(er.Text)
-					elidedSegs += er.Segments
-					if !opts.ShadowOnly {
-						names := compaction.ExtractNames(er.Text, compaction.DefaultNameLimit)
-						if len(names) == 0 {
-							names = nil
+				if !skipElide {
+					var scores map[string]float64
+					if !superseded {
+						items := make(map[string]compaction.Item, len(segs))
+						for _, seg := range segs {
+							items[seg.ID] = compaction.Item{Text: seg.Text, Tokens: seg.Tokens}
 						}
-						store.PutRecord(compaction.Record{
-							ID:          er.ID,
-							Text:        er.Text,
-							Kind:        compaction.RecordKindElidedSegment,
-							Origin:      origin,
-							Tokens:      er.Tokens,
-							CreatedTurn: 0,
-							Summary:     er.Summary,
-							SegmentIDs:  er.SegmentIDs,
-							Names:       names,
-						})
+						var err error
+						scores, err = scorer.ScoreBatch(ctx, task, items)
+						if err != nil {
+							var ae *compaction.Error
+							if errors.As(err, &ae) && ae.Kind == compaction.KindAuth {
+								if msgCompacted {
+									report.MessagesCompacted++
+								}
+								if stagedStore != nil {
+									stagedStore.flush()
+								}
+								if !opts.ShadowOnly && report.MessagesCompacted > 0 {
+									s.historyGen.Add(1)
+								}
+								return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
+							}
+							if !scoresComplete(items, scores) {
+								if msgCompacted {
+									report.MessagesCompacted++
+								}
+								if stagedStore != nil {
+									stagedStore.flush()
+								}
+								if !opts.ShadowOnly && report.MessagesCompacted > 0 {
+									s.historyGen.Add(1)
+								}
+								return report, fmt.Errorf("context compaction stopped after %d messages: %w", scored, err)
+							}
+							walkErrs = append(walkErrs, err)
+						}
+						scored++
+						report.MessagesScored++
 					}
-					b.WriteString(er.Pointer)
-					b.WriteString("\n")
-					run = run[:0]
-				}
 
-				var elide []bool
-				if superseded {
-					elide = make([]bool, len(segs))
-					for k := range elide {
-						elide[k] = true
-					}
-				} else {
-					segScores := make([]float64, len(segs))
-					segFloors := make([]float64, len(segs))
-					for k, seg := range segs {
-						score, ok := scores[seg.ID]
-						if !ok {
-							score = keepScoreFallback
-						}
-						segScores[k] = score
-						if opts.Gate != nil {
-							segFloors[k] = compaction.GateFloorFor(*opts.Gate, seg.Kind)
-						} else {
-							segFloors[k] = opts.Threshold
+					// Attribute relocated tool results to their producing tool + call id so
+					// recall/expand/retrieve keep full provenance alongside extracted names.
+					origin := compaction.Origin{Source: compaction.OriginSourceHistory}
+					if msg.Role == "tool" && msg.ToolCallID != "" {
+						origin.Ref = msg.ToolCallID
+						if name, ok := originTool[msg.ToolCallID]; ok {
+							origin.Source = compaction.OriginSourceToolPrefix + name
 						}
 					}
-					elide = compaction.AtomicElideDecisions(segs, segScores, segFloors)
 
-					if opts.Gate != nil && opts.Gate.MaxElideFraction > 0 && !opts.BypassTripwire {
-						var totalTokens, elidedTokens int
+					var (
+						pointers   []string
+						stored     int
+						elidedSegs int
+						b          strings.Builder
+						run        []compaction.Segment
+					)
+					flushRun := func() {
+						if len(run) == 0 {
+							return
+						}
+						er := compaction.BuildElidedRun(run, "")
+						if outdatedWhy != "" && outdatedWhy != "superseded" {
+							summary := "out of date (" + outdatedWhy + "); " + er.Summary
+							if len([]rune(summary)) > compaction.SummaryMaxChars {
+								summary = compaction.Summarise(summary, compaction.SummaryMaxChars)
+							}
+							er.Summary = summary
+							er.Pointer = compaction.FormatPointer(compaction.Pointer{
+								ID:      er.ID,
+								Lines:   &[2]int{run[0].LineStart, run[len(run)-1].LineEnd},
+								Tokens:  er.Tokens,
+								Summary: er.Summary,
+							})
+						}
+						pointers = append(pointers, er.Pointer)
+						stored += len(er.Text)
+						elidedSegs += er.Segments
+						if !opts.ShadowOnly {
+							names := compaction.ExtractNames(er.Text, compaction.DefaultNameLimit)
+							if len(names) == 0 {
+								names = nil
+							}
+							writeStore.PutRecord(compaction.Record{
+								ID:          er.ID,
+								Text:        er.Text,
+								Kind:        compaction.RecordKindElidedSegment,
+								Origin:      origin,
+								Tokens:      er.Tokens,
+								CreatedTurn: 0,
+								Summary:     er.Summary,
+								SegmentIDs:  er.SegmentIDs,
+								Names:       names,
+							})
+						}
+						b.WriteString(er.Pointer)
+						b.WriteString("\n")
+						run = run[:0]
+					}
+
+					var elide []bool
+					if superseded {
+						elide = make([]bool, len(segs))
+						for k := range elide {
+							elide[k] = true
+						}
+					} else {
+						segScores := make([]float64, len(segs))
+						segFloors := make([]float64, len(segs))
 						for k, seg := range segs {
-							totalTokens += seg.Tokens
-							if elide[k] {
-								elidedTokens += seg.Tokens
+							score, ok := scores[seg.ID]
+							if !ok {
+								score = keepScoreFallback
+							}
+							segScores[k] = score
+							if opts.Gate != nil {
+								segFloors[k] = compaction.GateFloorFor(*opts.Gate, seg.Kind)
+							} else {
+								segFloors[k] = opts.Threshold
 							}
 						}
-						if totalTokens > 0 && float64(elidedTokens) > opts.Gate.MaxElideFraction*float64(totalTokens) {
-							for k := range elide {
-								elide[k] = false
-							}
-							report.Tripwires++
-							if opts.ShadowLog != nil {
-								_ = opts.ShadowLog.Append(compaction.ShadowEntry{
-									TS:       time.Now(),
-									TaskHash: report.TaskHash,
-									Tokens:   totalTokens,
-									Type:     compaction.EntryTypeTripwire,
-									Action:   compaction.TripwireAction,
-								})
-							}
-						}
-					}
-				}
+						elide = compaction.AtomicElideDecisions(segs, segScores, segFloors)
 
-				for _, p := range pieces {
-					if p.segIdx < 0 {
-						flushRun()
-						b.WriteString(p.literal)
-						continue
+						if opts.Gate != nil && opts.Gate.MaxElideFraction > 0 && !opts.BypassTripwire {
+							var totalTokens, elidedTokens int
+							for k, seg := range segs {
+								totalTokens += seg.Tokens
+								if elide[k] {
+									elidedTokens += seg.Tokens
+								}
+							}
+							if totalTokens > 0 && float64(elidedTokens) > opts.Gate.MaxElideFraction*float64(totalTokens) {
+								for k := range elide {
+									elide[k] = false
+								}
+								report.Tripwires++
+								if opts.ShadowLog != nil {
+									_ = opts.ShadowLog.Append(compaction.ShadowEntry{
+										TS:       time.Now(),
+										TaskHash: report.TaskHash,
+										Tokens:   totalTokens,
+										Type:     compaction.EntryTypeTripwire,
+										Action:   compaction.TripwireAction,
+									})
+								}
+							}
+						}
 					}
-					if !elide[p.segIdx] {
-						flushRun()
-						b.WriteString(segs[p.segIdx].Text)
-						continue
+
+					for _, p := range pieces {
+						if p.segIdx < 0 {
+							flushRun()
+							b.WriteString(p.literal)
+							continue
+						}
+						if !elide[p.segIdx] {
+							flushRun()
+							b.WriteString(segs[p.segIdx].Text)
+							continue
+						}
+						run = append(run, segs[p.segIdx])
 					}
-					run = append(run, segs[p.segIdx])
-				}
-				flushRun()
-				if len(pointers) > 0 {
-					compacted := b.String()
-					report.SegmentsElided += elidedSegs
-					report.StoreSize += stored
-					report.TokensAfter -= common.EstimateTokenCount(msg.Content.Text) - common.EstimateTokenCount(compacted)
-					if !opts.ShadowOnly {
-						msg.Content = client.TextContent(compacted)
+					flushRun()
+					if len(pointers) > 0 {
+						compacted := b.String()
+						report.SegmentsElided += elidedSegs
+						report.StoreSize += stored
+						report.TokensAfter -= common.EstimateTokenCount(msg.Content.Text) - common.EstimateTokenCount(compacted)
+						if !opts.ShadowOnly {
+							msg.Content = client.TextContent(compacted)
+						}
+						msgCompacted = true
 					}
-					msgCompacted = true
 				}
 			}
 		}
 
 		if msgCompacted {
+			if firstMutatedIdx < 0 {
+				firstMutatedIdx = i
+			}
 			report.MessagesCompacted++
 		}
+	}
+
+	report.TokensSaved = report.TokensBefore - report.TokensAfter
+	if stagedStore != nil {
+		if firstMutatedIdx >= 0 {
+			tailTokens := historyMessageTokens(origHistory[firstMutatedIdx:])
+			turn := opts.CurrentTurn
+			if turn <= 0 {
+				for _, m := range origHistory {
+					if m.Role == "assistant" {
+						turn++
+					}
+				}
+			}
+			pressure := opts.ContextUsagePercent >= opts.Economics.EffectivePressurePercent()
+			pays, _, _ := compaction.CompactionPays(report.TokensSaved, tailTokens, turn, *opts.Economics)
+			if !pressure && !pays {
+				s.History = origHistory
+				report.MessagesCompacted = 0
+				report.SegmentsElided = 0
+				report.TokensAfter = report.TokensBefore
+				report.TokensSaved = 0
+				report.StoreSize = 0
+				report.DeclinedByCacheEconomics = true
+				return report, errors.Join(walkErrs...)
+			}
+		}
+		stagedStore.flush()
 	}
 
 	if !opts.ShadowOnly && report.MessagesCompacted > 0 {
 		s.historyGen.Add(1)
 	}
-
-	report.TokensSaved = report.TokensBefore - report.TokensAfter
 	// The walk reached the end of history: a mutating run freezes everything
 	// it covered — but the ORDER of the two persistence writes is the
 	// commit protocol. The history file carries the [[elided …]] pointers,
@@ -794,6 +941,22 @@ func protectedHistoryTool(toolName string, msgIdx, historyLen, expandProtectTail
 	}
 	if toolName == tool.ExpandToolName {
 		return expandProtectTail <= 0 || msgIdx >= historyLen-expandProtectTail
+	}
+	return false
+}
+
+// hasLaterEditTool reports whether any assistant message strictly after idx
+// in history issued a write/edit tool call.
+func hasLaterEditTool(history []client.ChatMessage, idx int) bool {
+	for j := idx + 1; j < len(history); j++ {
+		if history[j].Role != "assistant" {
+			continue
+		}
+		for _, tc := range history[j].ToolCalls {
+			if compaction.IsWriteTool(tc.Function.Name) {
+				return true
+			}
+		}
 	}
 	return false
 }

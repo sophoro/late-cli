@@ -851,6 +851,10 @@ func main() {
 	// backend selected in config.json the same stages run against the
 	// scripted scorer — no key, no network, and they pass by construction.
 	if *checkCompactionReq {
+		if compactionBackendName == appconfig.CompactionBackendStale {
+			fmt.Println(`compaction preflight: backend "stale" requires no remote scorer — judge-free supersession/staleness compaction OK`)
+			os.Exit(0)
+		}
 		os.Exit(runCompactionCheck(compactionBackendName == appconfig.CompactionBackendOffline))
 	}
 
@@ -885,6 +889,10 @@ func main() {
 	compactionProtectedFloorPercent, protectedFloorWarning := appconfig.ResolveCompactionProtectedFloor(appConfig)
 	if protectedFloorWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", protectedFloorWarning)
+	}
+	compactionCacheEconomics, compactionCacheWarning := appconfig.ResolveCompactionCacheEconomics(appConfig)
+	if compactionCacheWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionCacheWarning)
 	}
 
 	// --- the compaction setup flow: -compaction-assess / -compaction-setup /
@@ -1000,11 +1008,12 @@ func main() {
 		// an "offline" session never resolves a backend, never needs a key,
 		// and never sends a request.
 		compactionOffline := compactionBackendName == appconfig.CompactionBackendOffline
+		compactionStale := compactionBackendName == appconfig.CompactionBackendStale
 		var (
 			backend   compaction.ResolvedBackend
 			scoringOK bool
 		)
-		if compactionOffline {
+		if compactionOffline || compactionStale {
 			scoringOK = true
 		} else {
 			resolved, backendErr := compaction.ResolveBackendEnv("")
@@ -1040,7 +1049,9 @@ func main() {
 			}
 			compactionShadowLog = shadowLog
 			var pipeline *compaction.Pipeline
-			if compactionOffline {
+			if compactionStale {
+				pipeline = compaction.NewStalePipeline(compaction.PipelineOptions{Shadow: shadowLog})
+			} else if compactionOffline {
 				// Step 18 demo path: the same segmentation, gate, pointers,
 				// and store over the deterministic scripted scorer. Demos
 				// and tests only — the scripted scores are content hashes,
@@ -1275,9 +1286,26 @@ func main() {
 			// expand tool's id space.
 			compactionStore = compaction.NewStore()
 		}
+		protectedRoles := compactionProtectedRoles
+		var isProtectedRole func(string) bool
+		if compactionProfile {
+			rolesForProtect := protectedRoles
+			if len(rolesForProtect) == 0 {
+				rolesForProtect = []string{"change_site"}
+			}
+			isProtectedRole = func(callID string) bool {
+				return compactionPipeline.IsProtectedRoleForCall(callID, rolesForProtect, 0.3)
+			}
+		}
+		staleOnly := compactionPipeline.IsStaleOnly()
+		outdatedFn := func(callID string) string {
+			return compactionPipeline.OutdatedReason(callID, true)
+		}
 		historyRunner := newHistoryCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
 			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate,
-			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded)
+			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded,
+			withHistoryOutdatedAndProtection(staleOnly, outdatedFn, isProtectedRole),
+			withHistoryCacheEconomics(compactionCacheEconomics))
 		// ONE wrapper around the ONE shared runner, and it is the wrapper —
 		// not the inner runner — that every caller gets: the manual
 		// /jev-compact-context command and the auto-trigger through
@@ -1314,6 +1342,7 @@ func main() {
 			defaultCompactionRecencyWindow,
 			compactionPipeline.IsSuperseded,
 			pushCompaction,
+			withHistoryOutdatedAndProtection(staleOnly, outdatedFn, isProtectedRole),
 		))
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
 		// compaction can actually shrink history: mode "enabled" (after the
@@ -1362,8 +1391,7 @@ func main() {
 	if compactionRetrieval && compactionPipeline != nil {
 		retrievalHookFor = func(s *session.Session) func(context.Context) {
 			return func(ctx context.Context) {
-				if _, err := s.InjectRetrieved(ctx, compactionPipeline, compactionStore,
-					compaction.DefaultRetrieveK, compaction.DefaultRetrieveBudgetTokens, compaction.DefaultRetrieveThreshold); err != nil {
+				if _, err := s.InjectProactiveRecall(ctx, compactionPipeline, compactionStore); err != nil {
 					retrievalWarnOnce.Do(func() {
 						if diagSink != nil {
 							diagSink(fmt.Sprintf("Warning: compaction retrieval skipped (%v); later turns retry\n", err))
@@ -1757,7 +1785,7 @@ func compactionFlagOverrides() []string {
 // nothing, and an assessment names the backend the caller resolved, not a
 // provider it inferred.
 func compactionSetupBackendErr(backendName string) error {
-	if backendName == appconfig.CompactionBackendOffline {
+	if backendName == appconfig.CompactionBackendOffline || backendName == appconfig.CompactionBackendStale {
 		return nil
 	}
 	if _, err := compaction.ResolveBackendEnv(""); err != nil {
@@ -2209,33 +2237,59 @@ const defaultCompactionRecencyWindow = 6
 const defaultExpandProtectTail = 8
 
 type historyCompactionParams struct {
-	shadow            bool
-	threshold         float64
-	shadowLog         *compaction.ShadowLog
-	gate              *compaction.GateConfig
-	bypassTripwire    bool
-	rewalkFrozen      bool
-	recencyWindow     int
-	isSuperseded      func(string) bool
-	expandProtectTail int
-	stripOldReasoning bool
-	elideOldWriteArgs bool
+	shadow              bool
+	threshold           float64
+	shadowLog           *compaction.ShadowLog
+	gate                *compaction.GateConfig
+	bypassTripwire      bool
+	rewalkFrozen        bool
+	recencyWindow       int
+	isSuperseded        func(string) bool
+	outdatedReason      func(string) string
+	staleOnly           bool
+	isProtectedRole     func(string) bool
+	expandProtectTail   int
+	stripOldReasoning   bool
+	elideOldWriteArgs   bool
 	allowEmergencyEvict bool
+	economics           *compaction.CacheEconomics
+	contextUsagePercent int
+}
+
+type historyCompactionOption func(*historyCompactionParams)
+
+func withHistoryOutdatedAndProtection(staleOnly bool, outdatedReason func(string) string, isProtectedRole func(string) bool) historyCompactionOption {
+	return func(p *historyCompactionParams) {
+		p.staleOnly = staleOnly
+		p.outdatedReason = outdatedReason
+		p.isProtectedRole = isProtectedRole
+	}
+}
+
+func withHistoryCacheEconomics(econ *compaction.CacheEconomics) historyCompactionOption {
+	return func(p *historyCompactionParams) {
+		p.economics = econ
+	}
 }
 
 func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, p historyCompactionParams) (session.CompactionReport, error) {
 	report, err := sess.CompactContext(ctx, scorer, store, session.CompactionOptions{
-		Threshold:         p.threshold,
-		ShadowOnly:        p.shadow,
-		Gate:              p.gate,
-		ShadowLog:         p.shadowLog,
-		BypassTripwire:    p.bypassTripwire,
-		RewalkFrozen:      p.rewalkFrozen,
-		RecencyWindow:     p.recencyWindow,
-		IsSuperseded:      p.isSuperseded,
-		ExpandProtectTail: p.expandProtectTail,
-		StripOldReasoning: p.stripOldReasoning,
-		ElideOldWriteArgs: p.elideOldWriteArgs,
+		Threshold:           p.threshold,
+		ShadowOnly:          p.shadow,
+		Gate:                p.gate,
+		ShadowLog:           p.shadowLog,
+		BypassTripwire:      p.bypassTripwire,
+		RewalkFrozen:        p.rewalkFrozen,
+		RecencyWindow:       p.recencyWindow,
+		IsSuperseded:        p.isSuperseded,
+		OutdatedReason:      p.outdatedReason,
+		StaleOnly:           p.staleOnly,
+		IsProtectedRole:     p.isProtectedRole,
+		ExpandProtectTail:   p.expandProtectTail,
+		StripOldReasoning:   p.stripOldReasoning,
+		ElideOldWriteArgs:   p.elideOldWriteArgs,
+		Economics:           p.economics,
+		ContextUsagePercent: p.contextUsagePercent,
 	})
 	if p.allowEmergencyEvict && !p.shadow {
 		needEvict := err != nil || (report.TokensSaved <= 0 && report.MessagesCompacted == 0)
@@ -2319,9 +2373,9 @@ func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer
 	}
 }
 
-func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool) func(context.Context) (session.CompactionReport, error) {
+func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool, extraOpts ...historyCompactionOption) func(context.Context) (session.CompactionReport, error) {
 	return func(ctx context.Context) (session.CompactionReport, error) {
-		return runSessionHistoryCompaction(ctx, sess, scorer, store, historyCompactionParams{
+		params := historyCompactionParams{
 			shadow:            shadow,
 			threshold:         threshold,
 			shadowLog:         shadowLog,
@@ -2331,7 +2385,20 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 			expandProtectTail: defaultExpandProtectTail,
 			stripOldReasoning: true,
 			elideOldWriteArgs: true,
-		})
+		}
+		for _, opt := range extraOpts {
+			if opt != nil {
+				opt(&params)
+			}
+		}
+		if usagePct, isAuto := session.AutoCompactionMeta(ctx); isAuto {
+			params.contextUsagePercent = usagePct
+		} else {
+			// Cache break-even guard applies only to proactive auto-compaction,
+			// never manual /jev-compact-context runs.
+			params.economics = nil
+		}
+		return runSessionHistoryCompaction(ctx, sess, scorer, store, params)
 	}
 }
 
@@ -2341,13 +2408,13 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 // and — on reactive Emergency recovery — tripwire bypass, frozen re-walk, and
 // last-resort oldest-turn eviction, updating the TUI footer facts while
 // updating FrozenPrefix only for root.
-func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts))) executor.ContextCompactor {
+func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts)), extraOpts ...historyCompactionOption) executor.ContextCompactor {
 	return func(ctx context.Context, req executor.ContextCompactionRequest) (executor.CompactionReport, error) {
 		target := req.Session
 		if target == nil {
 			target = rootSess
 		}
-		report, err := runSessionHistoryCompaction(ctx, target, scorer, store, historyCompactionParams{
+		params := historyCompactionParams{
 			shadow:              shadow,
 			threshold:           threshold,
 			shadowLog:           shadowLog,
@@ -2360,7 +2427,13 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 			stripOldReasoning:   true,
 			elideOldWriteArgs:   true,
 			allowEmergencyEvict: req.Emergency,
-		})
+		}
+		for _, opt := range extraOpts {
+			if opt != nil {
+				opt(&params)
+			}
+		}
+		report, err := runSessionHistoryCompaction(ctx, target, scorer, store, params)
 		recordCompactionRun(report, err, store, target == rootSess, push)
 		return toExecutorCompactionReport(report), err
 	}

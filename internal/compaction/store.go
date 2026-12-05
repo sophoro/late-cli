@@ -31,6 +31,11 @@ const RecordKindElidedSegment = "elided_segment"
 // even after the harness compacts the output out of context.
 const RecordKindToolOutput = "tool_output"
 
+// RecordKindAction is the Kind of an observed write/edit tool call's verbatim
+// arguments stored by ObserveToolCall (reference action_record()), so recall
+// can hand back the agent's own earlier edits even after compaction or eviction.
+const RecordKindAction = "action"
+
 // OriginSourceToolPrefix prefixes the Origin.Source of records relocated
 // from tool outputs: "tool:" + the tool's registry name (the pipeline's
 // CompactToolOutput is the only writer on that path and always knows the
@@ -283,6 +288,28 @@ func (s *Store) GetRecord(id string) (*Record, bool) {
 	snap := *rec
 	snap.SegmentIDs = cloneStrings(rec.SegmentIDs)
 	return &snap, true
+}
+
+// FindToolOutputByCallID returns the stored whole-output record (Kind ==
+// RecordKindToolOutput) whose Origin.Ref equals callID, if any.
+func (s *Store) FindToolOutputByCallID(callID string) (*Record, bool) {
+	if s == nil || callID == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range s.order {
+		rec, ok := s.records[id]
+		if !ok {
+			continue
+		}
+		if rec.Kind == RecordKindToolOutput && rec.Origin.Ref == callID {
+			snap := *rec
+			snap.SegmentIDs = cloneStrings(rec.SegmentIDs)
+			return &snap, true
+		}
+	}
+	return nil, false
 }
 
 // Records returns snapshots of every record in first-appearance order (a
