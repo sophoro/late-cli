@@ -919,6 +919,14 @@ func (m *Model) updateViewport() {
 		return
 	}
 
+	if m.Mode == ViewCompactionEdit {
+		// The renderer is compaction_edit_view.go's, for the same reason
+		// renderConfigView is config_view.go's: a full-screen surface belongs
+		// beside its own data, not in the file that renders the transcript.
+		m.renderCompactionEditor()
+		return
+	}
+
 	if m.Mode == ViewRewind {
 		m.renderRewindView()
 		return
@@ -982,6 +990,7 @@ func (m *Model) updateViewport() {
   **ctrl+g** / **esc** Interrupt / stop active agent
 
 ### Slash Commands
+  **/compaction**     Edit JEV compaction settings and apply them live
   **/config**         Show which config file is in force (read-only)
   **/help**           Show help and shortcuts
   **/log**            Browse git commit history & diffs

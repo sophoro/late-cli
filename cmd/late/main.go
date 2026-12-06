@@ -797,7 +797,11 @@ func main() {
 	// with the same warn-on-invalid pattern as the other compaction knobs;
 	// the warning fires for the inert combinations (mode not "enabled",
 	// where the store never fills).
-	compactionRetrieval, compactionRetrievalWarning := appconfig.ResolveCompactionRetrieval(appConfig)
+	//
+	// Only the WARNING is kept as a local: the knob's VALUE lives in the holder
+	// (newLiveCompaction resolves it out of this same config), so main() holds
+	// nothing but the warn-and-fall-back line.
+	_, compactionRetrievalWarning := appconfig.ResolveCompactionRetrieval(appConfig)
 	if compactionRetrievalWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionRetrievalWarning)
 	}
@@ -886,6 +890,36 @@ func main() {
 	if protectedFloorWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", protectedFloorWarning)
 	}
+
+	// liveCompaction is the single source of truth for the compaction knobs from
+	// here on: the history walk and the executor guard read a snapshot of it per
+	// invocation and the live editor mutates it, so an edit takes effect on the
+	// next walk without a restart (and, through the process-global executor hooks,
+	// for every subagent). Everything it needs is a pure function of config.json
+	// EXCEPT the two values below, which are the flag-aware ones — the
+	// -compaction-mode override and the explicitly-passed -compaction-threshold
+	// this run folded into compactionMode / compactionThreshold above — layered on
+	// exactly as the -compaction-setup dispatch below layers them, so the process,
+	// the plan and the menu resolve one identical snapshot.
+	//
+	// It is built here, after the last knob and before the setup dispatch, because
+	// a holder constructed from a half-resolved config is the drift
+	// compaction_plan.go exists to prevent. It is built unconditionally, including
+	// for mode "off" and for a run that exits into a diagnostic, because a holder
+	// with no pipeline attached is simply unwired (live.wired() says so) rather
+	// than wrong, and the live editor needs a non-nil holder in every run to
+	// answer "why can this not be applied now?".
+	//
+	// configEnv and appConfig are ARGUMENTS here rather than attach() ones for
+	// exactly that reason: they describe the run, not a pipeline, and attach runs
+	// only inside the pipeline block below. This line is also the ordering
+	// invariant in one place — configEnv is main()'s single configenv.Detect()
+	// measurement (taken above, next to LoadConfig) handed straight down, and
+	// nothing the holder reads later may call Detect or LoadConfig again. So a
+	// `-compaction-mode off` run has a real destination its editor can save to,
+	// instead of resolving a zero Environment and claiming no config directory
+	// could be resolved.
+	live := newLiveCompaction(appConfig, configEnv, compactionMode, compactionThreshold)
 
 	// --- the compaction setup flow: -compaction-assess / -compaction-setup /
 	// -compaction-setup-apply (and their two modifiers) ----------------------
@@ -986,12 +1020,6 @@ func main() {
 		// off, no backend resolved, or the offline scripted scorer is
 		// selected (nothing to probe — there is no network to reach).
 		compactionBackend *compaction.ResolvedBackend
-		// historyGate is the gate config the pipeline was applied (the same
-		// reference-parity safety semantics — keep threshold, elide-fraction
-		// tripwire, protected-kind floors) handed to the history compaction
-		// runner so the walk's keep/elide calls mirror the tool-output
-		// path's; nil when compaction is off or no pipeline was built.
-		historyGate *compaction.GateConfig
 	)
 	if compactionMode != appconfig.CompactionModeOff {
 		// Scoring source: the offline scripted scorer (compaction-backend
@@ -1054,33 +1082,28 @@ func main() {
 			// GateConfig: the reference-parity elision safety semantics —
 			// keep threshold, elide-fraction tripwire, and protected-kind
 			// floors — threaded from config.json (defaults mirror the
-			// reference pipeline.py). KeepThreshold uses the SAME resolved
-			// compactionThreshold as EnableRelocation below — one source of
-			// truth for the elision cutoff (flag > config > default).
-			gate := compaction.DefaultGateConfig()
-			gate.KeepThreshold = compactionThreshold
-			gate.MaxElideFraction = float64(compactionMaxElidePercent) / 100
-			protectedFloor := float64(compactionProtectedFloorPercent) / 100
-			gate.ProtectedKinds = map[compaction.SegmentKind]float64{
-				compaction.KindStacktrace: protectedFloor,
-				compaction.KindDiff:       protectedFloor,
-			}
-			// Profiling knobs (reference GateConfig.profile): profile-at-
-			// admission, the injection quarantine threshold, the refused-
-			// content quarantine switch, the role the gate scores against,
-			// and the protected-role list. All config.json-only (the
-			// compaction-retrieval precedent: rollout knobs, no flags).
-			gate.Profile = compactionProfile
-			gate.InjectionThreshold = float64(compactionInjectionPercent) / 100
-			gate.QuarantineRejected = appconfig.ResolveCompactionQuarantineRejected(appConfig)
-			gate.GateOn = compactionGateOn
-			gate.ProtectedRoles = compactionProtectedRoles
-			gate.Thresholds = compactionThresholds
+			// reference pipeline.py). These seven locals are the authority at
+			// startup: they are the warn-on-invalid resolutions this run
+			// printed its warnings for, so they are layered onto the holder
+			// rather than re-derived from it, and the gate then comes from
+			// compactionGateFrom — the one builder the live-apply path uses
+			// too, so startup and a mid-session edit cannot fork a gate.
+			// KeepThreshold is the SAME resolved compactionThreshold that
+			// EnableRelocation below gets — one source of truth for the
+			// elision cutoff (flag > config > default); newLiveCompaction is
+			// what put that flag-aware value on the snapshot, since a
+			// config.json-only resolution could not know a flag outranked it.
+			live.applyStartupKnobs(startupCompactionKnobs{
+				gateOn:           compactionGateOn,
+				protectedRoles:   compactionProtectedRoles,
+				thresholds:       compactionThresholds,
+				maxElide:         compactionMaxElidePercent,
+				protectedFloor:   compactionProtectedFloorPercent,
+				injectionPercent: compactionInjectionPercent,
+				profile:          compactionProfile,
+			})
+			gate := compactionGateFrom(live.knobState())
 			pipeline.ApplyGateConfig(gate)
-			// The history walk (/jev-compact-context + the auto-trigger)
-			// runs the same gate: identical keep/elide calls on both
-			// compaction paths, same source of truth for every knob.
-			historyGate = &gate
 			if compactionMode == appconfig.CompactionModeEnabled {
 				// The record store persists elided originals across
 				// restarts: [[elided …]] pointers saved into a session
@@ -1108,6 +1131,41 @@ func main() {
 				sess.Registry.Register(&tool.RecallTool{Backend: pipeline, Task: sess.CompactionTask})
 				compactionStore = store
 			}
+			// Hand the PIPELINE-ERA handles to the holder so a live edit has
+			// something to re-apply to: the pipeline (ApplyGateConfig /
+			// EnableRelocation), the elide store, the root session and registry
+			// (expand and recall, which children inherit at spawn), which scorer
+			// is actually in force, and the startup shadow log a lazily-opened
+			// store still needs. The Environment and appConfig are NOT here —
+			// they belong to the run and were handed to newLiveCompaction above,
+			// so a run that never reaches this line still has a destination and a
+			// document to save to.
+			//
+			// The backend name is read off the PIPELINE, not out of
+			// `compactionBackend`, because the two surfaces that print it must
+			// not be able to disagree: the footer chip renders
+			// pipeline.Status().Backend and the editor's compaction-backend row
+			// renders what this holder was told. On the offline scripted path no
+			// ResolvedBackend exists at all (compactionBackend stays nil), so
+			// deriving the name from it handed the holder "" — the row then said
+			// "none resolved" a few lines above a footer correctly saying
+			// "offline". Status() is the same string in both cases: NewPipeline
+			// stores the resolved backend's name there and NewOfflinePipeline
+			// stores OfflineBackendName, and "" now means only what it has always
+			// meant, nothing resolved.
+			//
+			// This runs before tea.NewProgram takes model by value, which is
+			// what makes the holder's unlocked field writes safe: every reader
+			// of these fields (the TUI loop, the bootstrap goroutine, the
+			// startup probe, a history walk) starts after that point.
+			live.attach(pipeline, compactionStore, sess, sess.Registry, pipeline.Status().Backend,
+				compactionOffline, compactionShadowLog)
+			// expand/recall are registered only in enabled mode, and they are
+			// NEVER unregistered afterwards (switching a live session to shadow
+			// must not orphan the [[elided …]] pointers already written into its
+			// history). So this records a fact about the process, not about the
+			// current mode; a later apply re-arms idempotently instead.
+			live.setToolsRegistered(compactionMode == appconfig.CompactionModeEnabled)
 			// Shared by the root agent and every subagent: ExecuteToolCalls
 			// consults it for both (shadow mode scores and logs without
 			// changing results).
@@ -1115,6 +1173,17 @@ func main() {
 			compactionPipeline = pipeline
 		}
 	}
+	// The mode the holder reports is the mode this process really runs at, and
+	// THIS is the point where that is final: the block above may have downgraded
+	// "enabled" to "shadow" because no System One backend resolved (the
+	// fallback inside `if compactionMode != appconfig.CompactionModeOff`), and a
+	// holder built earlier — newLiveCompaction runs before the fallback exists —
+	// still carries the requested mode. Recording anything else here would make
+	// the editor offer an "enabled" the pipeline cannot honour and would mark the
+	// run as applying compaction when every walk is report-only. It also has to
+	// sit after the attach above, which is the only writer of pipeline/store and
+	// therefore the only thing deciding live.wired().
+	live.setMode(compactionMode)
 
 	// Resolve theme: --theme flag > $LATE_THEME > config.json > bundled base.
 	themeID := *themeReq
@@ -1193,6 +1262,27 @@ func main() {
 			return nil
 		}
 	}
+	// The /compaction editor's two seams into the running process — the
+	// sibling of ApplyOrchestratorModel directly above. That picker is this
+	// TUI's existing precedent for a surface that writes config.json AND
+	// re-applies what it wrote to the live session (sess.SetClient, no
+	// restart); these two are the same seam for the compaction knobs: draft
+	// reads what the holder is applying right now, commit applies a draft and
+	// optionally saves it. They do NOT run on the same goroutine, and the picker
+	// is the precedent for that half too: draft is called inline on the TUI's
+	// Update goroutine as the screen opens, while commit runs on the tea.Cmd the
+	// editor's `a`/`y` returns (tui.applyCommit) — because a commit re-applies
+	// the gate on the pipeline and both that status publish and the footer push
+	// hand their result to p.Send, whose only reader is the Update goroutine a
+	// commit would otherwise be blocking.
+	//
+	// `live` is never nil here — newLiveCompaction builds the holder
+	// unconditionally, before the pipeline block — so these method values are
+	// always valid, and a run that wired no pipeline answers with refusals
+	// rather than panicking (the holder's own nil-safety is a second layer, not
+	// the reason).
+	model.CompactionLiveSnapshot = live.draft
+	model.CommitCompaction = live.commit
 	if appConfig != nil {
 		if setting, ok := appConfig.GetModelForAgent("orchestrator"); ok {
 			model.ModelName = setting.Model
@@ -1262,6 +1352,16 @@ func main() {
 			compactionPush(snapshot)
 		}
 	}
+	// The holder needs the very same push so commit() can refresh the footer's
+	// Mode row, and it cannot be handed one where the holder is built: the
+	// live.attach call sits far above in the pipeline block, and pushCompaction
+	// does not exist until here — so it is assigned now and read through the
+	// field, exactly like the compactionPush indirection above. The write is
+	// ordered before every goroutine that can read it: l.push is read only by
+	// commit(), which runs on the command goroutine a commit key returns
+	// (tui.applyCommit), and that command cannot exist until the TUI can submit a
+	// message — which is after this assignment, and after tea.NewProgram below.
+	live.setPush(pushCompaction)
 
 	// History compaction for /jev-compact-context + the auto-trigger: the
 	// session's CompactContext shares the pipeline's scoring client and its
@@ -1276,7 +1376,7 @@ func main() {
 			compactionStore = compaction.NewStore()
 		}
 		historyRunner := newHistoryCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
-			compactionMode != appconfig.CompactionModeEnabled, compactionThreshold, compactionShadowLog, historyGate,
+			live, compactionShadowLog,
 			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded)
 		// ONE wrapper around the ONE shared runner, and it is the wrapper —
 		// not the inner runner — that every caller gets: the manual
@@ -1307,10 +1407,8 @@ func main() {
 			sess,
 			compactionPipeline.HistoryScorer(),
 			compactionStore,
-			compactionMode != appconfig.CompactionModeEnabled,
-			compactionThreshold,
+			live,
 			compactionShadowLog,
-			historyGate,
 			defaultCompactionRecencyWindow,
 			compactionPipeline.IsSuperseded,
 			pushCompaction,
@@ -1359,9 +1457,40 @@ func main() {
 	// a message), so the assignment happens-before every read. nil (CLI
 	// flows, bootstrap) keeps the os.Stderr fallback.
 	var diagSink func(msg string)
-	if compactionRetrieval && compactionPipeline != nil {
+	// THE GUARD IS THE PIPELINE, NOT THE KNOB, AND THAT IS DELIBERATE.
+	// compaction-retrieval is a live knob: the editor can turn it on in the
+	// middle of a session. There is no re-registration path — SetRetrievalHook
+	// is called once per orchestrator, on the root here and on each child at
+	// its spawn, and nothing calls it again — so a hook that was never
+	// installed cannot be added later, and gating installation on the startup
+	// value made the knob inert (flipping it live changed nothing for the root
+	// or for any child). So the hook is installed whenever there is a pipeline
+	// to retrieve through, and the KNOB IS CHECKED PER TURN inside it
+	// (live.retrievalEnabled()), which is the only place a mid-session edit can
+	// still be seen: one read covers the root AND every future subagent,
+	// because each child inherits this same closure. While the knob is off the
+	// hook returns immediately, so the whole cost of always installing it is
+	// one mutex-guarded bool read per turn.
+	//
+	// What the guard still rules out: a run with no pipeline (mode "off", or
+	// no resolvable scorer) installs no hook at all, so InjectRetrieved is
+	// never reached with nothing to score against — it is only ever called
+	// through the pipeline attached here and the store that block created
+	// (never a nil pair, and never on a run that has no record store).
+	//
+	// compactionRetrieval is therefore no longer an installation condition.
+	// The resolver call in the knob block above stays because its
+	// warn-on-invalid startup message is still wanted, and the VALUE this hook
+	// asks about is read from the holder (newLiveCompaction →
+	// resolveCompactionKnobsFrom → the same ResolveCompactionRetrieval on the
+	// same config — there is no flag override for this knob), so main() keeps
+	// no local for it at all.
+	if compactionPipeline != nil {
 		retrievalHookFor = func(s *session.Session) func(context.Context) {
 			return func(ctx context.Context) {
+				if !live.retrievalEnabled() {
+					return
+				}
 				if _, err := s.InjectRetrieved(ctx, compactionPipeline, compactionStore,
 					compaction.DefaultRetrieveK, compaction.DefaultRetrieveBudgetTokens, compaction.DefaultRetrieveThreshold); err != nil {
 					retrievalWarnOnce.Do(func() {
@@ -1376,6 +1505,26 @@ func main() {
 		}
 		rootAgent.SetRetrievalHook(retrievalHookFor(sess))
 	}
+
+	// The holder's diagnostics sink: the live editor opens the persistent record
+	// store lazily (compaction_live_tui.go's commit, on a shadow→enabled switch
+	// long after startup), and that path's warnings must reach the live TUI
+	// rather than paint raw stderr over the alternate screen. The closure reads
+	// the diagSink VARIABLE at call time and falls back to os.Stderr when it is
+	// nil — the retrieval hook's indirection, needed here for the same reason:
+	// the sink itself does not exist until the tea program does, further down.
+	// The write to the holder's field is ordered before every goroutine that can
+	// read it (commit() runs on the command goroutine a commit key returns, and
+	// no such command exists until a message can be submitted, which is after
+	// this assignment), the argument diagSink and
+	// compactionPush each make for themselves.
+	live.setDiag(func(msg string) {
+		if diagSink != nil {
+			diagSink(msg)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "%s", msg)
+	})
 
 	// Register plugin slash commands + theme catalog so plugin commands fire
 	// when the user presses Enter.
@@ -1672,7 +1821,12 @@ func main() {
 
 			// Retrieval read side (Step 17): children get the same per-turn
 			// hook as the root agent — the work-area injection is per-agent
-			// session, while the record store and pipeline are shared.
+			// session, while the record store and pipeline are shared. The
+			// nil test is the only condition and it needs no knob test: the
+			// closure itself asks live.retrievalEnabled() on every turn, so a
+			// child spawned while the knob is OFF installs the hook and simply
+			// no-ops (and one spawned after a live edit retrieves from its
+			// first turn, with nothing to re-register).
 			if retrievalHookFor != nil {
 				if bo, ok := child.(*orchestrator.BaseOrchestrator); ok {
 					bo.SetRetrievalHook(retrievalHookFor(bo.Session()))
@@ -1852,29 +2006,67 @@ func noBackendCheckResults(backendErr error) []compaction.CheckResult {
 	}}
 }
 
+// warnCompactionStore delivers one store-open degradation notice to `warn`, or
+// to os.Stderr when `warn` is nil. It is the whole reason the store family
+// below has a sink variant: inside the TUI's alternate screen a raw
+// fmt.Fprintf(os.Stderr, …) paints over the display (duplicated footer rows, a
+// displaced agent-name line), which is exactly what diagSink exists to prevent —
+// and a caller without a sink (startup, a CLI flow, a test) must keep the
+// byte-identical stderr warning it always printed.
+func warnCompactionStore(warn func(string), msg string) {
+	if warn != nil {
+		warn(msg)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s", msg)
+}
+
 // openCompactionStore opens the persistent elided-record store at the
 // default path (compaction.DefaultStorePath), degrading to the in-memory
 // store — with a stderr warning — when the path cannot be resolved or the
 // file cannot be opened. Compaction must keep working even when its
 // persistence layer fails, exactly like the shadow log: the session loses
 // only cross-restart pointer resolution, nothing else.
+//
+// Startup's call site is a plain run before the alt screen exists, so it keeps
+// this stderr form; the live editor reaches for openCompactionStoreWithSink
+// instead. Same body either way — this is the sink-free wrapper, not a copy.
 func openCompactionStore() *compaction.Store {
+	return openCompactionStoreWithSink(nil)
+}
+
+// openCompactionStoreWithSink is openCompactionStore for a caller that must not
+// write stderr because the alternate screen owns the terminal: BOTH degradation
+// warnings (the unresolvable path and the unopenable file) go to `warn` with the
+// exact bytes the stderr write used, trailing newline included. A nil `warn`
+// falls back to os.Stderr, which is what makes openCompactionStore's startup
+// behaviour byte-identical rather than merely similar. The durable
+// common.LogErrorf line is written in either case: a toast is ephemeral, the
+// error log is not, and that file is not the screen.
+func openCompactionStoreWithSink(warn func(string)) *compaction.Store {
 	path, err := compaction.DefaultStorePath()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: compaction record store path unavailable (%v); continuing in-memory — elided originals will not survive restarts\n", err)
+		warnCompactionStore(warn, fmt.Sprintf("Warning: compaction record store path unavailable (%v); continuing in-memory — elided originals will not survive restarts\n", err))
 		common.LogErrorf("compaction-store", "record store path unavailable: %v", err)
 		return compaction.NewStore()
 	}
-	return openCompactionStoreAt(path)
+	return openCompactionStoreAtWithSink(path, warn)
 }
 
 // openCompactionStoreAt is openCompactionStore for an explicit path; split
 // out so tests can exercise the degrade-to-in-memory fallback without
 // touching the real user store.
 func openCompactionStoreAt(path string) *compaction.Store {
+	return openCompactionStoreAtWithSink(path, nil)
+}
+
+// openCompactionStoreAtWithSink is the body of the family: open the store at
+// `path`, and on failure warn through `warn` (nil => os.Stderr, same bytes as
+// ever) and degrade to the in-memory store.
+func openCompactionStoreAtWithSink(path string, warn func(string)) *compaction.Store {
 	store, err := compaction.OpenStore(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: compaction record store unavailable (%v); continuing in-memory — elided originals will not survive restarts\n", err)
+		warnCompactionStore(warn, fmt.Sprintf("Warning: compaction record store unavailable (%v); continuing in-memory — elided originals will not survive restarts\n", err))
 		common.LogErrorf("compaction-store", "record store unavailable at %s: %v", path, err)
 		return compaction.NewStore()
 	}
@@ -2308,6 +2500,14 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 	return report, err
 }
 
+// historyCompactionRunner is the flat-parameter form of the history walk: it
+// captures shadow/threshold/gate BY VALUE, exactly as the production wiring did
+// before liveCompaction existed. Nothing in a real run builds a runner this way
+// — main.go uses newHistoryCompactionRunner, which reads the holder per
+// invocation — and only the walk tests call it, which is what lets them pin one
+// fixed mode/threshold/gate (including a nil gate, the legacy flat-threshold
+// walk) without building a holder. Do not wire it into a startup path: a runner
+// built here is frozen at the moment of capture and cannot see an edit.
 func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig) func(context.Context) (session.CompactionReport, error) {
 	return func(ctx context.Context) (session.CompactionReport, error) {
 		return runSessionHistoryCompaction(ctx, sess, scorer, store, historyCompactionParams{
@@ -2319,13 +2519,37 @@ func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer
 	}
 }
 
-func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool) func(context.Context) (session.CompactionReport, error) {
+// newHistoryCompactionRunner builds the /jev-compact-context + auto-trigger
+// runner.
+//
+// Every knob is read from the holder PER INVOCATION, not captured at startup:
+// `s := live.snapshot()` is what makes a mid-session settings edit reach the
+// next walk without a restart (and, through the process-global executor hooks,
+// every subagent). The old signature took `shadow bool, threshold float64,
+// gate *compaction.GateConfig` and froze all three into this closure the moment
+// main() returned from it.
+//
+// &s.gate is safe PRECISELY because s is a per-call local. session.CompactContext
+// dereferences the gate for every scored segment (internal/session/compact.go
+// ~:672 GateFloorFor(*opts.Gate, …) and ~:679 opts.Gate.MaxElideFraction) from
+// executor goroutines, with no lock of its own — which is exactly why the shared
+// *compaction.GateConfig startup used to hand out could never be mutated safely
+// while a walk was in flight. live.snapshot() copies the gate out under the
+// holder's mutex, so each walk owns its own immutable copy, and a live edit that
+// replaces the holder's gate mid-walk is simply invisible to that walk.
+//
+// live *liveCompaction replaces the `shadow bool, threshold float64,
+// gate *compaction.GateConfig` triple this used to capture. shadowLog stays a
+// plain argument: a log HANDLE is a process resource opened once at startup (and
+// nil when it could not be opened), not a knob an editor can change.
+func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool) func(context.Context) (session.CompactionReport, error) {
 	return func(ctx context.Context) (session.CompactionReport, error) {
+		s := live.snapshot()
 		return runSessionHistoryCompaction(ctx, sess, scorer, store, historyCompactionParams{
-			shadow:            shadow,
-			threshold:         threshold,
+			shadow:            s.shadow,
+			threshold:         s.threshold,
 			shadowLog:         shadowLog,
-			gate:              gate,
+			gate:              &s.gate, // per-call local: the holder's mutex + snapshot is what makes handing out a *GateConfig safe (the shared one was read UNGUARDED by CompactContext). VERIFIED ZERO-VS-NIL: on a path where no gate was ever set (a nil holder's snapshot) this is a pointer to a ZERO compaction.GateConfig rather than the nil the old parameter was, and it is equivalent today only because session.CompactContext normalises an unset KeepThreshold to the walk threshold and treats a 0 MaxElideFraction as a closed tripwire — a future reader of another gate field (GateOn, ProtectedRoles) would see ""/nil here instead of a nil pointer, so re-check this if that ever matters.
 			recencyWindow:     recencyWindow,
 			isSuperseded:      isSuperseded,
 			expandProtectTail: defaultExpandProtectTail,
@@ -2341,17 +2565,24 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 // and — on reactive Emergency recovery — tripwire bypass, frozen re-walk, and
 // last-resort oldest-turn eviction, updating the TUI footer facts while
 // updating FrozenPrefix only for root.
-func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, shadow bool, threshold float64, shadowLog *compaction.ShadowLog, gate *compaction.GateConfig, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts))) executor.ContextCompactor {
+//
+// Like newHistoryCompactionRunner it reads mode/threshold/gate from the holder on
+// EVERY call rather than from captured values, so one edit covers the manual
+// command, the auto-trigger and this guard. &s.gate is per-call for the same
+// reason documented there: CompactContext reads the gate unguarded, and a
+// snapshot copy is what lets the holder be mutated at all.
+func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts))) executor.ContextCompactor {
 	return func(ctx context.Context, req executor.ContextCompactionRequest) (executor.CompactionReport, error) {
 		target := req.Session
 		if target == nil {
 			target = rootSess
 		}
+		s := live.snapshot()
 		report, err := runSessionHistoryCompaction(ctx, target, scorer, store, historyCompactionParams{
-			shadow:              shadow,
-			threshold:           threshold,
+			shadow:              s.shadow,
+			threshold:           s.threshold,
 			shadowLog:           shadowLog,
-			gate:                gate,
+			gate:                &s.gate, // per-call local — see newHistoryCompactionRunner: snapshot() is why a *GateConfig may be handed to an unguarded reader. VERIFIED ZERO-VS-NIL there and restated here: a snapshot from a holder that never had a gate hands CompactContext a pointer to a ZERO GateConfig, not the nil this parameter used to be, and it reads the same only because an unset KeepThreshold is normalised to the walk threshold and a 0 MaxElideFraction is a closed tripwire — re-check if any reader ever grows a nil-only meaning (GateOn, ProtectedRoles read ""/nil here).
 			bypassTripwire:      req.Emergency,
 			rewalkFrozen:        req.Emergency,
 			recencyWindow:       recencyWindow,

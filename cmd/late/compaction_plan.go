@@ -54,14 +54,24 @@ import (
 //
 // Field types mirror the resolver signatures in internal/config/config.go
 // verbatim; none of the resolvers returns a named/derived type (they return
-// plain string, int, float64, bool, []string and map[string]float64), so no
-// conversion happens on the way in here.
+// plain string, int, float64, bool, *bool (the tri-state quarantine switch),
+// []string and map[string]float64), so no conversion happens on the way in
+// here.
 //
-// compactionProtectedRoles (appconfig.ResolveCompactionProtectedRoles, assigned
-// to compactionProtectedRoles in main.go's compaction knob block, []string) is
-// deliberately NOT a field: the setup plan never writes the protected-roles
-// key, so carrying it would tempt the planner into proposing edits for a key it
-// has no business touching.
+// TWO fields exist only because the RUNTIME needs a carrier the planner never
+// had: quarantineRejected (appconfig.ResolveCompactionQuarantineRejected) and
+// protectedRoles (appconfig.ResolveCompactionProtectedRoles). main.go resolved
+// both inline while it assembled its GateConfig, and compactionGateFrom — now
+// the only place in package main that assembles a gate, so that startup and the
+// live-apply path cannot drift — takes this struct as its whole input. Without
+// carriers for these two, the shared builder would silently drop them, which is
+// a worse drift than the one it closed.
+//
+// That changes the carrier, NOT the planner's vocabulary: buildPlan still never
+// proposes an edit for compaction-quarantine-rejected or
+// compaction-protected-roles, and must not start. Those two keys are read here
+// so a running process can be configured, not so a shadow log can argue about
+// them.
 type resolvedCompactionKnobs struct {
 	// mode is appconfig.ResolveCompactionMode, assigned to compactionMode in
 	// main.go's compaction knob block, AFTER the -compaction-mode override in
@@ -100,14 +110,45 @@ type resolvedCompactionKnobs struct {
 	// compactionInjectionPercent in main.go's compaction knob block, in
 	// percent.
 	injectionPercent int
-	// retrieval is appconfig.ResolveCompactionRetrieval, assigned to
-	// compactionRetrieval in main.go's compaction knob block: the record-store
-	// read side.
+	// retrieval is appconfig.ResolveCompactionRetrieval: the record-store read
+	// side. main.go's compaction knob block no longer keeps this knob's VALUE
+	// in a local — it calls the resolver for its warn-and-fall-back line only
+	// (`_, compactionRetrievalWarning := appconfig.ResolveCompactionRetrieval(appConfig)`),
+	// because the running process reads the value out of the liveCompaction
+	// holder instead (newLiveCompaction → resolveCompactionKnobsFrom below, the
+	// same resolver on the same config; there is no flag override for this
+	// knob). This field is that holder-side value, not a copy of a main()
+	// variable — there is no longer one to mirror.
 	retrieval bool
 	// profile is appconfig.ResolveCompactionProfile, assigned to
 	// compactionProfile in main.go's compaction knob block:
 	// profile-at-admission.
 	profile bool
+	// quarantineRejected is appconfig.ResolveCompactionQuarantineRejected,
+	// which main.go does NOT resolve in its compaction knob block at all: it
+	// resolves it inline at the gate-assembly site, straight into the
+	// GateConfig field, because nothing else in startup reads it — and the
+	// resolver returns no warning either, so there was no warn-and-fall-back
+	// line to hang it on. The struct had no carrier for it, and compactionGateFrom
+	// — the only place in package main that assembles a gate — needs one: a
+	// shared builder that silently dropped the refused-content quarantine switch
+	// would be a worse drift than the one it closes. Tri-state like the
+	// resolver's answer — nil is UNSET, which the pipeline reads as the reference
+	// default (quarantine), and that is NOT the same value as an explicit false.
+	//
+	// The planner still never proposes this key, and buildPlan still emits no
+	// compaction-quarantine-rejected change: it is carried for the runtime, not
+	// recommended from the shadow log.
+	quarantineRejected *bool
+	// protectedRoles is appconfig.ResolveCompactionProtectedRoles, assigned to
+	// compactionProtectedRoles in main.go's compaction knob block, and read
+	// inline at main.go's gate-assembly site. Same reason as
+	// quarantineRejected directly above: compactionGateFrom takes this struct as
+	// its whole input, and dropping the roles that pin change sites and failure
+	// evidence out of reach of score-elision would quietly unprotect them the
+	// moment startup built its gate through the shared function. buildPlan still
+	// never writes the key.
+	protectedRoles []string
 	// flagOverrides names the compaction flags that were EXPLICITLY passed
 	// for this run — main.go's flag.Visit signal, collected by its
 	// compactionFlagOverrides helper, which is the same mechanism as the
@@ -160,13 +201,17 @@ type resolvedCompactionKnobs struct {
 // yet.
 func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
 	// The order below is main.go's order (mode, retrieval, profile, injection,
-	// gate, thresholds, backend, threshold, max-elide, protected-floor), kept so
-	// that reading the two side by side is the check that neither drifted.
+	// gate, protected-roles, thresholds, backend, threshold, max-elide,
+	// protected-floor), kept so that reading the two side by side is the check
+	// that neither drifted. quarantineRejected is the exception and sits last:
+	// main.go resolves it at its gate-assembly site rather than in its knob
+	// block, so there is no earlier line to mirror (see the field's doc).
 	mode, _ := appconfig.ResolveCompactionMode(cfg)
 	retrieval, _ := appconfig.ResolveCompactionRetrieval(cfg)
 	profile, _ := appconfig.ResolveCompactionProfile(cfg)
 	injectionPercent, _ := appconfig.ResolveCompactionInjectionThresholdPercent(cfg)
 	gateOn, _ := appconfig.ResolveCompactionGateOn(cfg)
+	roles, _ := appconfig.ResolveCompactionProtectedRoles(cfg)
 	thresholds, _ := appconfig.ResolveCompactionThresholds(cfg)
 	backend, _ := appconfig.ResolveCompactionBackend(cfg)
 	// 0 is "no flag value was passed", the spelling ResolveCompactionScore-
@@ -175,18 +220,23 @@ func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
 	threshold, _ := appconfig.ResolveCompactionScoreThreshold(cfg, 0)
 	maxElide, _ := appconfig.ResolveCompactionMaxElidePercent(cfg)
 	protectedFloor, _ := appconfig.ResolveCompactionProtectedFloor(cfg)
+	// No warning to drop: the resolver hands back the tri-state pointer, nil
+	// meaning unset (the pipeline's reference default of quarantine-on).
+	quarantineRejected := appconfig.ResolveCompactionQuarantineRejected(cfg)
 
 	return resolvedCompactionKnobs{
-		mode:             mode,
-		backend:          backend,
-		gateOn:           gateOn,
-		threshold:        threshold,
-		thresholds:       thresholds,
-		maxElide:         maxElide,
-		protectedFloor:   protectedFloor,
-		injectionPercent: injectionPercent,
-		retrieval:        retrieval,
-		profile:          profile,
+		mode:               mode,
+		backend:            backend,
+		gateOn:             gateOn,
+		threshold:          threshold,
+		thresholds:         thresholds,
+		maxElide:           maxElide,
+		protectedFloor:     protectedFloor,
+		injectionPercent:   injectionPercent,
+		retrieval:          retrieval,
+		profile:            profile,
+		quarantineRejected: quarantineRejected,
+		protectedRoles:     roles,
 		// flagOverrides and backendErr are NOT this function's to know: one is
 		// the command line's, the other the environment's. A caller that leaves
 		// them nil is saying "this run passed no compaction flags and asks no

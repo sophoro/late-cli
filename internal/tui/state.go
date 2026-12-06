@@ -48,6 +48,20 @@ const (
 	// force, which layer won, and what a write there would be worth. Appended
 	// last so no existing ViewState value moves.
 	ViewConfig
+	// ViewCompactionEdit is the interactive /compaction editor. It is the only
+	// surface in this TUI that EDITS live state rather than reporting it: the
+	// one place a user can change a compaction setting and have it take effect
+	// in the RUNNING process (every other route — `late config edit`,
+	// -compaction-setup-apply, the config menu's Compaction step — writes a
+	// file for the NEXT start). That is why it gets a mode of its own instead
+	// of being another read-only report beside /config, and why it owns its
+	// whole keystroke set: a key that reached the chat input or the enter
+	// chain from here could submit a prompt while the user was stepping a
+	// threshold.
+	//
+	// Appended after ViewConfig for the same reason as that one: this iota's
+	// values are positional and existing ones must not move.
+	ViewCompactionEdit
 )
 
 // Fixed layout heights
@@ -67,7 +81,15 @@ type CommandDef struct {
 }
 
 // AvailableCommands lists all slash commands available in the TUI.
+//
+// The slice is sorted by Name and pinned as such (plugin_test.go), so a new
+// command goes exactly where its name sorts. /compaction sits DIRECTLY BEFORE
+// /compose because that is where "compa" sorts before "compo" — and both
+// neighbours are asserted: plugin_test.go requires the whole slice to stay
+// alphabetical, config_view_test.go requires /config to sit directly after
+// /compose. Inserting anywhere else breaks one of the two.
 var AvailableCommands = []CommandDef{
+	{Name: "/compaction", Description: "Edit JEV compaction settings and apply them live"},
 	{Name: "/compose", Description: "Compose a message with an editor"},
 	{Name: "/config", Description: "Show which config file is in force"},
 	{Name: "/help", Description: "Show help and shortcuts"},
@@ -323,11 +345,83 @@ type Model struct {
 	AppConfig              *config.Config
 	ApplyOrchestratorModel func(config.ModelSetting) tea.Cmd
 
+	// The /compaction editor's two callbacks into the running process, both
+	// installed by cmd/late. Either one being nil is a REFUSAL the editor
+	// prints, never a panic: /compaction is reachable in a run that never
+	// wired a holder (compaction off, no backend), and "this session cannot
+	// change compaction" is an answer rather than a crash.
+	//
+	// CompactionLiveSnapshot reads what the process is APPLYING RIGHT NOW into
+	// a draft. It is called EXACTLY ONCE, from the /compaction dispatch when
+	// the editor opens, and never from View (nor from any other key): the rule
+	// CompactionFacts documents for the footer — the view does not go and
+	// fetch state — plus a second reason specific to this screen. One read is
+	// what makes the (!live) markers and the PENDING CHANGES list compare
+	// against a single frozen moment; re-reading per frame would let the
+	// baseline drift under the user's keys and a "no changes" line appear next
+	// to an edit that is plainly on screen.
+	//
+	// CommitCompaction applies a draft, and with persist=true saves it. It runs
+	// on a COMMAND goroutine, never on Update, and it must stay that way: the
+	// adapter reaches the pipeline (ApplyGateConfig publishes a status) and the
+	// holder's facts push, both of which deliver into the program with
+	// p.Send — an unbuffered send whose only reader IS the Update goroutine.
+	// Calling it from Update therefore self-deadlocks the whole app (the
+	// model picker already learned this: ApplyOrchestratorModel returns a
+	// tea.Cmd for exactly the reason). The /compaction key handler hands it to
+	// a tea.Cmd and takes the outcome back as a compactionEditResultMsg, which
+	// is also what makes Model.CEditBusy exist. Its outcome is a value, not an
+	// error, because a refusal here is a normal answer.
+	CommitCompaction       func(CompactionDraft, bool) CompactionEditOutcome
+	CompactionLiveSnapshot func() CompactionDraft
+
 	// Model picker fields
 	ModelPickerAgents          []string
 	ModelPickerModels          []string
 	ModelPickerAgentIndex      int
 	ModelPickerAgentSelections map[string]int
+
+	// /compaction editor state (ViewCompactionEdit). Screen state only — the
+	// values live in CompactionDraft, which is the editor's private copy of
+	// what the live holder said when the screen opened, and every key mutates
+	// THAT rather than the process, so esc can discard with no undo logic.
+	//
+	// CompactionDraft   the edited draft.
+	// CEditCursor       the row cursor, an index into compactionEditRows.
+	// CEditRowCursor    the cursor inside the row's own sub-list (the override
+	//                   entries, or the role list), -1 meaning "the row list,
+	//                   not the sub-list". Screen state, deliberately not in
+	//                   the draft — see compactionEditRows' row-level steps,
+	//                   which cannot see it and so drive the alphabetically
+	//                   first override instead.
+	// CEditTyping       true while a row's value is being typed into the
+	//                   shared m.Input textarea (this repo has no second
+	//                   textinput; the approval prompt's typed deny is the
+	//                   precedent for a value typed inside a modal).
+	// CEditTypeHint     what the open entry expects, e.g. "0.40".
+	// CEditErr          the last rejected entry, kept until the next one so
+	//                   the user can see what the parser refused.
+	// CEditBusy       true while a commit runs on its command goroutine (see
+	//                 applyCommit): the apply is off the Update goroutine, so
+	//                 the screen has to say so and must refuse a second `a`/`y`
+	//                 rather than run the same draft — and the same file write —
+	//                 twice.
+	// CEditOutcome      the last commit's result, printed under the table.
+	// CEditApplied      the pristine snapshot the editor opened with: the
+	//                   dirty check compares against THIS, not against
+	//                   CompactionDraft's own Applied* pair, so "unapplied
+	//                   changes discarded" cannot be spoiled by edits —
+	//                   Applied* is refreshed by a commit, and the snapshot
+	//                   must say what the screen was opened with.
+	CompactionDraft CompactionDraft
+	CEditCursor     int
+	CEditRowCursor  int
+	CEditTyping     bool
+	CEditTypeHint   string
+	CEditErr        string
+	CEditBusy       bool
+	CEditOutcome    *CompactionEditOutcome
+	CEditApplied    CompactionDraft
 
 	// Esc confirmation
 	EscConfirmPending bool   // Show "are you sure?" when Esc pressed at main view

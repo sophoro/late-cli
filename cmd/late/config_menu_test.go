@@ -1342,6 +1342,11 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 	_, loadedPath := configSandbox(t)
 	// Every knob is set to something OTHER than its default, so a helper that
 	// re-typed a default instead of calling the resolver cannot pass.
+	// compaction-quarantine-rejected is set EXPLICITLY (to false, which no
+	// default spells — unset is nil and the pipeline reads that as true): a
+	// fixture that left it unset would compare nil against nil and prove nothing
+	// about the field being populated at all. The same reasoning puts
+	// compaction-protected-roles in the fixture.
 	writeConfigFile(t, loadedPath, `{
 		"compaction-mode": "enabled",
 		"compaction-threshold": 0.21,
@@ -1352,6 +1357,8 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 		"compaction-injection-threshold-percent": 66,
 		"compaction-retrieval": true,
 		"compaction-profile": true,
+		"compaction-quarantine-rejected": false,
+		"compaction-protected-roles": ["change_site", "evidence"],
 		"compaction-backend": "offline"
 	}`)
 
@@ -1371,6 +1378,13 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 	injection, _ := appconfig.ResolveCompactionInjectionThresholdPercent(cfg)
 	retrieval, _ := appconfig.ResolveCompactionRetrieval(cfg)
 	profile, _ := appconfig.ResolveCompactionProfile(cfg)
+	// The two the gate builder needs and the struct used not to carry: one is
+	// resolved inline by main.go at its gate-assembly site, the other was left
+	// out of the snapshot on planner grounds that do not apply to a runtime
+	// carrier. Both are compared here anyway, because a shared gate builder that
+	// dropped one would be a drift this test exists to catch.
+	quarantineRejected := appconfig.ResolveCompactionQuarantineRejected(cfg)
+	protectedRoles, _ := appconfig.ResolveCompactionProtectedRoles(cfg)
 
 	for _, tc := range []struct {
 		field string
@@ -1387,6 +1401,8 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 		{"injectionPercent", got.injectionPercent, injection},
 		{"retrieval", got.retrieval, retrieval},
 		{"profile", got.profile, profile},
+		{"quarantineRejected", got.quarantineRejected, quarantineRejected},
+		{"protectedRoles", got.protectedRoles, protectedRoles},
 	} {
 		if !reflect.DeepEqual(tc.got, tc.want) {
 			t.Errorf("resolveCompactionKnobsFrom's %s = %#v, but %s says %#v", tc.field, tc.got, "appconfig.Resolve*", tc.want)
@@ -1395,7 +1411,9 @@ func TestResolveCompactionKnobsFromMatchesMain(t *testing.T) {
 	// Non-vacuity: the fixture really moved these knobs off their defaults.
 	if got.mode != appconfig.CompactionModeEnabled || got.threshold != 0.21 || got.maxElide != 55 ||
 		got.protectedFloor != 7 || got.injectionPercent != 66 || !got.retrieval || !got.profile ||
-		got.backend != appconfig.CompactionBackendOffline || got.gateOn != "keep" || got.thresholds["tool:read"] != 0.11 {
+		got.backend != appconfig.CompactionBackendOffline || got.gateOn != "keep" || got.thresholds["tool:read"] != 0.11 ||
+		got.quarantineRejected == nil || *got.quarantineRejected != false ||
+		!reflect.DeepEqual(got.protectedRoles, []string{"change_site", "evidence"}) {
 		t.Errorf("the fixture did not resolve to the settings it declares: %+v", got)
 	}
 	// The two fields the menu leaves alone are the two it cannot know: it parsed

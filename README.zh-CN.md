@@ -237,6 +237,8 @@ export OPENAI_MODEL="model-name"
 
 * **上下文压缩配置自动化：** `late -compaction-assess` 读取 shadow 日志与已解析的后端，给出建议值与理由，并列出真正写入时会应用的那份计划；`-compaction-setup-apply` 会在备份目标文件之后写入这份计划——当目标无法持久保存时直接拒绝写入；`-compaction-setup` 则在交互菜单里完成同样的“评估 → 确认 → 写入”流程。`-compaction-setup-project-config` 把写入指向 workspace 层，也就是容器运行结束后唯一还能保留下来的目标。
 
+* **上下文压缩实时编辑器（`/compaction`）：** 针对 `compaction-*` / `jev-autocompact*` 各键的交互式编辑器，改动会应用到**正在运行的会话**——编排器以及每一个子智能体，它们共用同一组进程级压缩 hook——无需重启，也不会清空上下文。`y` 保存并应用；`a` 只应用到本次会话，不写入任何文件。每一行都以字面的 `config.json` 键名标注，并带有 `live`、`save` 或 `restart` 标签，因此需要重启才能生效的旋钮会在你按下之前先说清楚：scorer 后端（`compaction-backend`）以及 shadow 日志与记录存储的路径在进程生命周期内保持不变（详见[运行中的会话里编辑压缩设置](./docs/jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)）。
+
 ---
 
 ## 许可证

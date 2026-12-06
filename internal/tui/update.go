@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -70,6 +71,21 @@ const compactionUnavailableStatus = "compaction unavailable — enable compactio
 type compactionResultMsg struct {
 	report session.CompactionReport
 	err    error
+}
+
+// compactionEditResultMsg carries the outcome of one /compaction editor commit
+// (`a` apply-this-session / `y` save+apply) back from the command goroutine
+// that ran it. The commit MUST NOT run on the Update goroutine: the adapter
+// re-applies the gate on the pipeline, whose status sink — and the holder's
+// footer-facts push — deliver with p.Send, an unbuffered channel whose only
+// reader is the Update goroutine. Called inline it is a permanent
+// self-deadlock (SIGQUIT: tea.go <- main.go <- pipeline.go publishStatus <-
+// gate.go <- compaction_live_tui.go commit <- update.go applyCommit), which is
+// the same reason ApplyOrchestratorModel returns a tea.Cmd. The result arrives
+// as a message so the Model — which tea.NewProgram took BY VALUE, so nothing
+// outside the TUI can write it — is refreshed where the write is legal.
+type compactionEditResultMsg struct {
+	out CompactionEditOutcome
 }
 
 // messageHookResultMsg carries the outcome of asynchronously running a
@@ -571,6 +587,18 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if msg, ok := msg.(compactionEditResultMsg); ok {
+		// A /compaction commit's outcome, arriving from the command goroutine
+		// that ran it. Handled here, in the internal-message block, rather
+		// than in the editor's key handler: that block lives under
+		// `case tea.KeyMsg:` and owns EVERY key, so a message that is not a
+		// key could never reach it — and the result must land whether or not
+		// the user has since esc'd out of the screen (the apply really
+		// happened, and CompactionApplies is the 413 trigger's gate, not a
+		// display detail).
+		return m.finishCompactionCommit(msg.out)
+	}
+
 	if msg, ok := msg.(fileIndexLoadedMsg); ok {
 		m.fileIdxLoading = false
 		if msg.root == m.projectRoot() {
@@ -601,6 +629,16 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	wasAtExactEnd := false
 	wasAtTopRow := false
 	wasAtBottomRow := false
+	// wasTyping is the /compaction editor's value-entry state as it was BEFORE
+	// this update ran, and it is the only thing the forwarding decision below
+	// may read. m.CEditTyping by then describes the screen AFTER the key — and
+	// for the key that OPENS the entry (`enter` on a ratio row, `n` for a new
+	// override) the mode handler has already set it, so testing it there
+	// replays that very key into the textarea the same key just opened, and the
+	// entry starts holding "n". Captured for every message type, not only keys:
+	// a paste into an open entry must still reach the textarea, and a
+	// non-key message cannot change CEditTyping, so "before" and "after" agree.
+	wasTyping := m.CEditTyping
 	if _, ok := msg.(tea.KeyMsg); ok {
 		stateBefore = m.GetAgentState(m.Focused.ID()).State
 		escBefore = m.EscConfirmPending
@@ -674,15 +712,43 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		forwardToInput = false
 	}
 
+	// The /compaction editor, EXCEPT while it is typing: there the shared
+	// m.Input textarea IS the value entry (this repo has no second textinput —
+	// the precedent for a value typed inside a modal is the tool-approval
+	// prompt's typed deny, which is also just m.Input), so its keys must reach
+	// it. Every other keystroke in that mode is the editor's own.
+	//
+	// "While it is typing" is wasTyping AND CEditTyping, not CEditTyping alone
+	// (see the capture above): the entry has to have been open before the key as
+	// well as after it, so neither the key that opens the entry nor the key that
+	// closes it (esc cancels, enter commits) can be replayed into the textarea —
+	// both clear or rewrite it inside the mode handler, which has already run by
+	// here.
+	if m.Mode == ViewCompactionEdit && !(wasTyping && m.CEditTyping) {
+		forwardToInput = false
+	}
+
 	// Update Sub-models
 	if forwardToInput {
 		m.Input, tiCmd = m.Input.Update(msg)
 	}
 
+	// The editor's entry line echoes m.Input.Value(), so it is repainted AFTER
+	// the textarea took the keystroke: the mode handler runs earlier in this
+	// update, and a render from there would show the value as it was BEFORE the
+	// key just pressed — an echo that lags one character behind the user is
+	// worse than no echo, because it reads as a dropped keystroke.
+	if m.Mode == ViewCompactionEdit && m.CEditTyping {
+		m.updateViewport()
+	}
+
 	// Update autocomplete state whenever the input changes
 	m.updateAutocomplete()
 	var fileIdxCmd tea.Cmd
-	if m.fileIndexNeeded() {
+	// The @file index scan is gated on the same rule as the dropdown itself: in
+	// the compaction editor there is no dropdown to fill, so an "@" inside a
+	// value entry must not start a directory walk for a list that cannot show.
+	if m.Mode != ViewCompactionEdit && m.fileIndexNeeded() {
 		m.fileIdxLoading = true
 		fileIdxCmd = loadFileIndexCmd(m.projectRoot())
 	}
@@ -1165,6 +1231,15 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// The /compaction editor (/compaction). Unlike every other view here it
+		// mutates live state, so it owns the WHOLE key set and returns for every
+		// keystroke: a key that escaped to the code below could submit a prompt
+		// (the "y" of a half-changed threshold becoming a message to the agent)
+		// or answer a pending tool approval that is not the editor's to answer.
+		if m.Mode == ViewCompactionEdit {
+			return m.updateCompactionEditor(msg, focusedState)
+		}
+
 		// Esc confirmation handling
 		if m.EscConfirmPending {
 			switch msg.String() {
@@ -1342,6 +1417,49 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.AutocompleteItems = nil
 				m.AutocompleteIndex = 0
 				m.Mode = ViewConfig
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
+				return m, nil
+			}
+			// /compaction — the live editor. THE SNAPSHOT IS TAKEN HERE AND ONLY
+			// HERE: one read of the live holder when the screen opens, so the
+			// values on screen, the (!live) markers and the PENDING CHANGES list
+			// all describe the same instant. Reading it per keystroke (or per
+			// frame) would let the baseline move under the user, which is how a
+			// settings screen starts reporting "no changes" next to an edit that
+			// is plainly on screen — and the holder accessor is exactly the kind
+			// of locked read the CompactionFacts rule keeps off the render path.
+			//
+			// No snapshot callback means this run wired nothing: the editor still
+			// opens (the table itself is the honest answer about what this session
+			// can and cannot change) with the refusal already on screen, so the
+			// user learns it from the screen they asked for rather than from a
+			// dead keypress.
+			if cmd == "/compaction" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowAutocomplete = false
+				m.AutocompleteItems = nil
+				m.AutocompleteIndex = 0
+				if m.CompactionLiveSnapshot != nil {
+					m.CompactionDraft = m.CompactionLiveSnapshot().Clone()
+					m.CEditOutcome = nil
+				} else {
+					m.CompactionDraft = CompactionDraft{}
+					m.CEditOutcome = &CompactionEditOutcome{Refused: compactionEditNotWired}
+				}
+				// The pristine copy dirty-ness is measured against, and the
+				// cursor/entry state, reset every time the screen opens: a stale
+				// sub-cursor would point at an override list that no longer
+				// exists, and a stale error would accuse the next session of the
+				// last one's typo.
+				m.CEditApplied = m.CompactionDraft.Clone()
+				m.CEditCursor = 0
+				m.CEditRowCursor = compactionEditRowList
+				m.CEditTyping = false
+				m.CEditTypeHint = ""
+				m.CEditErr = ""
+				m.Mode = ViewCompactionEdit
 				focusedState.RenderedHistory = nil
 				m.updateViewport()
 				return m, nil
@@ -2379,6 +2497,516 @@ func (m *Model) maybePayloadRecoveryCompaction(s *AppState) tea.Cmd {
 	return m.startCompaction()
 }
 
+// compactionEditNotWired is the /compaction editor's "this session cannot
+// change anything" answer, used both as the refusal outcome shown the moment the
+// screen opens with no CommitCompaction installed and as the toast for an `a`/`y`
+// press in a run that cannot commit. ONE string for one fact, so the screen the
+// user opened and the key they pressed cannot describe the situation differently
+// — and it is a refusal shown in the surface, never a panic on a nil callback.
+const compactionEditNotWired = "Compaction settings cannot be changed in this session"
+
+// updateCompactionEditor owns the /compaction editor's whole key set and returns
+// for EVERY key. That is deliberate and it is the difference between a settings
+// screen and a hazard:
+//
+//   - `y` and `a` mean "save+apply" and "apply only" HERE, and in chat mode they
+//     answer a pending tool approval — a key that escaped could approve a tool
+//     call while the user was pointing at a percentage row (approval.go routes
+//     them before anything else sees them);
+//   - `enter` means "type a value" (or step), and escaping it would submit the
+//     prompt, sending whatever the value entry had seeded into it to the agent;
+//   - `d` deletes an override entry, and the viewport binds d/u/space/g/G to
+//     scrolling, so the event must not reach either of those.
+//
+// While CEditBusy a commit is already running on its command goroutine, so `a`
+// and `y` refuse with a warning toast instead of starting a second one (and the
+// footer says so); every other key still works, because navigating while a save
+// finishes is not a second save.
+//
+// The one key it does NOT answer is ctrl+d: the global handler in updateInternal
+// arms-then-quits for every non-chat mode (which is what ctrl_d_test pins), and
+// it runs before this. Ctrl+C quits globally too; the case below restates that
+// so this screen's contract holds on its own terms.
+//
+// While CEditTyping, only esc and enter are the editor's: the shared m.Input
+// textarea IS the value entry (this app has no second textinput — the precedent
+// is the tool-approval prompt's typed deny), and forwardToInput is left on for
+// exactly that case, so every other keystroke must fall through untouched.
+// Forwarding is gated on the typing state as it was BEFORE this handler ran
+// (see wasTyping in updateInternal), so neither the key that opens an entry nor
+// the esc/enter that closes one can be replayed into the textarea it just
+// cleared or seeded.
+//
+// The two-level cursor follows the model picker's vocabulary: up/down move the
+// row cursor (inside a sub-list, they move within it), right/enter descend into
+// a row's own list, and left backs out. Nothing about a direction key changes
+// which list the cursor points at.
+func (m Model) updateCompactionEditor(msg tea.Msg, focusedState *AppState) (Model, tea.Cmd) {
+	rows := compactionEditRows(&m.CompactionDraft)
+	if len(rows) == 0 {
+		// No rows means no draft to edit, which is not a state the row table
+		// produces (it is built from a value). Closing is the honest answer
+		// rather than dereferencing rows[0].
+		return m.closeCompactionEditor(focusedState)
+	}
+	key, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+
+	if m.CEditTyping {
+		switch key.String() {
+		case "esc":
+			// Cancel the entry, stay on the screen: the draft was never touched,
+			// so there is nothing to undo and closing would discard the edits the
+			// user made BEFORE this entry.
+			m.CEditTyping = false
+			m.CEditTypeHint = ""
+			m.CEditErr = ""
+			m.Input.Reset()
+			m.Input.SetValue("")
+			m.updateViewport()
+			return m, nil
+		case "enter":
+			return m.commitTypedCompactionValue()
+		default:
+			return m, nil
+		}
+	}
+
+	m.CEditCursor = min(max(0, m.CEditCursor), len(rows)-1)
+	row := rows[m.CEditCursor]
+	sub := compactionEditSubSelected(&m.CompactionDraft, row, m.CEditRowCursor)
+	if m.CEditRowCursor != compactionEditRowList && sub == "" {
+		// The sub-cursor names an entry that is gone (a delete, or a row whose
+		// list emptied). Falling back to the row list is the only answer that
+		// cannot act on the WRONG entry: an out-of-range cursor that kept its
+		// meaning would step whatever happened to sit at that index next.
+		m.CEditRowCursor = compactionEditRowList
+	}
+	descended := m.CEditRowCursor != compactionEditRowList
+
+	switch key.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+
+	case "esc", "q":
+		return m.closeCompactionEditor(focusedState)
+
+	case "up", "k":
+		m.moveCompactionCursor(-1)
+		m.updateViewport()
+		return m, nil
+
+	case "down", "j":
+		m.moveCompactionCursor(1)
+		m.updateViewport()
+		return m, nil
+
+	case "left", "h":
+		// Inside a sub-list, left is the ONLY way back out — up/down stay inside
+		// it once `right`/`enter` have descended, so without this the cursor could
+		// be trapped in the override list with no route to the rows below it.
+		// Outside a sub-list it is the row's decrement.
+		if descended {
+			m.CEditRowCursor = compactionEditRowList
+			m.updateViewport()
+			return m, nil
+		}
+		compactionEditStep(&m.CompactionDraft, row, "", -1)
+		m.updateViewport()
+		return m, nil
+
+	case "right", "l":
+		// Entering a sub-list is `right`'s (or `enter`'s) explicit job, mirroring
+		// the model picker, where up/down walk the agents and left/right walk the
+		// selected agent's models. `right` already steps a row, so a row with a
+		// list of its own steps once the cursor is INSIDE it — the entry the user
+		// is pointing at, which is the whole point of descending.
+		if m.descendCompactionSubList(row) {
+			m.updateViewport()
+			return m, nil
+		}
+		compactionEditStep(&m.CompactionDraft, row, sub, 1)
+		m.updateViewport()
+		return m, nil
+
+	case " ", "space":
+		// bubbletea reports the spacebar as "space"; " " is kept because a test
+		// (or a binding) may deliver the bare rune, and a switch that matched
+		// only one of the two would make the switch inert on half the terminals.
+		switch row.kind {
+		case editBool, editTri:
+			// A switch has one interesting gesture; space is it, and it means the
+			// same thing whether or not the row also steps with left/right.
+			compactionEditStep(&m.CompactionDraft, row, "", 1)
+		case editRoles:
+			// Space is the role list's real toggle. left/right are direction-aware
+			// (right protects, left releases) and left doubles as the back-out
+			// key, so space is how "flip THIS named role, whatever the cursor's
+			// direction" is asked for.
+			if descended {
+				toggleCompactionRole(&m.CompactionDraft, sub)
+			}
+		}
+		m.updateViewport()
+		return m, nil
+
+	case "enter":
+		// The second explicit descend key (with `right`), kept because a list row
+		// invites enter the way a directory does. A list row that currently has
+		// NO entries — an empty override map — does not descend into nothing:
+		// enter falls through to the value entry below, which is how the first
+		// "key=value" pair is typed when there is no entry to point at yet.
+		if m.descendCompactionSubList(row) {
+			m.updateViewport()
+			return m, nil
+		}
+		if compactionRowTypable(row) {
+			m.startCompactionTyping(row, sub)
+			return m, nil
+		}
+		// Not a free-form row: enter is a press of right. A closed vocabulary has
+		// no value to type that a step cannot produce, and making enter do
+		// nothing would leave the row looking inert.
+		if row.steppable() {
+			compactionEditStep(&m.CompactionDraft, row, sub, 1)
+		}
+		m.updateViewport()
+		return m, nil
+
+	case "n":
+		// Add an override entry. Only the map row can gain an entry, so on any
+		// other row this is swallowed rather than opening an entry that could
+		// write nothing.
+		if row.kind == editOverrides {
+			m.startCompactionTyping(row, "")
+			return m, nil
+		}
+		return m, nil
+
+	case "d":
+		if row.kind == editOverrides && descended && sub != "" {
+			deleteCompactionOverride(&m.CompactionDraft, sub)
+			// Re-clamp onto what is left: the deleted entry's index now names its
+			// successor, and an empty list has to fall back to the row rather than
+			// sit on nothing.
+			keys := compactionOverrideKeys(&m.CompactionDraft)
+			if m.CEditRowCursor >= len(keys) {
+				m.CEditRowCursor = len(keys) - 1
+			}
+			if m.CEditRowCursor < 0 {
+				m.CEditRowCursor = compactionEditRowList
+			}
+			m.updateViewport()
+		}
+		return m, nil
+
+	case "a", "y":
+		// Either refused on the spot (a commit already in flight, an agent
+		// mid-flight, a history compaction running, no adapter wired) or handed
+		// to a COMMAND goroutine with the screen marked busy — the commit
+		// reaching the pipeline would otherwise p.Send back into this very
+		// goroutine and deadlock the program. See applyCommit.
+		return m.applyCommit(key.String() == "y")
+	}
+
+	// Every other key is swallowed. Nothing in this mode types into the prompt,
+	// interrupts an agent, or scrolls the viewport.
+	return m, nil
+}
+
+// moveCompactionCursor moves the editor's cursor by dir, honouring the two-level
+// cursor with the model picker's vocabulary: up/down ALWAYS move the row cursor,
+// and inside a row's own sub-list they move WITHIN it. Descending is never a
+// side effect of a direction key — it is `right`/`enter`, via
+// descendCompactionSubList — and backing out is `left`.
+//
+// That split is what makes the table walkable. When `down` descended whenever the
+// row owned a list, it was sticky: the cursor entered the list and every further
+// down-press walked (and clamped inside) it, so no number of presses could ever
+// reach a row below the first list row — retrieval, jev-autocompact,
+// jev-autocompact-percent, "write to" and both read-only rows became keyboard-
+// unreachable. A direction key must never change WHICH list the user is pointing
+// at; only an action key may.
+//
+// Clamping (not wrapping) matches the model picker: at the top of a 16-row table
+// the user can see the whole table, and a cursor that wrapped would teleport
+// without a visible reason.
+func (m *Model) moveCompactionCursor(dir int) {
+	rows := compactionEditRows(&m.CompactionDraft)
+	if len(rows) == 0 {
+		return
+	}
+	m.CEditCursor = min(max(0, m.CEditCursor), len(rows)-1)
+
+	if m.CEditRowCursor != compactionEditRowList {
+		list := compactionEditSubList(&m.CompactionDraft, rows[m.CEditCursor])
+		if len(list) > 0 {
+			// Inside a sub-list: up/down walk its entries and clamp at both ends.
+			// Leaving it is `left`'s job, so an over-press cannot silently change
+			// what the next left/right/enter acts on.
+			m.CEditRowCursor = min(max(0, m.CEditRowCursor+dir), len(list)-1)
+			return
+		}
+		// The list emptied under the cursor (a delete): fall back to the row
+		// rather than steer an entry that is gone, and let this press move rows.
+		m.CEditRowCursor = compactionEditRowList
+	}
+
+	m.CEditCursor = min(max(0, m.CEditCursor+dir), len(rows)-1)
+}
+
+// descendCompactionSubList enters the cursor's own row list, which is now an
+// explicit gesture rather than a side effect of `down` (see
+// moveCompactionCursor). It reports whether it did descend, so the caller can
+// fall through to the key's ordinary meaning when there is nothing to enter:
+// already inside the list, or a row whose list is currently empty (an override
+// map with no entries has no entry to point at, and `enter` there is how the
+// first one is typed).
+func (m *Model) descendCompactionSubList(row compactionEditRow) bool {
+	if m.CEditRowCursor != compactionEditRowList {
+		return false // already inside — right/enter act on the entry under the cursor
+	}
+	if len(compactionEditSubList(&m.CompactionDraft, row)) == 0 {
+		return false
+	}
+	// Landing on the FIRST entry (rather than on both ends, as up/down used to
+	// pick) is the answer for both keys and cannot put the cursor somewhere the
+	// user did not aim at.
+	m.CEditRowCursor = 0
+	return true
+}
+
+// startCompactionTyping opens the value entry for one row. It seeds the shared
+// textarea instead of leaving it blank wherever the answer is already known:
+// inside the override list the key is selected on screen, so the entry opens as
+// "tool:bash=" and the user types only the score. An entry that made the user
+// retype a key they can see would just be friction, and an entry seeded with a
+// VALUE (rather than `key=`) would let enter accept an edit the user never made.
+//
+// The buffer is ALWAYS emptied first, unconditionally: the textarea is the one
+// shared m.Input the prompt uses, so anything the prompt held — or anything the
+// key that opened this entry left behind — would otherwise be part of the value
+// enter commits. The seed is added ON TOP of the empty field, never appended to
+// whatever was in it.
+func (m *Model) startCompactionTyping(row compactionEditRow, sub string) {
+	m.CEditTyping = true
+	m.CEditErr = ""
+	m.CEditTypeHint = compactionTypeHint(&m.CompactionDraft, row, sub)
+	m.Input.Reset()
+	m.Input.SetValue("")
+	if row.kind == editOverrides && sub != "" {
+		m.Input.SetValue(sub + "=")
+	}
+	m.Input.CursorEnd()
+	m.updateViewport()
+}
+
+// commitTypedCompactionValue validates what the entry holds and writes it.
+//
+// REJECT, do not clamp: CEditErr keeps the entry OPEN with the bad text so the
+// user can fix it, because a value the config layer would warn about and replace
+// must not be accepted silently here (the table would show a number the next
+// start quietly changes). Stepping clamps; typing answers with the parser's own
+// range sentence.
+func (m Model) commitTypedCompactionValue() (Model, tea.Cmd) {
+	rows := compactionEditRows(&m.CompactionDraft)
+	if len(rows) == 0 {
+		return m, nil
+	}
+	m.CEditCursor = min(max(0, m.CEditCursor), len(rows)-1)
+	row := rows[m.CEditCursor]
+	sub := compactionEditSubSelected(&m.CompactionDraft, row, m.CEditRowCursor)
+
+	if err := compactionEditEntryTarget(&m.CompactionDraft, row, sub, m.Input.Value()); err != nil {
+		m.CEditErr = err.Error()
+		m.updateViewport()
+		return m, nil
+	}
+
+	// Park the sub-cursor on the entry that was just written, so a new override
+	// is visible under the cursor instead of off at the end of the list.
+	if row.kind == editOverrides {
+		if keys := compactionOverrideKeys(&m.CompactionDraft); len(keys) > 0 {
+			m.CEditRowCursor = 0
+			if _, _, hadEqual := strings.Cut(strings.TrimSpace(m.Input.Value()), "="); hadEqual {
+				// A "key=value" entry can name a key the list did not have; a bare
+				// score edited the entry already under the cursor.
+				if idx := slices.Index(keys, strings.TrimSpace(strings.SplitN(strings.TrimSpace(m.Input.Value()), "=", 2)[0])); idx >= 0 {
+					m.CEditRowCursor = idx
+				}
+			} else if m.CEditRowCursor != compactionEditRowList {
+				m.CEditRowCursor = min(m.CEditRowCursor, len(keys)-1)
+			}
+		}
+	}
+
+	m.CEditTyping = false
+	m.CEditTypeHint = ""
+	m.CEditErr = ""
+	m.Input.Reset()
+	m.Input.SetValue("")
+	m.updateViewport()
+	return m, nil
+}
+
+// closeCompactionEditor leaves the editor and throws the draft away. Nothing is
+// undone on the way out because nothing was mutated in place — which is also why
+// the discard notice can be honest: it only appears when the draft really
+// differs from the snapshot the screen opened with (or last committed), so "no
+// changes" closes silently instead of implying the user lost something.
+func (m Model) closeCompactionEditor(focusedState *AppState) (Model, tea.Cmd) {
+	dirty := compactionDraftDirty(m.CompactionDraft, m.CEditApplied)
+	m.Mode = ViewChat
+	m.CEditTyping = false
+	m.CEditTypeHint = ""
+	m.CEditErr = ""
+	m.Input.Reset()
+	m.Input.SetValue("")
+	if dirty {
+		// Status text, not a toast: the notice is about the screen that just
+		// closed and there is nothing for it to expire out of.
+		focusedState.StatusText = "compaction editor closed — unapplied changes discarded"
+	}
+	focusedState.RenderedHistory = nil
+	m.updateViewport()
+	return m, nil
+}
+
+// The two faces of "one commit at a time": the toast that answers the key which
+// tried to start a second one, and the footer row that keeps saying it after the
+// toast expires. Both are needed because a commit can outlive the 3s toast (a
+// config write, a record-store open), and a key that visibly does nothing reads
+// as a hang rather than as "the machine is still doing the last thing you asked
+// for".
+const (
+	compactionEditBusyToast  = "A change is still being applied"
+	compactionEditBusyStatus = "applying compaction settings…"
+)
+
+// applyCommit is `a` (apply this session only) and `y` (save and apply).
+//
+// IT DOES NOT COMMIT — it returns the tea.Cmd that does. That is load-bearing,
+// not style: the adapter (cmd/late's liveCompaction.commit) re-applies the gate
+// on the pipeline, and BOTH the pipeline's status sink and the holder's footer
+// push deliver into the TUI with p.Send, an unbuffered channel send whose only
+// reader is the Update goroutine. Called inline from here it self-deadlocked the
+// program permanently (SIGQUIT stack: tea.go <- main.go <- pipeline.go
+// publishStatus <- gate.go <- compaction_live_tui.go commit <- applyCommit). The
+// model picker already owns the answer to this exact problem —
+// ApplyOrchestratorModel returns a tea.Cmd, which is precisely why its
+// p.Send-adjacent work is safe — so this is the same shape: the body runs on a
+// COMMAND goroutine and the outcome comes back as compactionEditResultMsg.
+//
+// NOTHING THE CLOSURE TOUCHES IS THE MODEL. The draft is Cloned and the callback
+// is copied into locals first: a command goroutine reading m.CompactionDraft (or
+// worse, writing Model fields) while the next keystroke mutates the same Model is
+// a data race behind the deadlock this shape exists to remove.
+//
+// THE REFUSALS RUN SYNCHRONOUSLY, before the Cmd exists, because every one of
+// them is a fact only the Model can answer at the moment of the keypress: whether
+// a commit is already in flight (the guard that stops a second `y` writing the
+// same file twice), whether an agent is mid-flight (a mode change rewires the
+// advertised tool set, so it waits for idle — the same rule and wording /model
+// enforces), whether a history compaction is running (it reads the holder this
+// commit would mutate), and whether an adapter is installed at all (a nil func
+// reached on a command goroutine is a panic off the main line, not a sentence on
+// the screen).
+func (m *Model) applyCommit(persist bool) (Model, tea.Cmd) {
+	if m.CEditBusy {
+		return *m, m.compactionEditorToast(compactionEditBusyToast)
+	}
+	if m.hasActiveAgent() && m.CompactionDraft.Mode != m.CompactionDraft.AppliedMode {
+		return *m, m.compactionEditorToast("Compaction mode changes apply when all agents are idle")
+	}
+	if m.CompactionRunning {
+		return *m, m.compactionEditorToast("A compaction run is in flight — apply after it finishes")
+	}
+	if m.CommitCompaction == nil {
+		return *m, m.compactionEditorToast(compactionEditNotWired)
+	}
+
+	commit := m.CommitCompaction
+	draft := m.CompactionDraft.Clone()
+
+	// Mark the screen busy BEFORE returning, because the next keystroke is
+	// handled as soon as this Update does: `a`/`y` then refuse (above), the
+	// editor prints the in-flight line, and the status bar says what the screen
+	// is waiting for.
+	m.CEditBusy = true
+	if m.Focused != nil {
+		m.GetAgentState(m.Focused.ID()).StatusText = compactionEditBusyStatus
+	}
+	m.updateViewport()
+
+	return *m, func() tea.Msg {
+		return compactionEditResultMsg{out: commit(draft, persist)}
+	}
+}
+
+// finishCompactionCommit lands a commit's outcome back onto the Model, which is
+// the whole reason the outcome is a message: tea.NewProgram took the Model BY
+// VALUE, so cmd/late cannot reach CompactionApplies, JevAutocompact or
+// JevAutocompactPercent after startup, and the command goroutine that produced
+// them must not touch the Model either. It runs on the Update goroutine, from
+// the compactionEditResultMsg case, and it is also where CEditBusy is cleared.
+func (m *Model) finishCompactionCommit(out CompactionEditOutcome) (Model, tea.Cmd) {
+	m.CEditBusy = false
+	if m.Focused != nil {
+		// Clear ONLY the in-flight notice: a commit that lands after the user
+		// esc'd out (or after the agent said something of its own) must not
+		// overwrite someone else's status line.
+		if s := m.GetAgentState(m.Focused.ID()); s.StatusText == compactionEditBusyStatus {
+			s.StatusText = ""
+		}
+	}
+	m.CEditOutcome = &out
+	// Applied and Refused are INDEPENDENT by design, so Applied alone gates this
+	// refresh and Refused controls only what the outcome block renders
+	// (compactionOutcomeLines). The path where the live apply succeeded and only
+	// the SAVE was refused carries both: the knob change reached this process,
+	// the file write did not. Keying the refresh off Refused would leave that
+	// real apply unrecorded, and a stale CompactionApplies is a BEHAVIOUR bug,
+	// not a display one — it is the authoritative gate for the 413
+	// payload-recovery trigger (maybePayloadRecoveryCompaction), so the TUI
+	// would refuse to recover a request it can now shrink, while the rows kept
+	// showing "(!live)" on an edit that took effect and esc claimed the changes
+	// were discarded. When Applied is false nothing here may move.
+	if out.Applied {
+		m.CompactionApplies = out.Applies
+		m.JevAutocompact = out.Autocompact
+		m.JevAutocompactPercent = out.AutocompactPercent
+		// The (!live) markers compare the draft against what THIS process is
+		// applying, so a successful apply has to move the baseline or the row
+		// would keep accusing an edit that just took effect. The outcome names
+		// the mode (post any enabled→shadow fallback); the threshold it applied
+		// is the draft's own — the holder took it verbatim, which is what
+		// "applied" means here.
+		m.CompactionDraft.AppliedMode = out.Mode
+		m.CompactionDraft.AppliedThreshold = m.CompactionDraft.Threshold
+		// The state of record moves with the commit: PENDING CHANGES then lists
+		// only what changed AFTER it, and closing no longer claims changes are
+		// discarded when they were just applied.
+		m.CEditApplied = m.CompactionDraft.Clone()
+	}
+	m.updateViewport()
+	return *m, nil
+}
+
+// compactionEditorToast shows a refusal in the status bar with the model
+// picker's idiom (message, warning colour, 3s, and the tick that clears it —
+// without the tick the toast would sit there for the rest of the session).
+func (m *Model) compactionEditorToast(text string) tea.Cmd {
+	m.ToastMessage = text
+	m.ToastWarning = true
+	m.ToastExpireTime = time.Now().UnixMilli() + 3000
+	m.updateViewport()
+	return tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+		return clearToastMsg{}
+	})
+}
+
 // submitMessage runs the full "user pressed Enter" pipeline for a message:
 // preflight context warning, attachment re-validation, paste expansion,
 // plugin message hooks (onMessageSend), input history, and orchestrator
@@ -2582,6 +3210,19 @@ func (m *Model) updateLayout() {
 // updateAutocomplete checks if the input looks like a slash command and updates
 // the autocomplete dropdown items.
 func (m *Model) updateAutocomplete() {
+	// The /compaction editor owns its screen absolutely, and the dropdown is the
+	// one element that could paint over it: the value entry is the shared m.Input
+	// textarea, so text typed into an entry can look exactly like a command the
+	// picker would offer ("/c" while typing a score would list /compose, /config,
+	// /compaction), and a dropdown between the table and the prompt would both
+	// steal a viewport row and make it ambiguous which field the text belongs to.
+	// Closing here (rather than only at render) also keeps autocompleteHeight() at
+	// 0, so updateLayout never reserves rows for a list that cannot show.
+	if m.Mode == ViewCompactionEdit {
+		m.closeAutocomplete()
+		return
+	}
+
 	// An @-mention at the cursor takes precedence: it can appear anywhere in
 	// the prompt, while slash commands only exist at its very start.
 	if m.updateFileAutocomplete() {

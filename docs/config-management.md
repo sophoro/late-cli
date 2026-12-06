@@ -2,7 +2,7 @@
 
 One question, three parts: **which config file is in force right now, can a write to it survive, and where do I open it?** Before `late config` existed, `late` answered none of the three, and the paths alone cannot: three different files can all honestly be called "the config" — `~/.config/late/config.json`, the `<workspace>/.late/podman-config.json` that `late-podman` stages *as* that same filename, and the container's own copy that `podman run --rm` throws away. This guide answers each part in the order a user asks it, and names the failure each rule prevents.
 
-> **Companion references:** [config-reference.md](config-reference.md) (the exhaustive `config.json` schema, precedence, and strict parsing), [jev-compaction.md](jev-compaction.md) (the compaction setup automation that writes config keys), [quickstart.md](quickstart.md) (general setup and `late-podman` usage), and [architecture.md](architecture.md) (the broader runtime).
+> **Companion references:** [config-reference.md](config-reference.md) (the exhaustive `config.json` schema, precedence, and strict parsing), [jev-compaction.md](jev-compaction.md) (the compaction setup automation and the live `/compaction` editor, both of which write config keys), [quickstart.md](quickstart.md) (general setup and `late-podman` usage), and [architecture.md](architecture.md) (the broader runtime).
 
 ## Contents
 
@@ -10,7 +10,7 @@ One question, three parts: **which config file is in force right now, can a writ
   - [The precedence chain](#the-precedence-chain)
   - [The words `late` uses for them](#the-words-late-uses-for-them)
 - [Durability: will a write survive?](#durability-will-a-write-survive)
-  - [What each state means for `sync`, `edit`, and `-compaction-setup-apply`](#what-each-state-means-for-sync-edit-and--compaction-setup-apply)
+  - [What each state means for `sync`, `edit`, `-compaction-setup-apply`, and `/compaction`](#what-each-state-means-for-sync-edit--compaction-setup-apply-and-compaction)
 - [Scope: writing one layer does not change the other](#scope-writing-one-layer-does-not-change-the-other)
 - [The verbs](#the-verbs)
   - [`late config where` — which file, and where to edit](#late-config-where--which-file-and-where-to-edit)
@@ -22,6 +22,7 @@ One question, three parts: **which config file is in force right now, can a writ
   - [`late config edit` — open the file you can actually persist](#late-config-edit--open-the-file-you-can-actually-persist)
   - [`late config` with no verb — the interactive menu](#late-config-with-no-verb--the-interactive-menu)
   - [`/config` in the TUI](#config-in-the-tui)
+  - [`/compaction` in the TUI — the write route that also applies](#compaction-in-the-tui--the-write-route-that-also-applies)
 - [Two footguns](#two-footguns)
   - [Unknown top-level keys are dropped when anything saves](#unknown-top-level-keys-are-dropped-when-anything-saves)
   - [`late config` never creates a config file](#late-config-never-creates-a-config-file)
@@ -71,13 +72,13 @@ The winner is bind-mounted or copied into the container **as `/root/.config/late
 
 `read-only` is the *safe* failure; `container-copy` is the dangerous one, so the container marker is checked before the writability probe. Container-ness is decided on container evidence (`/.dockerenv`, `/run/.containerenv`, or a forwarded `LATE_PODMAN_WORKSPACE`), never on durability — telling a user with a permission problem that they are "in a container" sends them hunting for one that does not exist.
 
-### What each state means for `sync`, `edit`, and `-compaction-setup-apply`
+### What each state means for `sync`, `edit`, `-compaction-setup-apply`, and `/compaction`
 
-| State | `late config sync --apply` | `late config edit` | `late -compaction-setup-apply` |
-| --- | --- | --- | --- |
-| `durable` | writes the destination, backing it up to `<destination>.bak` | opens the loaded file | writes the plan, backing the file up to `<file>.bak` |
-| `read-only` | **refused for the `user` layer** (exit 1, nothing written); `--to project` still works when the workspace is writable | opens the workspace project file when one is writable; when **nothing** is durable it warns before handing over the editor | **refused for the `user` layer** (exit 1) — the plan is printed, no file, no directory, no backup |
-| `container-copy` | **refused for the `user` layer**; the `project` layer (the workspace file) is durable in the same run and is offered instead | opens the **workspace project file**, never the throwaway copy | **refused for the `user` layer**; `-compaction-setup-project-config` targets the workspace file, which does persist |
+| State | `late config sync --apply` | `late config edit` | `late -compaction-setup-apply` | `/compaction` (press `y`) |
+| --- | --- | --- | --- | --- |
+| `durable` | writes the destination, backing it up to `<destination>.bak` | opens the loaded file | writes the plan, backing the file up to `<file>.bak` | writes the layer its `write to` row names, backing that file up to `<file>.bak` |
+| `read-only` | **refused for the `user` layer** (exit 1, nothing written); `--to project` still works when the workspace is writable | opens the workspace project file when one is writable; when **nothing** is durable it warns before handing over the editor | **refused for the `user` layer** (exit 1) — the plan is printed, no file, no directory, no backup | **refused for the `user` layer** (nothing written, no directory, no backup), and the refusal names the row as the fix — *"switch the `write to` row to the project layer"* — rather than a command to go run elsewhere, because the screen can move it |
+| `container-copy` | **refused for the `user` layer**; the `project` layer (the workspace file) is durable in the same run and is offered instead | opens the **workspace project file**, never the throwaway copy | **refused for the `user` layer**; `-compaction-setup-project-config` targets the workspace file, which does persist | **refused for the `user` layer**; with a writable workspace the row opens on `project` already, because `EditThis()` says the loaded path is a copy |
 
 Durability is a property of the **destination**, not of the run: inside a throwaway container the loaded path evaporates on exit while `<workspace>/.late/podman-config.json` in the very same run is perfectly durable. That is why "write the workspace layer from in here" is a real fix and not a consolation prize.
 
@@ -103,7 +104,7 @@ late config sync --from user --to project          # preview only
 late config sync --from user --to project --apply  # writes <workspace>/.late/podman-config.json
 ```
 
-The same scope sentence is printed by `late config sync --apply`, the interactive menu, and `late -compaction-setup-apply` — three surfaces, one builder, so none of them can describe the reach of a write better than the others.
+The same scope sentence is printed by `late config sync --apply`, the interactive menu, `late -compaction-setup-apply`, and the TUI's `/compaction` save — four surfaces, one builder, so none of them can describe the reach of a write better than the others.
 
 ---
 
@@ -256,13 +257,31 @@ Inside a session, `/config` renders the same facts — loaded path, in-force lay
 
 Anything it could not know without reading a file on the render path is shown as `not probed`, and points at the verb that does read it (`late config show [key]`).
 
+### `/compaction` in the TUI — the write route that also applies
+
+`/compaction` joins `late config edit`, `late config sync --apply`, and `late -compaction-setup-apply` as a route that rewrites `config.json`, and it is the only one of the four that edits the **running** process as well as the file (the keys, the rows, and what each row is worth are in [jev-compaction.md](jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)). The other three write a file for the next start; `/compaction` applies first and then, on `y` only, writes. `a` applies and writes nothing.
+
+It shares their write contract rather than restating it, because all four go through the same helpers:
+
+- **Whole-document rewrite.** `SaveConfigTo` marshals the `Config` struct and replaces the file; it does not edit it in place.
+- **Atomic, and `0600`.** A temp file is created with mode `0600`, written, `fsync`'ed, and renamed over the destination — the bytes are never half-there.
+- **A `config.json.bak` is taken first.** The backup is made before any byte of the rewrite lands, and a backup that cannot be made **aborts the save**: a write that could not protect the previous file does not get to replace it. A fresh install has no previous file, so it prints no backup line rather than an empty backup.
+- **Durability is asked of the destination.** A `read-only` mount and a `container-copy` are both refused with `notDurableRefusal`'s own sentence — the one `sync` prints — because a write that succeeds and is discarded on exit is the failure no later run can warn you about.
+- **A Degraded config is refused.** If `late` could not use the file on disk and is holding its own defaults, saving would clobber a hand-edited `config.json` with defaults, so it refuses and says to fix or remove the offending file.
+- **Unknown top-level keys are dropped, and that is said out loud.** A whole-document rewrite drops every key `late` does not declare (see the footgun below); the save measures them *before* the rename — the rename is what deletes the evidence — and prints `warning: saving drops keys late does not know: …`, or the `unknown-key check was unavailable` line when the probe could not run, never an empty list.
+- **After a successful write** the scope footer and, for the project layer, the `git: NOT ignored …` verdict appear, in the same words `sync` uses.
+
+The route writes the layer its **`write to`** row names — `user` (the loaded `config.json`) or `project` (`<workspace>/.late/podman-config.json`) — **and refuses, with the reason, when that layer cannot persist**. Inside a `late-podman` run the row opens on `project` whenever the workspace can hold one, because `EditThis()` says the loaded path is a copy; moving it back to `user` is allowed and answers with the refusal above, not with a green write that `--rm` deletes. Nothing is touched on a refusal: no file, no parent directory, no backup — and, since the apply half has already run, the refusal itself says the values are live for this session only.
+
+Unlike every `late config` verb, this one *is* reached through normal startup, so it can create a `config.json` on a machine that had none (see [the second footgun](#late-config-never-creates-a-config-file)).
+
 ---
 
 ## Two footguns
 
 ### Unknown top-level keys are dropped when anything saves
 
-`config.json` is rewritten from the `Config` struct, not edited in place (`SaveConfig`/`SaveConfigTo`). Any top-level key the struct does not declare therefore **vanishes from your file the next time any caller saves** — a `/model` switch, `/infobar` toggle, `late config sync --apply`, or `late -compaction-setup-apply`. This is the same trap as pasting the calibrator's `"keep_threshold"` / `"thresholds"` straight into `config.json` instead of renaming them to `"compaction-threshold"` / `"compaction-thresholds"` (Step 5, rule 1 in [jev-compaction.md](jev-compaction.md#step-5-calibrate-empirical-thresholds)).
+`config.json` is rewritten from the `Config` struct, not edited in place (`SaveConfig`/`SaveConfigTo`). Any top-level key the struct does not declare therefore **vanishes from your file the next time any caller saves** — a `/model` switch, `/infobar` toggle, `late config sync --apply`, `late -compaction-setup-apply`, or `/compaction`'s `y`. This is the same trap as pasting the calibrator's `"keep_threshold"` / `"thresholds"` straight into `config.json` instead of renaming them to `"compaction-threshold"` / `"compaction-thresholds"` (Step 5, rule 1 in [jev-compaction.md](jev-compaction.md#step-5-calibrate-empirical-thresholds)).
 
 See them *before* that happens:
 
@@ -271,10 +290,10 @@ late config layers          # unknown keys: my-custom-key (saving config.json dr
 late config layers --json   # "unknown_keys": ["my-custom-key"] — [] when there are none
 ```
 
-and every writer warns too: `sync` prints `warning: saving drops keys late does not know: …` in the dry run (so `--apply` is never your first notice), and `-compaction-assess` prints the same fact as an advisory. The fix is to rename the key to a declared one ([config-reference.md](config-reference.md) lists every accepted key) or keep it out of `config.json`. When the probe cannot run — a file that will not parse, or no destination file read at all — the tools say *"unknown keys: unavailable"* rather than reporting an empty list, because a config that cannot be read is exactly the file most likely to be holding a doomed key.
+and every writer warns too: `sync` prints `warning: saving drops keys late does not know: …` in the dry run (so `--apply` is never your first notice), `-compaction-assess` prints the same fact as an advisory, and `/compaction` measures the doomed keys and prints the same line as an advisory **before** its rename — because the rename is what deletes the evidence, and a probe run afterwards could only ever answer "nothing was dropped". The fix is to rename the key to a declared one ([config-reference.md](config-reference.md) lists every accepted key) or keep it out of `config.json`. When the probe cannot run — a file that will not parse, or no destination file read at all — the tools say *"unknown keys: unavailable"* rather than reporting an empty list, because a config that cannot be read is exactly the file most likely to be holding a doomed key.
 
 ### `late config` never creates a config file
 
 Deliberately. The obvious implementation — "just call `LoadConfig` and report what it loaded" — **creates a default `config.json` when the file is missing**. An inspector that "only wanted to know" would then materialise the very file it is reporting on, and `late config path` could not work on a machine that has no config yet. So none of the verbs load the config: they read files by hand and use the nil-safe resolvers, and the only filesystem write `late config` ever performs is a real `sync --apply` / compaction-plan write, after its refusal checks.
 
-The consequence worth knowing: an ordinary `late` session, and any flag that starts the normal startup path, **does** create that default file, because the config is loaded early in startup — see the container gotchas in [jev-compaction.md](jev-compaction.md#operational-diagnostics-and-common-gotchas). Use `late config` when you want the answer without the side effect.
+The consequence worth knowing: an ordinary `late` session, and any flag that starts the normal startup path, **does** create that default file, because the config is loaded early in startup — see the container gotchas in [jev-compaction.md](jev-compaction.md#operational-diagnostics-and-common-gotchas). Use `late config` when you want the answer without the side effect. `/compaction` is on that ordinary path, and it is a writer rather than an inspector: on a machine with no `config.json`, its `y` creates the file, holding the resolved values the screen was showing ([jev-compaction.md](jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)). The verbs above stay the only route that answers "which file?" and leaves nothing behind.

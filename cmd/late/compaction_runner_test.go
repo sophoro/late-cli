@@ -11,6 +11,7 @@ import (
 
 	"late/internal/client"
 	"late/internal/compaction"
+	appconfig "late/internal/config"
 	"late/internal/executor"
 	"late/internal/session"
 	"late/internal/tui"
@@ -51,6 +52,41 @@ func compactionTestSession(t *testing.T, path string) *session.Session {
 			ToolCalls: []client.ToolCall{{Index: 0, ID: "call_1", Type: "function", Function: client.FunctionCall{Name: "Bash", Arguments: `{"cmd":"make build"}`}}},
 		},
 	}, "system prompt", false)
+}
+
+// newTestLive builds the liveCompaction holder a test controls outright: it
+// writes the applied state straight into a holder VALUE through set (same
+// package, so the unexported method is fine) and never through
+// newLiveCompaction — that constructor re-resolves every knob from an
+// *appconfig.Config, so a test that called it would be pinning the resolvers
+// instead of the mode/threshold/gate the fixture named.
+//
+// mode is the ONLY carrier of the `shadow bool` these call sites used to pass:
+// snapshot() derives shadow as `mode != appconfig.CompactionModeEnabled`, so
+// CompactionModeShadow reproduces shadow=true and CompactionModeEnabled
+// reproduces shadow=false — precisely the old value, with no room for a case to
+// flip shadow behind its own back.
+//
+// A nil gate stores the ZERO compaction.GateConfig rather than
+// compaction.DefaultGateConfig(), because that is what the old nil produced
+// downstream: CompactContext normalizes a gate whose KeepThreshold is unset to
+// the walk's own threshold (internal/session/compact.go:409), so GateFloorFor
+// answers that threshold for every kind exactly as the nil branch at :674 does,
+// and MaxElideFraction 0 leaves the :679 tripwire branch closed exactly as nil
+// left it. DefaultGateConfig() would instead arm a 0.7-fraction tripwire and
+// per-kind protected floors no nil-gate case ever had.
+//
+// retrieval is false for the same reason: it selects the record-store read side
+// (live.retrievalEnabled), which none of these call sites ever passed, and no
+// history walk reads it.
+func newTestLive(mode string, threshold float64, gate *compaction.GateConfig) *liveCompaction {
+	l := &liveCompaction{}
+	var g compaction.GateConfig
+	if gate != nil {
+		g = *gate
+	}
+	l.set(mode, threshold, g, false)
+	return l
 }
 
 // TestHistoryCompactionRunnerPersistsMutatingRun: an enabled-mode run
@@ -316,9 +352,7 @@ func TestExecutorContextCompactorTargetsSubagentSession(t *testing.T) {
 		rootSess,
 		fakeHistoryScorer{score: 0},
 		store,
-		false,
-		compaction.DefaultRelocationThreshold,
-		nil,
+		newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 		nil,
 		0,
 		nil,
@@ -379,10 +413,8 @@ func TestExecutorContextCompactorEmergencyBypassesTripwire(t *testing.T) {
 		sessNormal,
 		fakeHistoryScorer{score: 0},
 		compaction.NewStore(),
-		false,
-		compaction.DefaultRelocationThreshold,
+		newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, &gate),
 		nil,
-		&gate,
 		0,
 		nil,
 		func(mut func(*tui.CompactionFacts)) { mut(&factsNormal) },
@@ -411,10 +443,8 @@ func TestExecutorContextCompactorEmergencyBypassesTripwire(t *testing.T) {
 		sessEmergency,
 		fakeHistoryScorer{score: 0},
 		compaction.NewStore(),
-		false,
-		compaction.DefaultRelocationThreshold,
+		newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, &gate),
 		nil,
-		&gate,
 		0,
 		nil,
 		func(mut func(*tui.CompactionFacts)) { mut(&factsEmergency) },
@@ -454,9 +484,7 @@ func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *te
 		sess,
 		fakeHistoryScorer{score: 0.9},
 		store,
-		false,
-		compaction.DefaultRelocationThreshold,
-		nil,
+		newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 		nil,
 		0,
 		func(callID string) bool { return callID == "call_1" },
@@ -483,9 +511,7 @@ func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *te
 		sess,
 		fakeHistoryScorer{score: 0.0},
 		store,
-		false,
-		compaction.DefaultRelocationThreshold,
-		nil,
+		newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 		nil,
 		0,
 		nil,
@@ -526,9 +552,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			sessNonEm,
 			fakeHistoryScorer{score: 0},
 			compaction.NewStore(),
-			false,
-			compaction.DefaultRelocationThreshold,
-			nil,
+			newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 			nil,
 			0,
 			nil,
@@ -552,9 +576,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			sessEm,
 			fakeHistoryScorer{score: 0},
 			store,
-			false,
-			compaction.DefaultRelocationThreshold,
-			nil,
+			newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 			nil,
 			0,
 			nil,
@@ -596,9 +618,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			sessFail,
 			failingHistoryScorer{},
 			store,
-			false,
-			compaction.DefaultRelocationThreshold,
-			nil,
+			newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 			nil,
 			0,
 			nil,
@@ -627,9 +647,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			sessNil,
 			nil,
 			store,
-			false,
-			compaction.DefaultRelocationThreshold,
-			nil,
+			newTestLive(appconfig.CompactionModeEnabled, compaction.DefaultRelocationThreshold, nil),
 			nil,
 			0,
 			nil,
@@ -646,4 +664,81 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			t.Errorf("expected positive TokensSaved (never negative), rep=%+v facts=%+v", rep, facts)
 		}
 	})
+}
+
+// TestHistoryRunnerReadsTheHolderNotItsBirth pins what liveCompaction exists
+// for: newHistoryCompactionRunner captures the HOLDER, never the knob values,
+// so an edit applied after the runner was built reaches the runner's NEXT
+// invocation — no restart, no rebuild, and the same goes for every subagent
+// sharing the process-global executor guard.
+//
+// One holder, one runner, one session and one fake scorer (every segment scores
+// 0.3) serve both runs; only live.set separates them, and BOTH values it changes
+// are required for the second run's outcome, so a runner that had frozen its
+// knobs at birth cannot produce it whichever knob it froze:
+//
+//   - threshold 0.2 -> 0.5 lifts the elide floor above the 0.3 score, which is
+//     what makes the segment elidable at all (at the birth floor it is kept, so
+//     the gate is never even reached);
+//   - gate MaxElideFraction 0.5 -> 1.0 stops that whole-message elision from
+//     tripping the fraction (the birth gate would veto it, count a tripwire and
+//     leave the history byte-identical).
+//
+// Both gates therefore leave KeepThreshold UNSET on purpose: that is the one
+// configuration in which the floor comes from the walk's own threshold —
+// internal/session/compact.go:409 substitutes it for an unset/out-of-range
+// KeepThreshold — so the floor under test really is the holder's threshold and
+// not a number the test baked into the gate. (Production sets KeepThreshold to
+// the same resolved threshold through compactionGateFrom, so the two agree
+// there; here they must not, or the threshold knob would be unobservable.)
+//
+// recencyWindow 1 is load-bearing for the experiment too, not decoration: the
+// first run is a mutating run that saves nothing, and a mutating run still
+// advances the high-water mark to the end of history minus the window. Without
+// it the second run would find message 1 frozen and could report a vacuous zero.
+func TestHistoryRunnerReadsTheHolderNotItsBirth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live-holder.json")
+	sess := compactionTestSession(t, path)
+	original := sess.History[1].Content.Text
+	store := compaction.NewStore()
+
+	live := newTestLive(appconfig.CompactionModeEnabled, 0.2, &compaction.GateConfig{MaxElideFraction: 0.5})
+	runner := newHistoryCompactionRunner(sess, fakeHistoryScorer{score: 0.3}, store, live, nil, 1, nil)
+
+	first, err := runner(context.Background())
+	if err != nil {
+		t.Fatalf("runner() at the birth knobs error = %v", err)
+	}
+	if first.SegmentsElided != 0 || first.TokensSaved != 0 {
+		t.Fatalf("a 0.3 score must be kept at the birth floor 0.2, report = %+v", first)
+	}
+	if first.Tripwires != 0 {
+		t.Errorf("nothing was elidable, so the armed 0.5 fraction must not trip, report = %+v", first)
+	}
+	if sess.History[1].Content.Text != original {
+		t.Fatal("the kept message must stay byte-identical")
+	}
+	if store.Len() != 0 {
+		t.Fatalf("a run that elides nothing must store nothing, store.Len() = %d", store.Len())
+	}
+
+	// The live edit — the thing that used to require a restart.
+	live.set(appconfig.CompactionModeEnabled, 0.5, compaction.GateConfig{MaxElideFraction: 1.0}, false)
+
+	second, err := runner(context.Background())
+	if err != nil {
+		t.Fatalf("runner() after the live edit error = %v", err)
+	}
+	if second.SegmentsElided == 0 || second.TokensSaved <= 0 {
+		t.Fatalf("the new floor 0.5 must elide the 0.3 segment, report = %+v", second)
+	}
+	if second.Tripwires != 0 {
+		t.Errorf("the new fraction 1.0 must not trip where the birth 0.5 would have, report = %+v", second)
+	}
+	if !strings.Contains(sess.History[1].Content.Text, "[[elided") {
+		t.Fatal("the second run must rewrite history with the pointer the new floor authorised")
+	}
+	if store.Len() == 0 {
+		t.Error("the elided original must be retrievable from the store the runner was built with")
+	}
 }
