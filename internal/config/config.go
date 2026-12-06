@@ -140,6 +140,15 @@ const DefaultCompactionMode = CompactionModeShadow
 // jev-autocompact-percent (or sets an invalid value).
 const DefaultJevAutocompactPercent = 99
 
+// DefaultCompactionHandoffPercent is the context-usage percentage at which the
+// executor triggers pre-flight compaction and, if a subagent still cannot fit
+// below it, runs a single no-tools handoff summarization turn before exiting.
+const (
+	DefaultCompactionHandoffPercent = 80
+	MinCompactionHandoffPercent     = 50
+	MaxCompactionHandoffPercent     = 90
+)
+
 // DefaultCompactionMaxElidePercent is the elide-fraction tripwire: when the
 // compaction scorer wants to elide more than this percentage of a tool
 // output's tokens, it is distrusted and nothing is elided (reference:
@@ -282,6 +291,12 @@ type Config struct {
 	// DefaultJevAutocompactPercent; values outside 1-100 are invalid and
 	// resolve back to the default with a warning (see ResolveAutocompact).
 	JevAutocompactPercent int `json:"jev-autocompact-percent,omitempty"`
+
+	// CompactionHandoffPercent is the context-usage percentage (50..90, default 80)
+	// at which the executor triggers pre-flight compaction and, if a subagent
+	// still cannot fit below it, runs a no-tools handoff summarization turn and
+	// exits cleanly. 0 (unset) means DefaultCompactionHandoffPercent.
+	CompactionHandoffPercent int `json:"compaction-handoff-percent,omitempty"`
 
 	// CompactionMaxElidePercent is the compaction gate's elide-fraction
 	// tripwire as a percentage: when the scorer wants to elide more than
@@ -795,6 +810,23 @@ func ResolveAutocompact(cfg *Config) (enabled bool, percent int, warning string)
 			cfg.JevAutocompactPercent, DefaultJevAutocompactPercent)
 	}
 	return cfg.JevAutocompact, percent, warning
+}
+
+// ResolveCompactionHandoffPercent returns the effective pre-flight compaction
+// and subagent graceful-handoff percentage threshold. 0 (unset) means
+// DefaultCompactionHandoffPercent (80), values in 50..90 are honored as-is, and
+// anything else falls back to DefaultCompactionHandoffPercent with a warning.
+func ResolveCompactionHandoffPercent(cfg *Config) (int, string) {
+	if cfg == nil || cfg.CompactionHandoffPercent == 0 {
+		return DefaultCompactionHandoffPercent, ""
+	}
+	if cfg.CompactionHandoffPercent >= MinCompactionHandoffPercent &&
+		cfg.CompactionHandoffPercent <= MaxCompactionHandoffPercent {
+		return cfg.CompactionHandoffPercent, ""
+	}
+	return DefaultCompactionHandoffPercent,
+		fmt.Sprintf("compaction-handoff-percent %d is out of range (%d..%d); using default %d",
+			cfg.CompactionHandoffPercent, MinCompactionHandoffPercent, MaxCompactionHandoffPercent, DefaultCompactionHandoffPercent)
 }
 
 // ResolveCompactionScoreThreshold resolves the elision score threshold: the

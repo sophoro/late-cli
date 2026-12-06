@@ -3134,6 +3134,9 @@ func (m *Model) finishCompactionCommit(out CompactionEditOutcome) (Model, tea.Cm
 		m.CompactionApplies = out.Applies
 		m.JevAutocompact = out.Autocompact
 		m.JevAutocompactPercent = out.AutocompactPercent
+		if out.HandoffPercent > 0 {
+			m.CompactionHandoffPercent = out.HandoffPercent
+		}
 		// The (!live) markers compare the draft against what THIS process is
 		// applying, so a successful apply has to move the baseline or the row
 		// would keep accusing an edit that just took effect. The outcome names
@@ -3331,13 +3334,13 @@ func (m *Model) updateLayout() {
 			s.RenderedHistory = nil
 		}
 	}
-	// Reserve one extra footer row while the info bar is shown
+	// Reserve extra footer rows while the info bar + compaction bar are shown
 	// (mirrors the StatusBarHeight reservation above).
-	infoH := m.infoBarHeight()
+	footerExtraH := m.infoBarHeight() + m.compactionBarHeight()
 
-	vHeight := m.Height - (m.Input.Height() + 1) - StatusBarHeight - AppPadding - infoH
+	vHeight := m.Height - (m.Input.Height() + 1) - StatusBarHeight - AppPadding - footerExtraH
 	if m.Mode == ViewModelPicker {
-		vHeight = m.Height - 3 - StatusBarHeight - AppPadding - infoH
+		vHeight = m.Height - 3 - StatusBarHeight - AppPadding - footerExtraH
 	}
 
 	// Reserve space for autocomplete dropdown
@@ -3354,9 +3357,8 @@ func (m *Model) updateLayout() {
 
 	// Ensure file picker also respects the layout height to prevent pushing the status bar off-screen
 	// We subtract StatusBarHeight. If we have a 2-line picker status bar, we subtract 3.
-	// The info bar never renders while the picker is open, so infoBarHeight()
-	// contributes nothing in that mode.
-	fpHeight := m.Height - 3 - m.infoBarHeight()
+	// The info and compaction bars never render while the picker is open.
+	fpHeight := m.Height - 3 - m.infoBarHeight() - m.compactionBarHeight()
 	if fpHeight < 1 {
 		fpHeight = 1
 	}

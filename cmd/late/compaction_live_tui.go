@@ -70,6 +70,7 @@ const (
 	liveKeyProtectedRoles     = "compaction-protected-roles"
 	liveKeyRetrieval          = "compaction-retrieval"
 	liveKeyAutocompactPercent = "jev-autocompact-percent"
+	liveKeyHandoffPercent     = "compaction-handoff-percent"
 )
 
 // The refusal sentences this file can return. They are constants with slots —
@@ -243,6 +244,7 @@ func (l *liveCompaction) draft() tui.CompactionDraft {
 	// or guessing it here would break the one thing the row exists to say.
 	d.Backend = l.backend
 	d.Autocompact, d.AutocompactPercent, _ = appconfig.ResolveAutocompact(l.appConfig)
+	d.HandoffPercent = l.handoffPercentValue()
 	if l.appConfig != nil {
 		d.BaseConfig = l.appConfig.Clone()
 	}
@@ -347,6 +349,10 @@ func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.Compact
 	gate := compactionGateFrom(r)
 
 	l.set(r.mode, r.threshold, gate, r.retrieval)
+	if d.HandoffPercent >= appconfig.MinCompactionHandoffPercent &&
+		d.HandoffPercent <= appconfig.MaxCompactionHandoffPercent {
+		l.setHandoffPercent(d.HandoffPercent)
+	}
 	// Storing the carrier is what makes draft() show what was just applied
 	// rather than what startup resolved.
 	l.setKnobs(r)
@@ -430,6 +436,7 @@ func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.Compact
 		Applies:            r.mode == appconfig.CompactionModeEnabled,
 		Autocompact:        d.Autocompact,
 		AutocompactPercent: d.AutocompactPercent,
+		HandoffPercent:     l.handoffPercentValue(),
 	}
 	if storeDegraded {
 		// Set on the way out of the lazy store-open above, so EVERY return from
@@ -701,6 +708,7 @@ func applyDraftToConfig(cfg *appconfig.Config, d tui.CompactionDraft) {
 	cfg.CompactionRetrieval = d.Retrieval
 	cfg.JevAutocompact = d.Autocompact
 	cfg.JevAutocompactPercent = d.AutocompactPercent
+	cfg.CompactionHandoffPercent = d.HandoffPercent
 }
 
 // pipelineRowDiffs returns the pipeline-dependent keys of the draft that differ
@@ -817,6 +825,9 @@ func draftedConfigDiffKeys(staged, live *appconfig.Config) []string {
 	}
 	if staged.JevAutocompactPercent != live.JevAutocompactPercent {
 		keys = append(keys, liveKeyAutocompactPercent)
+	}
+	if staged.CompactionHandoffPercent != live.CompactionHandoffPercent {
+		keys = append(keys, liveKeyHandoffPercent)
 	}
 	return keys
 }

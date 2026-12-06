@@ -133,6 +133,11 @@ type CompactionDraft struct {
 	Autocompact        bool
 	AutocompactPercent int
 
+	// HandoffPercent is compaction-handoff-percent: the context-usage level
+	// (50..90, default 80) at which pre-flight compaction runs and subagents
+	// initiate a clean no-tools summarization handoff if they cannot shrink below it.
+	HandoffPercent int
+
 	// AppliedMode and AppliedThreshold are what THIS process is applying right
 	// now, read from the live holder when the editor opened. The mode and
 	// threshold rows print "(!live)" when the draft differs from them: the
@@ -243,6 +248,10 @@ type CompactionEditOutcome struct {
 	// they live on the Model, which main no longer holds a pointer into.
 	Autocompact        bool
 	AutocompactPercent int
+
+	// HandoffPercent is the post-commit value of compaction-handoff-percent
+	// (50..90), kept on Model so the footer reflects live changes immediately.
+	HandoffPercent int
 
 	// CommitLive is the live-Config mutation commit() would have performed,
 	// DEFERRED so it runs on the Update goroutine: the drafted values written
@@ -410,7 +419,7 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 		return nil
 	}
 
-	rows := make([]compactionEditRow, 0, 16)
+	rows := make([]compactionEditRow, 0, 17)
 
 	// 1. compaction-mode — the switch everything else hangs off. (!live) here
 	// is the commonest case of all: a -compaction-mode flag, or startup's
@@ -589,6 +598,16 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 				d.AutocompactPercent = stepCompactionPercent(d.AutocompactPercent, dir)
 			},
 		},
+		compactionEditRow{
+			key:   "compaction-handoff-percent",
+			label: "handoff at",
+			kind:  editPercent,
+			value: compactionPercentValue(d.HandoffPercent),
+			scope: compactionScopeLive,
+			step: func(d *CompactionDraft, dir int) {
+				d.HandoffPercent = stepCompactionHandoffPercent(d.HandoffPercent, dir)
+			},
+		},
 	)
 
 	// 14. The write destination. No key — it edits no setting — and the only
@@ -640,9 +659,11 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 // convention, scores in (0,1]) and a step that disagreed with them could produce
 // a draft no resolver would accept.
 const (
-	compactionPercentMin  = 1
-	compactionPercentMax  = 100
-	compactionPercentStep = 5
+	compactionPercentMin        = 1
+	compactionPercentMax        = 100
+	compactionPercentStep       = 5
+	compactionHandoffPercentMin = appconfig.MinCompactionHandoffPercent
+	compactionHandoffPercentMax = appconfig.MaxCompactionHandoffPercent
 	// compactionRatioStep is deliberately coarse: the row is a thumb, and 0.01
 	// across (0,1] is 100 presses at most. Exact values are typed.
 	compactionRatioStep = 0.01
@@ -674,8 +695,9 @@ const (
 // value" would send the user back to the docs, and the whole point of the
 // validator is that it is the doc.
 const (
-	compactionRatioRange   = "a score in (0,1], e.g. 0.35 or 35%"
-	compactionPercentRange = "an integer percentage from 1 to 100"
+	compactionRatioRange          = "a score in (0,1], e.g. 0.35 or 35%"
+	compactionPercentRange        = "an integer percentage from 1 to 100"
+	compactionHandoffPercentRange = "an integer percentage from 50 to 90"
 )
 
 // compactionModeOptions is the compaction-mode vocabulary, in the order the
@@ -745,6 +767,29 @@ func stepCompactionPercent(value, dir int) int {
 	}
 	if value > compactionPercentMax {
 		value = compactionPercentMax
+	}
+	return value
+}
+
+// stepCompactionHandoffPercent moves compaction-handoff-percent by 5 and
+// clamps within [50, 90].
+func stepCompactionHandoffPercent(value, dir int) int {
+	if value < compactionHandoffPercentMin || value > compactionHandoffPercentMax {
+		if dir < 0 {
+			return compactionHandoffPercentMax
+		}
+		return compactionHandoffPercentMin
+	}
+	if dir < 0 {
+		value -= compactionPercentStep
+	} else {
+		value += compactionPercentStep
+	}
+	if value < compactionHandoffPercentMin {
+		value = compactionHandoffPercentMin
+	}
+	if value > compactionHandoffPercentMax {
+		value = compactionHandoffPercentMax
 	}
 	return value
 }
@@ -1120,6 +1165,21 @@ func parseCompactionPercent(raw string) (int, error) {
 	return value, nil
 }
 
+// parseCompactionHandoffPercent parses a typed percentage for
+// compaction-handoff-percent (50..90), rejecting out-of-range inputs.
+func parseCompactionHandoffPercent(raw string) (int, error) {
+	text := strings.TrimSpace(raw)
+	text = strings.TrimSpace(strings.TrimSuffix(text, "%"))
+	value, err := strconv.Atoi(text)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not an integer: compaction-handoff-percent takes %s", raw, compactionHandoffPercentRange)
+	}
+	if value < compactionHandoffPercentMin || value > compactionHandoffPercentMax {
+		return 0, fmt.Errorf("%q is outside 50..90: compaction-handoff-percent takes %s", raw, compactionHandoffPercentRange)
+	}
+	return value, nil
+}
+
 // parseCompactionMode validates a typed compaction-mode against the config
 // package's own vocabulary (appconfig.IsValidCompactionMode) rather than a
 // private list, so the editor cannot accept a mode the loader would warn about
@@ -1252,7 +1312,8 @@ func compactionDraftDirty(d, applied CompactionDraft) bool {
 	if d.MaxElidePercent != applied.MaxElidePercent ||
 		d.ProtectedFloor != applied.ProtectedFloor ||
 		d.InjectionPercent != applied.InjectionPercent ||
-		d.AutocompactPercent != applied.AutocompactPercent {
+		d.AutocompactPercent != applied.AutocompactPercent ||
+		d.HandoffPercent != applied.HandoffPercent {
 		return true
 	}
 	if d.Profile != applied.Profile ||
@@ -1385,6 +1446,14 @@ func compactionEditEntryTarget(d *CompactionDraft, row compactionEditRow, sub, r
 		}
 
 	case editPercent:
+		if row.key == "compaction-handoff-percent" {
+			value, err := parseCompactionHandoffPercent(raw)
+			if err != nil {
+				return err
+			}
+			d.HandoffPercent = value
+			return nil
+		}
 		value, err := parseCompactionPercent(raw)
 		if err != nil {
 			return err
@@ -1548,6 +1617,9 @@ func compactionDraftChanges(d, applied CompactionDraft) []string {
 	}
 	if d.AutocompactPercent != applied.AutocompactPercent {
 		change("jev-autocompact-percent", compactionPercentValue(applied.AutocompactPercent), compactionPercentValue(d.AutocompactPercent))
+	}
+	if d.HandoffPercent != applied.HandoffPercent {
+		change("compaction-handoff-percent", compactionPercentValue(applied.HandoffPercent), compactionPercentValue(d.HandoffPercent))
 	}
 	return lines
 }

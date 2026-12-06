@@ -1258,7 +1258,14 @@ func main() {
 	// this closure with one wrapping the history runner (mutating mode
 	// only), and recovery starts working with no executor change.
 	// Process-wide like every executor hook (root + subagents share it).
-	executor.SetContextCompactor(func(ctx context.Context, _ executor.ContextCompactionRequest) (executor.CompactionReport, error) {
+	executor.SetContextCompactor(func(ctx context.Context, req executor.ContextCompactionRequest) (executor.CompactionReport, error) {
+		if req.TruncateTailToTokens > 0 && req.Session != nil {
+			rep, err := req.Session.TruncateOversizedToolResults(nil, req.TruncateTailToTokens)
+			return executor.CompactionReport{
+				TokensSaved:       rep.TokensSaved,
+				MessagesCompacted: rep.MessagesEvicted,
+			}, err
+		}
 		return executor.CompactionReport{}, executor.ErrCompactionUnavailable
 	})
 
@@ -1383,6 +1390,10 @@ func main() {
 	// (tui.applyCommit), and that command cannot exist until the TUI can submit a
 	// message — which is after this assignment, and after tea.NewProgram below.
 	live.setPush(pushCompaction)
+	executor.SetHandoffPercentProvider(live.handoffPercentValue)
+	executor.SetSubagentHandoffHook(func(_ string) {
+		pushCompaction(func(f *tui.CompactionFacts) { f.Handoffs++ })
+	})
 
 	// History compaction for /jev-compact-context + the auto-trigger: the
 	// session's CompactContext shares the pipeline's scoring client and its
@@ -1829,6 +1840,11 @@ func main() {
 						LogitBias:    biasForSubagent,
 						AppVersion:   common.Version,
 					})
+					if cs, ok := setting.ContextSizeOverride(); ok && cs > 0 {
+						currentSubagentClient.SetContextSize(cs)
+					} else if appConfig.ContextSizeTokens > 0 {
+						currentSubagentClient.SetContextSize(appConfig.ContextSizeTokens)
+					}
 					currentSubagentClient.DiscoverBackend(ctx)
 				}
 			}
@@ -1869,6 +1885,10 @@ func main() {
 
 			if child.IsStopRequested() {
 				return fmt.Sprintf("The subagent task was explicitly cancelled by the user. Final output before cancellation:\n\n%s", res), nil
+			}
+			if bo, ok := child.(*orchestrator.BaseOrchestrator); ok && bo.Session().ContextHandedOff() {
+				return fmt.Sprintf("Subagent %s reached its context budget (%d%%) and handed off its progress cleanly before hitting the context limit. Spawn a fresh subagent if remaining work is needed.\n\n%s",
+					child.ID(), live.handoffPercentValue(), strings.TrimSpace(res)), nil
 			}
 
 			return fmt.Sprintf("The subagent successfully completed its task. Final result:\n\n%s", res), nil
@@ -2439,6 +2459,7 @@ type historyCompactionParams struct {
 	stripOldReasoning   bool
 	elideOldWriteArgs   bool
 	allowEmergencyEvict bool
+	targetPercent       int
 	economics           *compaction.CacheEconomics
 	contextUsagePercent int
 	trigger             string
@@ -2517,11 +2538,15 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 		if sess.Client() != nil {
 			ctxSize = sess.Client().ContextSize()
 		}
+		evictTargetPct := 70
+		if p.targetPercent > 0 && p.targetPercent < 100 {
+			evictTargetPct = p.targetPercent
+		}
 		if ctxSize > 0 {
-			if curTokens := sess.EstimatedTokens(); curTokens > ctxSize*90/100 {
+			if curTokens := sess.CalibratedEstimatedTokens(); curTokens > ctxSize*90/100 || (p.targetPercent > 0 && curTokens > ctxSize*p.targetPercent/100) {
 				needEvict = true
-				if curTokens-ctxSize*70/100 > targetFree {
-					targetFree = curTokens - ctxSize*70/100
+				if curTokens-ctxSize*evictTargetPct/100 > targetFree {
+					targetFree = curTokens - ctxSize*evictTargetPct/100
 				}
 			}
 		}
@@ -2547,8 +2572,8 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 				err = errors.Join(err, evErr)
 			}
 		}
-		if ctxSize > 0 && sess.EstimatedTokens() > ctxSize {
-			truncRep, truncErr := sess.TruncateOversizedToolResults(store, ctxSize*70/100)
+		if ctxSize > 0 && sess.CalibratedEstimatedTokens() > ctxSize*90/100 {
+			truncRep, truncErr := sess.TruncateOversizedToolResults(store, ctxSize*evictTargetPct/100)
 			if truncRep.ArchiveID != "" {
 				archiveID = truncRep.ArchiveID
 			}
@@ -2720,6 +2745,13 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 		if target == nil {
 			target = rootSess
 		}
+		if req.TruncateTailToTokens > 0 {
+			rep, err := target.TruncateOversizedToolResults(store, req.TruncateTailToTokens)
+			return executor.CompactionReport{
+				TokensSaved:       rep.TokensSaved,
+				MessagesCompacted: rep.MessagesEvicted,
+			}, err
+		}
 		s := live.snapshot()
 		params := historyCompactionParams{
 			shadow:              s.shadow,
@@ -2734,6 +2766,7 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 			stripOldReasoning:   true,
 			elideOldWriteArgs:   true,
 			allowEmergencyEvict: req.Emergency,
+			targetPercent:       req.TargetPercent,
 			trigger: func() string {
 				if req.Emergency {
 					return "emergency"

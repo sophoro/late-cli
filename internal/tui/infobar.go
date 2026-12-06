@@ -163,20 +163,6 @@ func (m *Model) infoBarView() string {
 	candidates := []candidate{{newInfoBarSegment(fullModel), 0}}
 	candidates = append(candidates, candidate{newInfoBarSegment(approval), 4})
 	candidates = append(candidates, candidate{newInfoBarSegment(todos), 2})
-	// Compaction detail: same tier as subagents (it explains the session's
-	// context, not its identity), and absent entirely when compaction is off
-	// or unwired rather than shown empty.
-	//
-	// It is inserted BEFORE the subagents candidate on purpose. The drop loop
-	// below takes the lowest `keep` and, on a tie, the FIRST candidate in the
-	// slice (strict `<`), so slice order is the tie-break: compaction must be
-	// the first thing to go at tier 3. A running or approval-waiting subagent
-	// is operational state the user may have to act on, while the compaction
-	// detail is static context about the session's history — the actionable
-	// segment has to outlive the explanatory one.
-	if compaction := m.compactionInfoText(); compaction != "" {
-		candidates = append(candidates, candidate{newInfoBarSegment(compaction), 3})
-	}
 	if subagents != "" {
 		candidates = append(candidates, candidate{newInfoBarSegment(subagents), 3})
 	}

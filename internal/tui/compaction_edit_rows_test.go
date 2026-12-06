@@ -39,6 +39,7 @@ func compactionFixtureDraft() CompactionDraft {
 		Retrieval:          false,
 		Autocompact:        true,
 		AutocompactPercent: 99,
+		HandoffPercent:     80,
 		AppliedMode:        appconfig.CompactionModeShadow,
 		AppliedThreshold:   0.35,
 		Backend:            "openai",
@@ -89,6 +90,7 @@ func TestCompactionEditRowTable(t *testing.T) {
 		{"compaction-retrieval", "retrieval", editBool, compactionScopeLive, true},
 		{"jev-autocompact", "auto-compact", editBool, compactionScopeLive, true},
 		{"jev-autocompact-percent", "auto-compact at", editPercent, compactionScopeLive, true},
+		{"compaction-handoff-percent", "handoff at", editPercent, compactionScopeLive, true},
 		{"", "write to", editEnum, compactionScopeSave, true},
 		{"compaction-backend", "scorer backend", editReadOnly, compactionScopeRestart, false},
 		{"compaction-threshold-percent", "context-usage level", editReadOnly, compactionScopeRestart, false},
@@ -165,7 +167,7 @@ func TestCompactionEditRowTable(t *testing.T) {
 		if keyless != 1 || saves != 1 {
 			t.Errorf("keyless rows = %d, save-scoped rows = %d, want 1 and 1", keyless, saves)
 		}
-		if got := rowDisplayName(rows[13]); got != "write to" {
+		if got := rowDisplayName(rows[14]); got != "write to" {
 			t.Errorf("rowDisplayName of the keyless row = %q, want its label as the fallback", got)
 		}
 	})
@@ -198,6 +200,7 @@ func TestCompactionEditValueCells(t *testing.T) {
 		{"compaction-retrieval", "false"},
 		{"jev-autocompact", "true"},
 		{"jev-autocompact-percent", "99%"},
+		{"compaction-handoff-percent", "80%"},
 		{"", "user"},
 		{"compaction-backend", "openai"},
 		{"compaction-threshold-percent", "unchanged"},
@@ -308,6 +311,29 @@ func TestCompactionEditPercentStepper(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("compaction-handoff-percent clamps to 50..90", func(t *testing.T) {
+		d := CompactionDraft{HandoffPercent: 80}
+		row := compactionRowFor(t, &d, "compaction-handoff-percent")
+		row.step(&d, 1)
+		if d.HandoffPercent != 85 {
+			t.Fatalf("right from 80 = %d, want 85", d.HandoffPercent)
+		}
+		row.step(&d, 1)
+		if d.HandoffPercent != 90 {
+			t.Fatalf("right from 85 = %d, want 90", d.HandoffPercent)
+		}
+		row.step(&d, 1)
+		if d.HandoffPercent != 90 {
+			t.Fatalf("right from 90 = %d, want 90 clamp", d.HandoffPercent)
+		}
+		for i := 0; i < 20; i++ {
+			row.step(&d, -1)
+		}
+		if d.HandoffPercent != 50 {
+			t.Fatalf("left presses clamped at %d, want 50", d.HandoffPercent)
+		}
+	})
 }
 
 // percentField / setPercentField read and write the draft field one percentage
@@ -843,6 +869,30 @@ func TestCompactionEditParsers(t *testing.T) {
 		}
 	})
 
+	t.Run("parseCompactionHandoffPercent", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want int
+		}{
+			{"50", 50},
+			{"80%", 80},
+			{"90", 90},
+		} {
+			got, err := parseCompactionHandoffPercent(tc.raw)
+			if err != nil || got != tc.want {
+				t.Errorf("parseCompactionHandoffPercent(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+			}
+		}
+		for _, raw := range []string{"0", "49", "91", "-5", "abc", ""} {
+			got, err := parseCompactionHandoffPercent(raw)
+			if err == nil {
+				t.Errorf("parseCompactionHandoffPercent(%q) = %d with no error", raw, got)
+			} else if !strings.Contains(err.Error(), "50 to 90") {
+				t.Errorf("parseCompactionHandoffPercent(%q) error %q must name the accepted range", raw, err)
+			}
+		}
+	})
+
 	t.Run("parseCompactionOverride", func(t *testing.T) {
 		for _, tc := range []struct {
 			key   string
@@ -1008,6 +1058,7 @@ func TestCompactionDraftDirty(t *testing.T) {
 		{"protected floor", func(d *CompactionDraft) { d.ProtectedFloor = 31 }},
 		{"injection percent", func(d *CompactionDraft) { d.InjectionPercent = 81 }},
 		{"autocompact percent", func(d *CompactionDraft) { d.AutocompactPercent = 90 }},
+		{"handoff percent", func(d *CompactionDraft) { d.HandoffPercent = 75 }},
 		{"profile", func(d *CompactionDraft) { d.Profile = false }},
 		{"retrieval", func(d *CompactionDraft) { d.Retrieval = true }},
 		{"autocompact", func(d *CompactionDraft) { d.Autocompact = false }},

@@ -108,7 +108,8 @@ const liveSeedJSON = `{
   "compaction-quarantine-rejected": false,
   "compaction-protected-roles": ["change_site", "evidence"],
   "jev-autocompact": true,
-  "jev-autocompact-percent": 90
+  "jev-autocompact-percent": 90,
+  "compaction-handoff-percent": 80
 }`
 
 // --- A. holder semantics ----------------------------------------------------
@@ -1192,6 +1193,7 @@ func TestCommitOnAFirstInstallWritesTheResolvedDefaults(t *testing.T) {
 		"compaction-max-elide-percent":           float64(appconfig.DefaultCompactionMaxElidePercent),
 		"compaction-injection-threshold-percent": float64(appconfig.DefaultCompactionInjectionThresholdPercent),
 		"jev-autocompact-percent":                float64(appconfig.DefaultJevAutocompactPercent),
+		"compaction-handoff-percent":             float64(appconfig.DefaultCompactionHandoffPercent),
 	} {
 		if written[key] != want {
 			t.Errorf("the fresh file materialises %s = %v, want the resolver default %v", key, written[key], want)
@@ -2070,6 +2072,15 @@ func TestCommitSavesOnAnUnwiredHolderThatWasGivenEnvAndConfig(t *testing.T) {
 	// the successful save left behind.
 	if missing, added := pathDiff(afterSave, planTreePaths(t, f.root)); len(missing) != 0 || len(added) != 0 {
 		t.Errorf("the refused apply changed the tree: missing %v added %v", missing, added)
+	}
+
+	// compaction-handoff-percent is independent of the compaction scorer pipeline:
+	// editing and saving it succeeds even on an unwired ("off") holder.
+	d = l.draft()
+	d.HandoffPercent = 75
+	out = l.commit(d, false)
+	if out.Refused != "" || !out.Applied || out.HandoffPercent != 75 || l.handoffPercentValue() != 75 {
+		t.Fatalf("handoffPercent edit on unwired holder failed: out=%+v live=%d", out, l.handoffPercentValue())
 	}
 }
 

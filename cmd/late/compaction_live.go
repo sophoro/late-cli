@@ -92,11 +92,12 @@ type liveCompaction struct {
 	// compaction_live_tui.go keeps the honest account of what DOES overlap.
 	// env, push, diag and shadowLog stay write-once before the program runs, and
 	// appConfig's pointer never moves after newLiveCompaction.
-	mu        sync.Mutex
-	mode      string // resolved, post-fallback: the enabled->shadow downgrade already happened
-	threshold float64
-	gate      compaction.GateConfig
-	retrieval bool
+	mu             sync.Mutex
+	mode           string // resolved, post-fallback: the enabled->shadow downgrade already happened
+	threshold      float64
+	gate           compaction.GateConfig
+	retrieval      bool
+	handoffPercent int
 
 	pipeline *compaction.Pipeline // nil ⇒ no live apply (see draft/commit)
 	store    *compaction.Store
@@ -250,14 +251,16 @@ func newLiveCompaction(cfg *appconfig.Config, environment configenv.Environment,
 	r := resolveCompactionKnobsFrom(cfg)
 	r.mode = mode
 	r.threshold = threshold
+	hp, _ := appconfig.ResolveCompactionHandoffPercent(cfg)
 	return &liveCompaction{
-		mode:      r.mode,
-		threshold: r.threshold,
-		gate:      compactionGateFrom(r),
-		retrieval: r.retrieval,
-		knobs:     r,
-		env:       environment,
-		appConfig: cfg,
+		mode:           r.mode,
+		threshold:      r.threshold,
+		gate:           compactionGateFrom(r),
+		retrieval:      r.retrieval,
+		handoffPercent: hp,
+		knobs:          r,
+		env:            environment,
+		appConfig:      cfg,
 	}
 }
 
@@ -400,6 +403,32 @@ func (l *liveCompaction) retrievalEnabled() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.retrieval
+}
+
+// handoffPercentValue returns the live pre-flight compaction and subagent
+// handoff percentage threshold (50..90, default 80). Nil-safe.
+func (l *liveCompaction) handoffPercentValue() int {
+	if l == nil {
+		return appconfig.DefaultCompactionHandoffPercent
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.handoffPercent >= appconfig.MinCompactionHandoffPercent &&
+		l.handoffPercent <= appconfig.MaxCompactionHandoffPercent {
+		return l.handoffPercent
+	}
+	return appconfig.DefaultCompactionHandoffPercent
+}
+
+// setHandoffPercent updates the live pre-flight compaction and subagent handoff
+// percentage threshold when v is within 50..90.
+func (l *liveCompaction) setHandoffPercent(v int) {
+	if l == nil || v < appconfig.MinCompactionHandoffPercent || v > appconfig.MaxCompactionHandoffPercent {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.handoffPercent = v
 }
 
 // wired reports whether there is a pipeline to re-apply settings to. It is the
@@ -689,6 +718,8 @@ func compactionKnobWarnings(cfg *appconfig.Config) []string {
 	_, warning = appconfig.ResolveCompactionMaxElidePercent(cfg)
 	add(warning)
 	_, warning = appconfig.ResolveCompactionProtectedFloor(cfg)
+	add(warning)
+	_, warning = appconfig.ResolveCompactionHandoffPercent(cfg)
 	add(warning)
 	return warnings
 }

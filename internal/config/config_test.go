@@ -1735,6 +1735,82 @@ func TestResolveAutocompact(t *testing.T) {
 	}
 }
 
+func TestResolveCompactionHandoffPercent(t *testing.T) {
+	cases := []struct {
+		name             string
+		cfg              *Config
+		wantPercent      int
+		wantWarningParts []string
+	}{
+		{
+			name:        "nil config uses default 80",
+			cfg:         nil,
+			wantPercent: DefaultCompactionHandoffPercent,
+		},
+		{
+			name:        "unset uses default 80",
+			cfg:         &Config{},
+			wantPercent: DefaultCompactionHandoffPercent,
+		},
+		{
+			name:        "min bound 50 honored",
+			cfg:         &Config{CompactionHandoffPercent: 50},
+			wantPercent: 50,
+		},
+		{
+			name:        "explicit 80 honored",
+			cfg:         &Config{CompactionHandoffPercent: 80},
+			wantPercent: 80,
+		},
+		{
+			name:        "max bound 90 honored",
+			cfg:         &Config{CompactionHandoffPercent: 90},
+			wantPercent: 90,
+		},
+		{
+			name:             "below min warns and falls back",
+			cfg:              &Config{CompactionHandoffPercent: 49},
+			wantPercent:      DefaultCompactionHandoffPercent,
+			wantWarningParts: []string{"49", "50..90"},
+		},
+		{
+			name:             "above max warns and falls back",
+			cfg:              &Config{CompactionHandoffPercent: 91},
+			wantPercent:      DefaultCompactionHandoffPercent,
+			wantWarningParts: []string{"91", "50..90"},
+		},
+		{
+			name:             "negative warns and falls back",
+			cfg:              &Config{CompactionHandoffPercent: -5},
+			wantPercent:      DefaultCompactionHandoffPercent,
+			wantWarningParts: []string{"-5", "50..90"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPercent, warning := ResolveCompactionHandoffPercent(tc.cfg)
+			if gotPercent != tc.wantPercent {
+				t.Fatalf("ResolveCompactionHandoffPercent() = %d, want %d", gotPercent, tc.wantPercent)
+			}
+			if len(tc.wantWarningParts) == 0 {
+				if warning != "" {
+					t.Fatalf("warning = %q, want empty", warning)
+				}
+				return
+			}
+			if warning == "" {
+				t.Fatal("warning is empty, want a warning")
+			}
+			for _, sub := range tc.wantWarningParts {
+				if !strings.Contains(warning, sub) {
+					t.Fatalf("warning = %q, want substring %q", warning, sub)
+				}
+			}
+		})
+	}
+}
+
 func TestConfig_AutocompactJSONRoundTrip(t *testing.T) {
 	original := Config{JevAutocompact: true, JevAutocompactPercent: 90}
 	data, err := json.Marshal(original)

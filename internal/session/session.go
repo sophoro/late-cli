@@ -7,6 +7,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/tool"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,13 @@ type Session struct {
 	retrievedMu          sync.Mutex
 	retrievedBlock       string
 	lastProactiveUserKey string
+
+	// Subagent identity, graceful handoff flag, and empirical prompt-token
+	// calibration factor (observed PromptTokens / local EstimatedTokens).
+	isSubagent       bool
+	contextHandedOff atomic.Bool
+	tokenCalMu       sync.Mutex
+	tokenCalRatio    float64
 }
 
 func New(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string, useTools bool) *Session {
@@ -108,7 +116,27 @@ func New(c *client.Client, historyPath string, history []client.ChatMessage, sys
 func NewSubagentSession(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string) *Session {
 	s := New(c, historyPath, history, systemPrompt, true)
 	s.skipMetadata = true
+	s.isSubagent = true
 	return s
+}
+
+// IsSubagent reports whether this Session was constructed as a child subagent.
+func (s *Session) IsSubagent() bool {
+	return s != nil && s.isSubagent
+}
+
+// MarkContextHandedOff records that this subagent terminated early via a
+// graceful context-window handoff summarization turn so the orchestrator can
+// wrap its output accordingly.
+func (s *Session) MarkContextHandedOff() {
+	if s != nil {
+		s.contextHandedOff.Store(true)
+	}
+}
+
+// ContextHandedOff reports whether this session ended via graceful handoff.
+func (s *Session) ContextHandedOff() bool {
+	return s != nil && s.contextHandedOff.Load()
 }
 
 // SetSubagentMetadata initializes root-session state that must survive resume.
@@ -402,6 +430,72 @@ func (s *Session) EstimatedTokens() int {
 	return total
 }
 
+const (
+	defaultTokenCalRatio = 1.05
+	maxTokenCalRatio     = 2.50
+)
+
+// TokenCalibrationRatio returns the multiplicative calibration factor applied
+// to local BPE token estimates so non-OpenAI tokenizers that run denser than
+// cl100k do not silently overshoot the backend context window. Defaults to 1.05.
+func (s *Session) TokenCalibrationRatio() float64 {
+	if s == nil {
+		return defaultTokenCalRatio
+	}
+	s.tokenCalMu.Lock()
+	defer s.tokenCalMu.Unlock()
+	if s.tokenCalRatio < defaultTokenCalRatio {
+		return defaultTokenCalRatio
+	}
+	return s.tokenCalRatio
+}
+
+// RecordPromptUsage updates the empirical tokenizer calibration factor using a
+// ground-truth prompt_tokens count reported by the backend for a request whose
+// pre-send local estimate was estimatedBeforeSend.
+func (s *Session) RecordPromptUsage(actualPromptTokens, estimatedBeforeSend int) {
+	if s == nil || actualPromptTokens <= 0 || estimatedBeforeSend < 100 {
+		return
+	}
+	sample := float64(actualPromptTokens) / float64(estimatedBeforeSend)
+	if sample < defaultTokenCalRatio {
+		sample = defaultTokenCalRatio
+	} else if sample > maxTokenCalRatio {
+		sample = maxTokenCalRatio
+	}
+
+	s.tokenCalMu.Lock()
+	defer s.tokenCalMu.Unlock()
+	prev := s.tokenCalRatio
+	if prev < defaultTokenCalRatio {
+		prev = defaultTokenCalRatio
+	}
+	var next float64
+	if sample > prev {
+		// Adapt upward quickly when a tokenizer underestimates.
+		next = 0.6*sample + 0.4*prev
+	} else {
+		// Decay slowly so transient drops don't erode safety margin.
+		next = 0.2*sample + 0.8*prev
+	}
+	if next < defaultTokenCalRatio {
+		next = defaultTokenCalRatio
+	} else if next > maxTokenCalRatio {
+		next = maxTokenCalRatio
+	}
+	s.tokenCalRatio = next
+}
+
+// CalibratedEstimatedTokens returns EstimatedTokens scaled by the observed
+// tokenizer drift factor (minimum 1.05x) and rounded up.
+func (s *Session) CalibratedEstimatedTokens() int {
+	est := s.EstimatedTokens()
+	if est <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(est) * s.TokenCalibrationRatio()))
+}
+
 // appendMessage is the single path every Add* helper uses to record a
 // message: it stamps the message's receive time (RFC3339) unless the caller
 // supplied one, appends to history under historyMu, bumps the persistence
@@ -650,6 +744,18 @@ func (s *Session) AppendToLastMessage(content, reasoning string) error {
 // It returns a standard Go channel for results and error.
 // An optional onConnect callback is called once HTTP 200 headers are received.
 func (s *Session) StartStream(ctx context.Context, extraBody map[string]any, onConnect ...func()) (<-chan common.StreamResult, <-chan error) {
+	return s.startStreamWithTools(ctx, extraBody, s.useTools, onConnect...)
+}
+
+// StartStreamNoTools initiates a streaming response with tool definitions
+// omitted from the request. Used for a subagent's final graceful-handoff
+// summarization turn so no further tool calls are solicited and tool schemas
+// do not eat remaining context headroom.
+func (s *Session) StartStreamNoTools(ctx context.Context, extraBody map[string]any, onConnect ...func()) (<-chan common.StreamResult, <-chan error) {
+	return s.startStreamWithTools(ctx, extraBody, false, onConnect...)
+}
+
+func (s *Session) startStreamWithTools(ctx context.Context, extraBody map[string]any, includeTools bool, onConnect ...func()) (<-chan common.StreamResult, <-chan error) {
 	outCh := make(chan common.StreamResult)
 	errCh := make(chan error, 1)
 
@@ -697,7 +803,7 @@ func (s *Session) StartStream(ctx context.Context, extraBody map[string]any, onC
 		OnConnect: onConn,
 	}
 
-	if s.useTools {
+	if includeTools {
 		req.Tools = s.GetToolDefinitions()
 	}
 
@@ -910,6 +1016,10 @@ func (s *Session) StartNewConversation() error {
 	s.History = []client.ChatMessage{}
 	s.historyGen.Add(1)
 	s.SetCompactionHighWater(0)
+	s.contextHandedOff.Store(false)
+	s.tokenCalMu.Lock()
+	s.tokenCalRatio = 0
+	s.tokenCalMu.Unlock()
 	s.persistMu.Unlock()
 	s.historyMu.Unlock()
 	return nil

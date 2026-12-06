@@ -86,6 +86,7 @@ func newCompactionDraft() CompactionDraft {
 		Thresholds:         map[string]float64{"tool:bash/stacktrace": 0.2, "tool:read": 0.4},
 		Autocompact:        true,
 		AutocompactPercent: 99,
+		HandoffPercent:     80,
 		Backend:            "openai",
 	}
 }
@@ -1305,6 +1306,7 @@ func TestCompactionEditorApplySuccess(t *testing.T) {
 		Advisories:         []string{"compaction-threshold is also set by -compaction-threshold", "context-size-tokens is unset"},
 		Autocompact:        true,
 		AutocompactPercent: 88,
+		HandoffPercent:     75,
 	}
 
 	t.Run("y saves and applies, and every line is rendered", func(t *testing.T) {
@@ -1352,6 +1354,9 @@ func TestCompactionEditorApplySuccess(t *testing.T) {
 		}
 		if m.JevAutocompactPercent != 88 {
 			t.Errorf("JevAutocompactPercent = %d, want 88", m.JevAutocompactPercent)
+		}
+		if m.CompactionHandoffPercent != 75 {
+			t.Errorf("CompactionHandoffPercent = %d, want 75", m.CompactionHandoffPercent)
 		}
 		// The (!live) baseline moves with the apply, or a row would keep
 		// accusing an edit that just took effect.

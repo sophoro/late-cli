@@ -35,8 +35,10 @@ import (
 // (root orchestrator or a subagent) and whether the call is an emergency
 // recovery after the provider rejected or truncated the request.
 type ContextCompactionRequest struct {
-	Session   *session.Session
-	Emergency bool
+	Session              *session.Session
+	Emergency            bool
+	TargetPercent        int // Optional target % for aggressive compaction/eviction (e.g. 65); 0 = default
+	TruncateTailToTokens int // If > 0, invoke TruncateOversizedToolResults(store, target) directly
 }
 
 // ContextCompactor runs one full-history context compaction pass for the
@@ -80,9 +82,95 @@ var ErrCompactionUnavailable = errors.New("context compaction unavailable")
 const maxContextCompactionRounds = 2
 
 var (
-	contextCompactorMu sync.RWMutex
-	contextCompactor   ContextCompactor
+	contextCompactorMu     sync.RWMutex
+	contextCompactor       ContextCompactor
+	handoffPercentProvider func() int
+	subagentHandoffHook    func(sessionID string)
 )
+
+const (
+	defaultHandoffPercent = 80
+	minHandoffPercent     = 50
+	maxHandoffPercent     = 90
+)
+
+// SetHandoffPercentProvider installs a dynamic lookup for the configurable
+// pre-flight compaction and subagent graceful-handoff percentage (50..90).
+func SetHandoffPercentProvider(fn func() int) {
+	contextCompactorMu.Lock()
+	defer contextCompactorMu.Unlock()
+	handoffPercentProvider = fn
+}
+
+func getHandoffPercent() int {
+	contextCompactorMu.RLock()
+	fn := handoffPercentProvider
+	contextCompactorMu.RUnlock()
+	if fn == nil {
+		return defaultHandoffPercent
+	}
+	v := fn()
+	if v < minHandoffPercent || v > maxHandoffPercent {
+		return defaultHandoffPercent
+	}
+	return v
+}
+
+// SetSubagentHandoffHook installs a callback invoked whenever a subagent ends
+// via a graceful context-window handoff so the TUI counters stay updated.
+func SetSubagentHandoffHook(fn func(sessionID string)) {
+	contextCompactorMu.Lock()
+	defer contextCompactorMu.Unlock()
+	subagentHandoffHook = fn
+}
+
+func notifySubagentHandoff(sessionID string) {
+	contextCompactorMu.RLock()
+	fn := subagentHandoffHook
+	contextCompactorMu.RUnlock()
+	if fn != nil {
+		fn(sessionID)
+	}
+}
+
+func outputReserveFor(ctxSize int) int {
+	if ctxSize <= 0 {
+		return 0
+	}
+	reserve := ctxSize * 10 / 100
+	switch {
+	case ctxSize >= 20480:
+		if reserve < 2048 {
+			reserve = 2048
+		} else if reserve > 16384 {
+			reserve = 16384
+		}
+	case ctxSize >= 4096:
+		if reserve < 512 {
+			reserve = 512
+		} else if reserve > 4096 {
+			reserve = 4096
+		}
+	default:
+		if reserve < 1 {
+			reserve = 1
+		}
+	}
+	return reserve
+}
+
+func inputBudgetFor(ctxSize int) int {
+	if ctxSize <= 0 {
+		return 0
+	}
+	b := ctxSize - outputReserveFor(ctxSize)
+	if b < 1 {
+		return 1
+	}
+	return b
+}
+
+const handoffPromptText = "[CONTEXT LIMIT HANDOFF REQUIRED]\nYou have reached the subagent context window threshold. Tools are disabled for this final turn.\nWrite a concise, information-dense handoff summary for the orchestrator so no progress is lost and a fresh subagent can seamlessly resume if needed. Use these exact sections:\n\n## Completed Work\n## Files Modified\n## Key Findings\n## Remaining Work & Next Steps"
 
 // SetContextCompactor installs c as the process-wide context-exhaustion
 // compactor consulted by RunLoop's safeguard. The root agent and every

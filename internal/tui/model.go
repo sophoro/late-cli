@@ -80,6 +80,7 @@ func NewModel(root common.Orchestrator, renderer *glamour.TermRenderer, cfg *con
 	// for an invalid value is surfaced once at startup by cmd/late/main.go;
 	// the TUI only needs the normalized values.
 	autocompactEnabled, autocompactPercent, _ := config.ResolveAutocompact(cfg)
+	handoffPercent, _ := config.ResolveCompactionHandoffPercent(cfg)
 
 	m := Model{
 		Mode:           ViewChat,
@@ -107,9 +108,10 @@ func NewModel(root common.Orchestrator, renderer *glamour.TermRenderer, cfg *con
 		AppConfig:             cfg,
 		SelectedTheme:         "default",
 		activeThemeStyles:     LateTheme,
-		JevAutocompact:        autocompactEnabled,
-		JevAutocompactPercent: autocompactPercent,
-		ShowInfoBar:           cfg.InfoBarEnabled(),
+		JevAutocompact:           autocompactEnabled,
+		JevAutocompactPercent:    autocompactPercent,
+		CompactionHandoffPercent: handoffPercent,
+		ShowInfoBar:              cfg.InfoBarEnabled(),
 		turn:                  &turnTimer{},
 		ShowTimestamps:        cfg != nil && cfg.ShowTimestamps,
 	}

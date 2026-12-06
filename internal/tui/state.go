@@ -72,6 +72,9 @@ const (
 	// shown (toggled via /infobar). The info bar is a borderless single
 	// line rendered below the status bar.
 	InfoBarHeight = 1
+	// CompactionBarHeight is the third footer row reserved for JEV/compaction
+	// telemetry when the info bar is shown.
+	CompactionBarHeight = 1
 )
 
 // CommandDef defines a slash command and its description.
@@ -269,6 +272,11 @@ type Model struct {
 	// NewModel).
 	JevAutocompact        bool
 	JevAutocompactPercent int
+
+	// CompactionHandoffPercent is the context-usage percentage (50..90,
+	// default 80) at which pre-flight compaction runs and subagents initiate a
+	// clean handoff summarization turn if they cannot shrink below it.
+	CompactionHandoffPercent int
 
 	// CompactionRunning is the shared in-flight guard: exactly one
 	// CompactContext run (manual command or auto-trigger) may execute at a
@@ -533,6 +541,15 @@ func (m *Model) GetAgentState(id string) *AppState {
 func (m *Model) infoBarHeight() int {
 	if m.ShowInfoBar && !m.ShowFilePicker {
 		return InfoBarHeight
+	}
+	return 0
+}
+
+// compactionBarHeight returns the number of footer rows reserved for the third
+// (JEV & compaction) sub-nav bar. Matches infoBarHeight's visibility rule.
+func (m *Model) compactionBarHeight() int {
+	if m.ShowInfoBar && !m.ShowFilePicker {
+		return CompactionBarHeight
 	}
 	return 0
 }

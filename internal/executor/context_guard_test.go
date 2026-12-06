@@ -15,8 +15,10 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/session"
+	"late/internal/tool"
 )
 
 // context400Body is the OpenAI context-exhaustion error body.
@@ -46,10 +49,11 @@ func lengthSSEBody() string {
 // countingCompactor records compaction invocations and requests, returning a
 // fixed outcome. Runs off RunLoop's goroutine; access is synchronized.
 type countingCompactor struct {
-	runs atomic.Int64
-	free bool
-	mu   sync.Mutex
-	reqs []ContextCompactionRequest
+	runs   atomic.Int64
+	free   bool
+	shrink bool
+	mu     sync.Mutex
+	reqs   []ContextCompactionRequest
 }
 
 func (c *countingCompactor) compact(ctx context.Context, req ContextCompactionRequest) (CompactionReport, error) {
@@ -59,6 +63,9 @@ func (c *countingCompactor) compact(ctx context.Context, req ContextCompactionRe
 	c.mu.Unlock()
 	if !c.free {
 		return CompactionReport{}, nil
+	}
+	if c.shrink && req.Session != nil && len(req.Session.History) > 0 {
+		req.Session.History = []client.ChatMessage{{Role: "user", Content: client.TextContent("compacted")}}
 	}
 	return CompactionReport{TokensSaved: 500, MessagesCompacted: 2}, nil
 }
@@ -109,7 +116,7 @@ func noRetryCtx(t *testing.T) context.Context {
 func TestRunLoopContextGuardCompactsAndRetries(t *testing.T) {
 	var failureServed atomic.Bool
 	var compactedBeforeSecond atomic.Bool
-	compactor := &countingCompactor{free: true}
+	compactor := &countingCompactor{free: true, shrink: true}
 	installCompactor(t, compactor.compact)
 	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if !failureServed.CompareAndSwap(false, true) {
@@ -327,7 +334,7 @@ func TestRunLoopPredictiveCompactionBeforeFirstRequest(t *testing.T) {
 		firstServed.Store(true)
 		serveSSE(w)
 	})
-	compactor := &countingCompactor{free: true}
+	compactor := &countingCompactor{free: true, shrink: true}
 	installCompactor(t, compactor.compact)
 
 	sess := newRetryTestSession(t, rs.server.URL)
@@ -376,7 +383,7 @@ func TestRunLoopPredictiveCompactionSkippedWithoutWindowOrHook(t *testing.T) {
 		}
 	})
 
-	t.Run("no compactor installed skips", func(t *testing.T) {
+	t.Run("oversized root history with no compactor enforces hard ceiling", func(t *testing.T) {
 		rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
 			serveSSE(w)
 		})
@@ -389,11 +396,12 @@ func TestRunLoopPredictiveCompactionSkippedWithoutWindowOrHook(t *testing.T) {
 			Content:   client.TextContent(strings.Repeat("verbose work output ", 200)),
 			ToolCalls: []client.ToolCall{{Index: 0, ID: "call_1", Type: "function", Function: client.FunctionCall{Name: "Bash", Arguments: `{}`}}},
 		})
-		if _, err := RunLoop(noRetryCtx(t), sess, 1, nil, nil, nil, nil, nil, nil, nil); err != nil {
-			t.Fatalf("RunLoop returned error: %v", err)
+		_, err := RunLoop(noRetryCtx(t), sess, 1, nil, nil, nil, nil, nil, nil, nil)
+		if !errors.Is(err, client.ErrContextExceeded) {
+			t.Fatalf("expected ErrContextExceeded hard ceiling error, got %v", err)
 		}
-		if got := rs.postCount(); got != 1 {
-			t.Errorf("server got %d POSTs, want 1 (no heuristic → the request proceeds as always)", got)
+		if got := rs.postCount(); got != 0 {
+			t.Errorf("server got %d POSTs, want 0 (hard ceiling blocks doomed request)", got)
 		}
 	})
 }
@@ -440,7 +448,7 @@ func TestRunLoopContextGuardTargetsSubagentSession(t *testing.T) {
 	})
 
 	t.Run("predictive passes subagent session with Emergency false", func(t *testing.T) {
-		compactor := &countingCompactor{free: true}
+		compactor := &countingCompactor{free: true, shrink: true}
 		installCompactor(t, compactor.compact)
 		rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
 			serveSSE(w)
@@ -470,4 +478,213 @@ func TestRunLoopContextGuardTargetsSubagentSession(t *testing.T) {
 			t.Error("predictive pre-request compaction must set Emergency=false")
 		}
 	})
+}
+
+func installHandoffProvider(t *testing.T, fn func() int) {
+	t.Helper()
+	contextCompactorMu.RLock()
+	prev := handoffPercentProvider
+	contextCompactorMu.RUnlock()
+	SetHandoffPercentProvider(fn)
+	t.Cleanup(func() { SetHandoffPercentProvider(prev) })
+}
+
+func installHandoffHook(t *testing.T, fn func(string)) {
+	t.Helper()
+	contextCompactorMu.RLock()
+	prev := subagentHandoffHook
+	contextCompactorMu.RUnlock()
+	SetSubagentHandoffHook(fn)
+	t.Cleanup(func() { SetSubagentHandoffHook(prev) })
+}
+
+func TestPreFlightCompactionRepeatsAcrossTurns(t *testing.T) {
+	var callNum atomic.Int64
+	compactor := &countingCompactor{free: true, shrink: true}
+	installCompactor(t, compactor.compact)
+
+	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Emit a tool call whose result will again push history over softLimit on turn 2.
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"list_todos\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n")
+			fmt.Fprint(w, "data: [DONE]\n")
+			return
+		}
+		serveSSE(w)
+	})
+
+	sess := newRetryTestSession(t, rs.server.URL)
+	sess.SetClient(mustContextClient(t, rs.server.URL, 1000))
+	var todos []tool.Todo
+	for i := 0; i < 80; i++ {
+		todos = append(todos, tool.Todo{Text: fmt.Sprintf("t%d %s", i, strings.Repeat("task item detail ", 15)), Done: false})
+	}
+	sess.Registry.Register(tool.ListTodosTool{Todos: &todos})
+	sess.History = append(sess.History, client.ChatMessage{
+		Role:    "user",
+		Content: client.TextContent(strings.Repeat("initial oversized prompt ", 400)),
+	})
+
+	res, err := RunLoop(noRetryCtx(t), sess, 3, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RunLoop err = %v", err)
+	}
+	if res != "Hello world" {
+		t.Fatalf("result = %q, want Hello world", res)
+	}
+	if got := compactor.runs.Load(); got < 2 {
+		t.Fatalf("compactor ran %d times across 2 oversized turns, want >= 2 (not one-shot)", got)
+	}
+}
+
+func TestTokenizerDriftCalibrationTriggersCeiling(t *testing.T) {
+	var turn atomic.Int64
+	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Turn 1 sends a prompt whose local estimate is ~150 tokens, but backend
+			// reports 450 prompt tokens (2.5x drift clamped) and requests a tool call.
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"list_todos\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":450,\"completion_tokens\":10,\"total_tokens\":460}}\n")
+			fmt.Fprint(w, "data: [DONE]\n")
+			return
+		}
+		serveSSE(w)
+	})
+	installCompactor(t, nil)
+
+	sess := newRetryTestSession(t, rs.server.URL)
+	// Window 600 -> inputBudget 540. Turn 1 raw est ~150 fits; after RecordPromptUsage
+	// + big tool output, calibrated tokens exceed inputBudget on Turn 2!
+	sess.SetClient(mustContextClient(t, rs.server.URL, 600))
+	var todos []tool.Todo
+	for i := 0; i < 15; i++ {
+		todos = append(todos, tool.Todo{Text: fmt.Sprintf("t%d %s", i, strings.Repeat("dense data ", 5)), Done: false})
+	}
+	sess.Registry.Register(tool.ListTodosTool{Todos: &todos})
+	sess.History = []client.ChatMessage{
+		{Role: "user", Content: client.TextContent(strings.Repeat("word ", 120))},
+	}
+
+	_, err := RunLoop(noRetryCtx(t), sess, 3, nil, nil, nil, nil, nil, nil, nil)
+	if !errors.Is(err, client.ErrContextExceeded) {
+		t.Fatalf("expected calibrated ceiling ErrContextExceeded before turn 2, got %v", err)
+	}
+	if rs.postCount() != 1 {
+		t.Fatalf("expected 1 POST before calibrated ceiling fired, got %d", rs.postCount())
+	}
+}
+
+func TestRootTailTruncationValveSavesTurn(t *testing.T) {
+	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSSE(w)
+	})
+	// Non-shrinking compactor for Stage 1/2 so Stage 3B tail truncation kicks in.
+	compactor := &countingCompactor{free: false}
+	installCompactor(t, compactor.compact)
+
+	sess := newRetryTestSession(t, rs.server.URL)
+	sess.SetClient(mustContextClient(t, rs.server.URL, 1000)) // inputBudget = 900
+	sess.History = []client.ChatMessage{
+		{Role: "user", Content: client.TextContent("inspect huge output")},
+		{Role: "assistant", ToolCalls: []client.ToolCall{{ID: "call_1", Type: "function", Function: client.FunctionCall{Name: "read_file", Arguments: "{}"}}}},
+		{Role: "tool", ToolCallID: "call_1", Content: client.TextContent(strings.Repeat("very long tool output line\n", 400))},
+	}
+
+	res, err := RunLoop(noRetryCtx(t), sess, 1, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RunLoop err = %v (expected tail truncation valve to rescue)", err)
+	}
+	if res != "Hello world" {
+		t.Fatalf("result = %q, want Hello world", res)
+	}
+	if rs.postCount() != 1 {
+		t.Fatalf("expected 1 POST after tail truncation, got %d", rs.postCount())
+	}
+}
+
+func TestSubagentGracefulHandoffNoToolsAndHook(t *testing.T) {
+	var seenBodies [][]byte
+	var mu sync.Mutex
+	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seenBodies = append(seenBodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"h1\",\"choices\":[{\"delta\":{\"content\":\"## Completed Work\\n- Inspected auth.go\"},\"finish_reason\":\"stop\"}]}\n")
+		fmt.Fprint(w, "data: [DONE]\n")
+	})
+
+	compactor := &countingCompactor{free: false}
+	installCompactor(t, compactor.compact)
+	installHandoffProvider(t, func() int { return 60 }) // custom TUI-configured threshold
+	var hookCalls atomic.Int64
+	installHandoffHook(t, func(string) { hookCalls.Add(1) })
+
+	// Window 1000 -> softLimit 600 (60%). History ~700 tokens (> softLimit, < 900 inputBudget).
+	subSess := session.NewSubagentSession(mustContextClient(t, rs.server.URL, 1000), "", []client.ChatMessage{
+		{Role: "user", Content: client.TextContent("analyze codebase")},
+		{Role: "assistant", Content: client.TextContent(strings.Repeat("finding detail alpha beta ", 130))},
+	}, "sys")
+	var todos []tool.Todo
+	subSess.Registry.Register(tool.ListTodosTool{Todos: &todos})
+
+	ctx := context.WithValue(noRetryCtx(t), common.OrchestratorIDKey, "sub-1")
+	res, err := RunLoop(ctx, subSess, 3, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("subagent RunLoop err = %v, want clean handoff", err)
+	}
+	if !strings.Contains(res, "## Completed Work") {
+		t.Fatalf("expected handoff summary, got %q", res)
+	}
+	if !subSess.ContextHandedOff() {
+		t.Fatal("expected subSess.ContextHandedOff() == true")
+	}
+	if got := hookCalls.Load(); got != 1 {
+		t.Fatalf("handoff hook calls = %d, want 1", got)
+	}
+	// Stage 1 (Emergency=false) + Stage 2 (Emergency=true, TargetPercent=45) ran first.
+	reqs := compactor.requests()
+	if len(reqs) < 2 || reqs[0].Emergency || !reqs[1].Emergency || reqs[1].TargetPercent != 45 {
+		t.Fatalf("unexpected compaction escalation sequence: %+v", reqs)
+	}
+	// Exactly one no-tools summarization POST happened.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenBodies) != 1 {
+		t.Fatalf("expected 1 no-tools POST, got %d", len(seenBodies))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(seenBodies[0], &payload); err != nil {
+		t.Fatalf("unmarshal handoff body: %v", err)
+	}
+	if rawTools, ok := payload["tools"]; ok && rawTools != nil {
+		t.Fatalf("handoff request must omit tools, got %v", rawTools)
+	}
+}
+
+func TestSubagentLocalDigestFallbackWhenStreamFails(t *testing.T) {
+	rs := newRetryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveStatus(w, http.StatusInternalServerError, "upstream error")
+	})
+	installCompactor(t, (&countingCompactor{free: false}).compact)
+
+	subSess := session.NewSubagentSession(mustContextClient(t, rs.server.URL, 1000), "", []client.ChatMessage{
+		{Role: "user", Content: client.TextContent("task")},
+		{Role: "assistant", Content: client.TextContent(strings.Repeat("already analyzed module X ", 260))},
+	}, "sys")
+
+	res, err := RunLoop(noRetryCtx(t), subSess, 2, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("expected local fallback digest without error, got err=%v", err)
+	}
+	if !subSess.ContextHandedOff() {
+		t.Fatal("expected ContextHandedOff()==true on fallback digest")
+	}
+	if !strings.Contains(res, "## Completed Work") || !strings.Contains(res, "already analyzed module X") {
+		t.Fatalf("unexpected fallback digest:\n%s", res)
+	}
 }

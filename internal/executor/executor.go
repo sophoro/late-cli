@@ -452,16 +452,9 @@ func RunLoop(
 		badBodyBudget = 0
 	}
 
-	// Predictive compaction runs at most once per RunLoop invocation: see
-	// the pre-attempt heuristic inside the turn loop below.
-	predictiveCompactionDone := false
-	// predictedHistoryTokens caches the turn's token estimate across the
-	// attempt loop (retries see frozen history): 0 means "not computed yet
-	// for this turn". Recomputed at the start of each turn — history grows
-	// between turns (assistant reply + tool results), so a stale estimate
-	// would only ever under-trigger, and one blocking BPE pass per turn is
-	// the intended cost.
-	predictedHistoryTokens := 0
+	// estTurnTokens caches the current turn's baseline token estimate across
+	// retry attempts that did not mutate history.
+	estTurnTokens := 0
 
 	// Detects the model repeating identical tool calls with identical results.
 	loops := newLoopDetector(loopThresholdFromContext(ctx))
@@ -473,7 +466,7 @@ func RunLoop(
 		if onStartTurn != nil {
 			onStartTurn()
 		}
-		predictedHistoryTokens = 0
+		estTurnTokens = 0
 
 		// Inner attempt loop around the stream call only: retries never
 		// consume a turn (the turn counter above is untouched). Each attempt
@@ -506,38 +499,24 @@ func RunLoop(
 				return "", err
 			}
 
-			// Predictive safeguard (Phase B5): when the model's context
-			// window is KNOWN (llama.cpp discovery, or an explicit
-			// models[].context-size-tokens) and the estimated request —
-			// history (which already includes the incoming user message;
-			// Submit appends it before the run starts) + system prompt +
-			// tool definitions — crosses 95% of the window, run the
-			// installed context compactor once BEFORE burning a doomed
-			// request on a provider that would truncate or reject. Capped
-			// at one predictive compaction per RunLoop invocation: after
-			// one pass the request proceeds even if still over (the
-			// provider may truncate as it always did; this is best-effort,
-			// not a hard gate). Gated on ctxSize > 0 AND a compactor being
-			// installed — with an unknown window there is nothing to
-			// predict against, and without a compactor the reactive
-			// failure path is the only behavior.
-			if !predictiveCompactionDone {
-				if ctxSize := sess.Client().ContextSize(); ctxSize > 0 && getContextCompactor() != nil {
-					// The estimate is cached across the attempt loop: a failed
-					// attempt commits nothing, so history is byte-identical on
-					// every retry of this turn — re-tokenizing the whole
-					// conversation (blocking BPE) per attempt would be pure
-					// waste on a 550k-token history. The cache is invalidated
-					// by history growth (tool results land between turns), so
-					// each turn re-estimates against current history once.
-					if predictedHistoryTokens == 0 {
-						predictedHistoryTokens = sess.EstimatedTokens()
-					}
-					if predictedHistoryTokens > ctxSize*95/100 {
-						predictiveCompactionDone = true
-						runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: false})
-					}
+			// Pre-flight hard context budget guard: whenever the model's window
+			// is known, enforce calibrated token usage under the configurable
+			// handoff threshold / hard input budget on EVERY turn before calling
+			// StartStream. Subagents cleanly summarize & hand off if compaction
+			// cannot keep them under threshold; the root agent never fires a
+			// doomed over-budget request.
+			if estTurnTokens == 0 {
+				estTurnTokens = sess.EstimatedTokens()
+			}
+			if ctxSize := sess.Client().ContextSize(); ctxSize > 0 {
+				handoffSummary, handedOff, budgetErr := enforcePreFlightContextBudget(ctx, sess, ctxSize, onStreamChunk)
+				if budgetErr != nil {
+					return "", budgetErr
 				}
+				if handedOff {
+					return handoffSummary, nil
+				}
+				estTurnTokens = sess.EstimatedTokens()
 			}
 
 			var onConnect func()
@@ -584,34 +563,33 @@ func RunLoop(
 			// Only a run that ACTUALLY freed something earns the retry —
 			// a shadow report or a failed walk cannot shrink the request.
 			// No backoff: nothing about the failure is transient.
-			if isContextExceeded(err) && contextRounds < maxContextCompactionRounds {
-				contextRounds++
-				outcome := runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: true})
-				// A run that freed something rewrote history: the cached
-				// per-turn estimate is stale (too high), so drop it — the
-				// next predictive check re-estimates against the shrunken
-				// conversation instead of re-triggering a redundant pass.
-				predictedHistoryTokens = 0
-				if outcome.freedSomething() {
-					if onRetry != nil {
-						// Surface the round so the TUI can show the
-						// compaction outcome while the retry streams (the
-						// verb branch keys off the sentinel in the error).
-						onRetry(common.RetryEvent{
-							ID:          common.GetOrchestratorID(ctx),
-							Attempt:     contextRounds,
-							MaxAttempts: maxContextCompactionRounds,
-							Delay:       0,
-							Err:         fmt.Errorf("%w (%s)", err, normalizeContextGuidance(outcome.summary())),
-						})
+			if isContextExceeded(err) {
+				if contextRounds < maxContextCompactionRounds {
+					contextRounds++
+					outcome := runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: true})
+					estTurnTokens = 0
+					if outcome.freedSomething() {
+						if onRetry != nil {
+							onRetry(common.RetryEvent{
+								ID:          common.GetOrchestratorID(ctx),
+								Attempt:     contextRounds,
+								MaxAttempts: maxContextCompactionRounds,
+								Delay:       0,
+								Err:         fmt.Errorf("%w (%s)", err, normalizeContextGuidance(outcome.summary())),
+							})
+						}
+						continue
 					}
-					continue
+					if sess.IsSubagent() {
+						cs := sess.Client().ContextSize()
+						return performSubagentHandoff(ctx, sess, onStreamChunk, cs, inputBudgetFor(cs)), nil
+					}
+					return "", contextExceededGuidance(err, outcome)
 				}
-				// Unrecoverable: no compactor, compaction unavailable, the
-				// run failed, or it freed nothing. Surface the typed error
-				// with the guidance and the observed outcome — retry tiers
-				// intentionally untouched.
-				return "", contextExceededGuidance(err, outcome)
+				if sess.IsSubagent() {
+					cs := sess.Client().ContextSize()
+					return performSubagentHandoff(ctx, sess, onStreamChunk, cs, inputBudgetFor(cs)), nil
+				}
 			}
 
 			// Terminal per tier: budget exhausted for this failure's class or
@@ -696,6 +674,9 @@ func RunLoop(
 		if (infraAttempts+badBodyAttempts) > 0 && onRecover != nil && !recoveryFired {
 			// Signal recovery if not already fired upon connect (e.g. mock session).
 			onRecover()
+		}
+		if acc.Usage.PromptTokens > 0 {
+			sess.RecordPromptUsage(acc.Usage.PromptTokens, estTurnTokens)
 		}
 
 		if acc.FinishReason == "length" {
@@ -789,4 +770,188 @@ func lastToolResults(sess *session.Session, n int) []string {
 		out[l], out[r] = out[r], out[l]
 	}
 	return out
+}
+
+func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, ctxSize int, onStreamChunk func(common.StreamResult)) (string, bool, error) {
+	if ctxSize <= 0 || sess == nil {
+		return "", false, nil
+	}
+	handoffPct := getHandoffPercent()
+	inputBudget := inputBudgetFor(ctxSize)
+	softLimit := ctxSize * handoffPct / 100
+	if softLimit > inputBudget {
+		softLimit = inputBudget
+	}
+	if softLimit < 1 {
+		softLimit = 1
+	}
+
+	if sess.CalibratedEstimatedTokens() < softLimit {
+		return "", false, nil
+	}
+
+	// Stage 1: standard pre-flight compaction.
+	if getContextCompactor() != nil {
+		runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: false})
+	}
+
+	// Stage 2: aggressive emergency compaction targeting below handoffPct.
+	if sess.CalibratedEstimatedTokens() >= softLimit && getContextCompactor() != nil {
+		targetPct := min(handoffPct-15, 65)
+		if targetPct < 35 {
+			targetPct = 35
+		}
+		runContextCompaction(ctx, ContextCompactionRequest{
+			Session:       sess,
+			Emergency:     true,
+			TargetPercent: targetPct,
+		})
+	}
+
+	// Stage 3A: subagents gracefully summarize progress via a single no-tools
+	// turn and hand back to the orchestrator when still at/above softLimit.
+	if sess.IsSubagent() && sess.CalibratedEstimatedTokens() >= softLimit {
+		return performSubagentHandoff(ctx, sess, onStreamChunk, ctxSize, inputBudget), true, nil
+	}
+
+	// Stage 3B: root orchestrator enforces hard input ceiling using lossless
+	// oversized tool-result archival and never calls StartStream past budget.
+	if !sess.IsSubagent() && sess.CalibratedEstimatedTokens() >= inputBudget {
+		truncTarget := max(1, inputBudget-inputBudget/10)
+		if getContextCompactor() != nil {
+			runContextCompaction(ctx, ContextCompactionRequest{
+				Session:              sess,
+				TruncateTailToTokens: truncTarget,
+			})
+		}
+		if sess.CalibratedEstimatedTokens() >= inputBudget {
+			_, _ = sess.TruncateOversizedToolResults(nil, truncTarget)
+		}
+		if after := sess.CalibratedEstimatedTokens(); after >= inputBudget {
+			return "", false, &client.ContextExceededError{
+				Reason: fmt.Sprintf("pre-flight context budget exceeded (~%d calibrated tokens >= %d input budget of %d window); compaction could not free enough space",
+					after, inputBudget, ctxSize),
+			}
+		}
+	}
+
+	return "", false, nil
+}
+
+func performSubagentHandoff(ctx context.Context, sess *session.Session, onStreamChunk func(common.StreamResult), ctxSize, inputBudget int) string {
+	defer func() {
+		sess.MarkContextHandedOff()
+		notifySubagentHandoff(common.GetOrchestratorID(ctx))
+	}()
+
+	if ctxSize > 0 && inputBudget > 0 {
+		promptHeadroom := min(512, max(16, inputBudget/10))
+		promptBudget := max(1, inputBudget-promptHeadroom)
+		if sess.CalibratedEstimatedTokens() >= promptBudget {
+			truncTarget := max(1, promptBudget-promptHeadroom)
+			if getContextCompactor() != nil {
+				runContextCompaction(ctx, ContextCompactionRequest{
+					Session:              sess,
+					TruncateTailToTokens: truncTarget,
+				})
+			}
+			if sess.CalibratedEstimatedTokens() >= promptBudget {
+				_, _ = sess.TruncateOversizedToolResults(nil, truncTarget)
+			}
+		}
+	}
+
+	canStream := (ctxSize <= 0 || sess.CalibratedEstimatedTokens() < inputBudget) && ctx.Err() == nil && sess.Client() != nil
+	if canStream {
+		_ = sess.AddUserMessage(handoffPromptText)
+		streamCh, errCh := sess.StartStreamNoTools(ctx, nil)
+		acc, err := ConsumeStream(ctx, streamCh, errCh, onStreamChunk)
+		if err == nil && strings.TrimSpace(acc.Content) != "" {
+			_ = sess.AddAssistantMessageWithTools(acc.Content, acc.Reasoning, nil)
+			return acc.Content
+		}
+	}
+
+	return buildLocalHandoffDigest(sess)
+}
+
+func buildLocalHandoffDigest(sess *session.Session) string {
+	history := sess.HistorySnapshot()
+	var b strings.Builder
+	b.WriteString("## Completed Work\n")
+	b.WriteString("- Subagent stopped at context threshold before completing additional turns.\n")
+
+	var assistantSnippets []string
+	var toolCalls []string
+	var elidedIDs []string
+	seenTools := make(map[string]struct{})
+	seenIDs := make(map[string]struct{})
+
+	for _, msg := range history {
+		if msg.Role == "assistant" {
+			if txt := strings.TrimSpace(msg.Content.String()); txt != "" {
+				if len(txt) > 300 {
+					txt = strings.ToValidUTF8(txt[:300], "") + "..."
+				}
+				assistantSnippets = append(assistantSnippets, txt)
+			}
+			for _, tc := range msg.ToolCalls {
+				desc := tc.Function.Name
+				if args := strings.TrimSpace(tc.Function.Arguments); args != "" && len(args) <= 120 {
+					desc += "(" + args + ")"
+				}
+				if _, ok := seenTools[desc]; !ok {
+					seenTools[desc] = struct{}{}
+					toolCalls = append(toolCalls, desc)
+				}
+			}
+		}
+		txt := msg.Content.String()
+		for _, field := range strings.Fields(txt) {
+			if strings.HasPrefix(field, "id=") {
+				id := strings.TrimRight(strings.TrimPrefix(field, "id="), "],.;")
+				if id != "" {
+					if _, ok := seenIDs[id]; !ok {
+						seenIDs[id] = struct{}{}
+						elidedIDs = append(elidedIDs, id)
+					}
+				}
+			}
+		}
+	}
+
+	b.WriteString("\n## Key Findings\n")
+	if len(assistantSnippets) == 0 {
+		b.WriteString("- No completed assistant prose was recorded before handoff.\n")
+	} else {
+		start := len(assistantSnippets) - 3
+		if start < 0 {
+			start = 0
+		}
+		for _, s := range assistantSnippets[start:] {
+			fmt.Fprintf(&b, "- %s\n", strings.Join(strings.Fields(s), " "))
+		}
+	}
+
+	if len(toolCalls) > 0 {
+		b.WriteString("\n## Recent Tool Activity\n")
+		start := len(toolCalls) - 8
+		if start < 0 {
+			start = 0
+		}
+		for _, t := range toolCalls[start:] {
+			fmt.Fprintf(&b, "- %s\n", t)
+		}
+	}
+
+	if len(elidedIDs) > 0 {
+		b.WriteString("\n## Archived Records (recoverable via expand)\n")
+		for _, id := range elidedIDs {
+			fmt.Fprintf(&b, "- id=%s\n", id)
+		}
+	}
+
+	b.WriteString("\n## Remaining Work & Next Steps\n")
+	b.WriteString("- Review the summary above and spawn a fresh subagent if further investigation or edits are required.\n")
+	return b.String()
 }

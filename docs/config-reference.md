@@ -238,6 +238,7 @@ context-usage level that fires the auto-trigger.
 | `compaction-pressure-percent` | number | `80` | — | Context-usage percentage (`1–100`) at or above which `compaction-cache-guard` is overridden and proactive auto-compaction proceeds unconditionally. |
 | `jev-autocompact` | boolean | `false` | — | Run the full-history compaction (`/jev-compact-context` flow) automatically when context usage crosses `jev-autocompact-percent`. |
 | `jev-autocompact-percent` | number | `99` | — | Context-usage percentage that fires the auto-trigger; 1-100 valid, `0` = default, anything else warns and falls back. Each `models[]` entry can override it for the agents routed to that model (see the `models` entries schema below). |
+| `compaction-handoff-percent` | number | `80` | — | Context-usage percentage (`50–90`, `0` = default `80`) at which pre-flight compaction triggers and, if a subagent still cannot fit below it, initiates a no-tools handoff summarization turn before cleanly exiting to the orchestrator. Editable live in `/compaction`. |
 
 ### Legacy entries
 

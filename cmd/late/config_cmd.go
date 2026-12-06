@@ -922,6 +922,9 @@ func configResolveValue(cfg *appconfig.Config, key string) (value string, warnin
 		// only — printing it twice (once per key ResolveAutocompact answers)
 		// would read as two separate problems.
 		return strconv.Itoa(percent), w, true
+	case "compaction-handoff-percent":
+		v, w := appconfig.ResolveCompactionHandoffPercent(cfg)
+		return strconv.Itoa(v), w, true
 	case "compaction-cache-guard":
 		econ, w := appconfig.ResolveCompactionCacheEconomics(cfg)
 		return strconv.FormatBool(econ != nil), w, true
