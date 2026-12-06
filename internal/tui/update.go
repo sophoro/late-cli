@@ -2950,8 +2950,30 @@ func (m *Model) applyCommit(persist bool) (Model, tea.Cmd) {
 // VALUE, so cmd/late cannot reach CompactionApplies, JevAutocompact or
 // JevAutocompactPercent after startup, and the command goroutine that produced
 // them must not touch the Model either. It runs on the Update goroutine, from
-// the compactionEditResultMsg case, and it is also where CEditBusy is cleared.
+// the compactionEditResultMsg case, and it is also where CEditBusy is cleared —
+// and where the outcome's deferred live-Config mutation runs, for the same
+// one-writer reason (see below).
 func (m *Model) finishCompactionCommit(out CompactionEditOutcome) (Model, tea.Cmd) {
+	// THE SINGLE-WRITER PROPERTY, preserved deliberately: the shared
+	// *config.Config has no lock, and every other writer of it in this TUI runs
+	// here — the theme pick, `/infobar` and `/timestamps` each assign a field and
+	// hand the WHOLE struct to config.SaveConfig (which marshals every field, the
+	// compaction rows included), and the model picker above copies the whole
+	// struct. commit() cannot do this mutation itself: it runs on applyCommit's
+	// command goroutine, where it would be a second writer racing exactly those
+	// whole-struct reads and writes. So commit computes and writes the FILE off
+	// Update and hands the in-memory half back, and it lands here, ordered
+	// against every other access to the struct.
+	//
+	// It is called before the refresh below so the Model's copies
+	// (CompactionApplies, JevAutocompact*) describe the same document the Config
+	// now holds. nil on every refusal, no-change and `a` path, so this cannot
+	// record a write that did not happen. The accepted gap: if the program exits
+	// before this msg is delivered, the file is written and the in-memory Config
+	// is not — the process is going away, and the next start reads the file.
+	if out.CommitLive != nil {
+		out.CommitLive()
+	}
 	m.CEditBusy = false
 	if m.Focused != nil {
 		// Clear ONLY the in-flight notice: a commit that lands after the user

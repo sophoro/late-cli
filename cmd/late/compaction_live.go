@@ -73,22 +73,25 @@ type liveCompaction struct {
 	// main.go uses for diagSink and compactionPush. A live edit that ever
 	// mutates one of them has to widen this comment and the lock with it.
 	//
-	// TWO fields below the lock are still mutated once the program is running,
+	// TWO things below the lock are still mutated once the program is running,
 	// and this is that widening: commit() writes the COMPACTION/AUTOCOMPACT
 	// fields of appConfig (never the pointer itself, and never another key) once
 	// a save has succeeded, and moves toolsRegistered when it arms relocation.
-	// Both happen on the COMMIT's command goroutine — `a`/`y` return a tea.Cmd
-	// and the commit runs on it (internal/tui/update.go's applyCommit) — not on
-	// the Update goroutine, and not under this mutex either. The lock's own
-	// guarantee is untouched by that: what a walk or an admission reads is the
-	// four fields above, and a commit replaces those only through set()/setKnobs,
-	// both under this lock. Of the other readers of that Config, main's
-	// model-pick closure runs on Update and the subagent spawn closure on tool
-	// goroutines, and what they read is model and tool keys, which no draft
-	// touches; the applyDraftToConfig call in compaction_live_tui.go keeps the
-	// honest account of what DOES overlap. env, push, diag and shadowLog stay
-	// write-once before the program runs, and appConfig's pointer never moves
-	// after newLiveCompaction.
+	// toolsRegistered moves on the COMMIT's command goroutine — `a`/`y` return a
+	// tea.Cmd and the commit runs on it (internal/tui/update.go's applyCommit) —
+	// with no lock, exactly as it did before the editor existed. The appConfig
+	// fields do NOT: that mutation is handed back to the Update goroutine as
+	// outcome.CommitLive, so the Config keeps exactly one writer (the theme,
+	// /infobar, /timestamps and /model writers are all on Update). Neither is
+	// under this mutex, and the lock's own guarantee is untouched by either: what
+	// a walk or an admission reads is the four fields above, and a commit
+	// replaces those only through set()/setKnobs, both under this lock. Of the
+	// other readers of that Config, main's model-pick closure runs on Update and
+	// the subagent spawn closure on tool goroutines, and what they read is model
+	// and tool keys, which no draft touches; the out.CommitLive assignment in
+	// compaction_live_tui.go keeps the honest account of what DOES overlap.
+	// env, push, diag and shadowLog stay write-once before the program runs, and
+	// appConfig's pointer never moves after newLiveCompaction.
 	mu        sync.Mutex
 	mode      string // resolved, post-fallback: the enabled->shadow downgrade already happened
 	threshold float64
@@ -142,13 +145,14 @@ type liveCompaction struct {
 	// parallel one that only this file believes. commit() writes onto it only
 	// after SaveConfigTo's rename succeeded, and only through
 	// applyDraftToConfig, so the bytes and the in-memory values cannot disagree
-	// (the same commit-last discipline applySetupPlan uses). draft() reads it on
-	// the Update goroutine, and so does main()'s model-pick closure; the subagent
-	// spawn closure reads it on tool goroutines. A commit mutates the
-	// compaction/autocompact fields only — but from its own command goroutine,
-	// NOT from Update, so the old "every TUI-facing reader is on the writing
-	// thread" argument no longer holds. What that does and does not put in
-	// flight is stated at the applyDraftToConfig call in compaction_live_tui.go.
+	// (the same commit-last discipline applySetupPlan uses) — and it does NOT do
+	// that on the command goroutine: the mutation travels back to the TUI as
+	// outcome.CommitLive and runs on Update, where every other writer of this
+	// struct lives. draft() reads it on the Update goroutine, and so does
+	// main()'s model-pick closure; the subagent spawn closure reads it on tool
+	// goroutines, which is the pre-existing mismatch this does not resolve. What
+	// the deferral does and does not put in flight is stated at the
+	// out.CommitLive assignment in compaction_live_tui.go.
 	appConfig *appconfig.Config
 
 	// knobs is the resolved snapshot this holder was built from — the same

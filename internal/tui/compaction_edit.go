@@ -235,6 +235,27 @@ type CompactionEditOutcome struct {
 	// they live on the Model, which main no longer holds a pointer into.
 	Autocompact        bool
 	AutocompactPercent int
+
+	// CommitLive is the live-Config mutation commit() would have performed,
+	// DEFERRED so it runs on the Update goroutine: the drafted values written
+	// onto the shared *config.Config that the rest of the process reads (main.go
+	// hands ONE pointer to NewModel and to its compaction holder, so that struct
+	// is also m.AppConfig, which everything below writes).
+	//
+	// It is a callback rather than a line of commit() because that struct has no
+	// lock, and the goroutine that owns it is Update — the theme pick,
+	// /infobar and /timestamps each assign a field there and hand the WHOLE
+	// struct to config.SaveConfig (which marshals every field, the compaction
+	// rows included), and the model picker copies the whole struct there. commit
+	// runs on applyCommit's command goroutine, so doing it there was a data race
+	// against those writers. commit still computes the values and writes the
+	// FILE off Update; only the in-memory mutation comes back here, which is
+	// what keeps exactly one writer. finishCompactionCommit invokes it.
+	//
+	// It is nil unless the file write actually succeeded: an `a` commit, every
+	// refusal, and the no-change path all leave it unset, so the live Config
+	// cannot record a write that did not happen.
+	CommitLive func()
 }
 
 // compactionEditKind says what a row IS, which is what decides three separate

@@ -1133,6 +1133,114 @@ func TestCompactionEditorCommitRunsOffTheUpdateGoroutine(t *testing.T) {
 	}
 }
 
+// TestCompactionEditorRunsTheDeferredConfigMutationOnUpdate pins the other half
+// of the commit's goroutine split — the half
+// TestCompactionEditorCommitRunsOffTheUpdateGoroutine cannot see. The shared
+// *config.Config has no lock, so it has ONE writer by convention: Update, where
+// the theme pick, `/infobar` and `/timestamps` hand the WHOLE struct to
+// config.SaveConfig and the model picker copies it. commit() runs on a command
+// goroutine, so it hands its in-memory mutation back as outcome.CommitLive and
+// finishCompactionCommit runs it here.
+//
+// The ORDER is the assertion: "called eventually" would also pass a commit that
+// did the write itself, which is exactly the race.
+//
+//  1. pressing `y` runs nothing;
+//  2. RUNNING the returned Cmd — the command goroutine's half, where commit()
+//     lives — still runs nothing, and the message it produced carries the
+//     callback non-nil;
+//  3. delivering that message runs it exactly once, and the document it stands
+//     for is the one that moved.
+//
+// A nil CommitLive (every refusal, every `a`, every no-change commit) must
+// survive delivery too, which is the case every other test in this file has
+// always exercised and which the last block restates here.
+func TestCompactionEditorRunsTheDeferredConfigMutationOnUpdate(t *testing.T) {
+	m, _, stubs := compactionFixture(t, newCompactionDraft())
+
+	// Stands for main.go's shared document: the pointer the rest of the process
+	// reads, which only Update may write.
+	live := &config.Config{CompactionMode: config.CompactionModeShadow, CompactionThreshold: 0.42}
+	calls := 0
+	stubs.outcome = CompactionEditOutcome{
+		Applied: true, Saved: true, Applies: true,
+		Mode: config.CompactionModeEnabled,
+		CommitLive: func() {
+			calls++
+			live.CompactionMode = config.CompactionModeEnabled
+			live.CompactionThreshold = 0.33
+		},
+	}
+
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	inFlight, ok := updated.(Model)
+	if !ok {
+		t.Fatalf("Update returned %T, want tui.Model", updated)
+	}
+	if cmd == nil {
+		t.Fatal("`y` returned no tea.Cmd: with no command goroutine there is nothing to hand the mutation back from")
+	}
+	if calls != 0 {
+		t.Fatalf("Update ran the deferred Config mutation %d time(s) before any command ran", calls)
+	}
+
+	// 2. The command goroutine's half, stopped at the message.
+	msgs := compactionCmdMsgs(t, cmd)
+	if calls != 0 {
+		t.Fatalf("running the commit's command ran the live-Config mutation itself (%d call(s)): commit() is off Update, and that is the second writer CommitLive exists to remove", calls)
+	}
+	if live.CompactionThreshold != 0.42 {
+		t.Errorf("the shared Config moved before its message was delivered: %v, want the previous 0.42", live.CompactionThreshold)
+	}
+	var carried CompactionEditOutcome
+	found := false
+	for _, msg := range msgs {
+		if result, ok := msg.(compactionEditResultMsg); ok {
+			carried, found = result.out, true
+		}
+	}
+	if !found {
+		t.Fatal("the commit's command produced no compactionEditResultMsg")
+	}
+	if carried.CommitLive == nil {
+		t.Fatal("the outcome the message carried has no CommitLive, so the live Config will never agree with the file the commit wrote")
+	}
+
+	// 3. Delivery is what runs it — once, and no earlier.
+	done := inFlight
+	for _, msg := range msgs {
+		nextModel, _ := done.Update(msg)
+		next, ok := nextModel.(Model)
+		if !ok {
+			t.Fatalf("Update(%T) returned %T, want tui.Model", msg, nextModel)
+		}
+		done = next
+	}
+	if calls != 1 {
+		t.Fatalf("delivering the commit's message ran CommitLive %d time(s), want exactly 1", calls)
+	}
+	if live.CompactionMode != config.CompactionModeEnabled || live.CompactionThreshold != 0.33 {
+		t.Errorf("after delivery the shared Config says %q/%v, want enabled/0.33", live.CompactionMode, live.CompactionThreshold)
+	}
+	if done.CEditBusy {
+		t.Error("the delivered commit left the screen busy")
+	}
+
+	// A nil callback is the ordinary outcome, not a crash: refusals, `a` and
+	// no-change commits all leave it unset.
+	stubs.outcome = CompactionEditOutcome{Applied: true, Mode: config.CompactionModeShadow}
+	after := compactionPressCommit(t, done, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if calls != 1 {
+		t.Errorf("a nil-CommitLive commit invoked the previous one again (%d call(s))", calls)
+	}
+	if after.CEditBusy {
+		t.Error("the second commit left the screen busy")
+	}
+	if after.CEditOutcome == nil || !after.CEditOutcome.Applied {
+		t.Errorf("the nil-CommitLive outcome did not land: %+v", after.CEditOutcome)
+	}
+}
+
 // TestCompactionEditorLongRefusalWraps is the other half of "the refusal is the
 // answer": it has to be READABLE.
 //

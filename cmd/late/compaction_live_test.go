@@ -41,6 +41,14 @@ package main
 //     dropped" — the warning was unreachable on the one save it exists for.
 //     The probe now runs before the backup/write. TestCommitWarnsAboutKeysASaveDrops
 //     is its regression guard: it fails against the old ordering.
+//   - FIXED, in compaction_live_tui.go / internal/tui: commit() no longer writes
+//     the SHARED *appconfig.Config from its own command goroutine. It writes the
+//     file there and returns the in-memory mutation as Outcome.CommitLive, which
+//     internal/tui's finishCompactionCommit runs on Update — the Config's one
+//     writer, where the theme/infobar/timestamps whole-struct saves and the model
+//     picker's whole-struct copy live. TestCommitDefersTheLiveConfigMutationToUpdate
+//     pins both sides of that handoff; the tests that used to read the live Config
+//     straight after commit() now invoke out.CommitLive(), which is what Update does.
 //   - PINNED AS BEHAVIOUR (TestCommitOnAFirstInstallWritesTheResolvedDefaults):
 //     an untouched draft on a machine with no config.json writes seven defaulted
 //     keys rather than reporting "no changes … no file, directory or backup was
@@ -1408,6 +1416,14 @@ func TestCommitWritesOnlyTheDraftedKeys(t *testing.T) {
 
 	// And the live Config the rest of the process reads moved with the file:
 	// "what was written" and "what this run believes" must not be editable apart.
+	// The move happens when Update runs the mutation commit handed back (see
+	// internal/tui/update.go's finishCompactionCommit), so this direct-call test
+	// plays that half itself — TestCommitDefersTheLiveConfigMutationToUpdate pins
+	// that it has not happened BEFORE the call.
+	if out.CommitLive == nil {
+		t.Fatal("a saved outcome carries no CommitLive: nothing will move the live Config, so the file and this run's reads disagree")
+	}
+	out.CommitLive()
 	if f.cfg.CompactionThreshold != 0.33 || f.cfg.CompactionMode != appconfig.CompactionModeEnabled {
 		t.Errorf("the attached Config still says %q/%v after a save; the file says 0.33/enabled",
 			f.cfg.CompactionMode, f.cfg.CompactionThreshold)
@@ -1417,6 +1433,174 @@ func TestCommitWritesOnlyTheDraftedKeys(t *testing.T) {
 	if len(added) != 1 || added[0] != f.configPath+".bak" {
 		t.Errorf("the save created %v, want only %s.bak", added, f.configPath)
 	}
+}
+
+// TestCommitDefersTheLiveConfigMutationToUpdate is the single-writer pin: the
+// shared *appconfig.Config has exactly one writer — the TUI's Update goroutine —
+// and commit() is NOT it. So commit computes and writes the FILE on its command
+// goroutine and hands the in-memory mutation back as outcome.CommitLive, which
+// internal/tui/update.go's finishCompactionCommit invokes.
+//
+// The assertions are ordered across the handoff, which is what makes them say
+// anything:
+//
+//   - after running the Cmd (commit() itself) and BEFORE delivering its msg, the
+//     destination file holds the drafted values while the live Config still
+//     holds the OLD ones, and outcome.CommitLive is non-nil;
+//   - delivering the msg (calling what finishCompactionCommit calls) is what puts
+//     the new values in the live Config;
+//   - on a save refusal, an `a` (apply-only) commit and a no-change commit,
+//     CommitLive is nil and the live Config never moves — so the Config can
+//     never record a write that did not happen, which is the half of
+//     TestCommitWritesOnlyTheDraftedKeys' promise that a mutation-on-Update still
+//     has to keep.
+//
+// These tests call commit() directly, so "ran the Cmd, have not delivered the
+// msg" is spelled "commit() returned, CommitLive not yet called" — the same
+// window Bubble Tea's program sits in between the command goroutine finishing
+// and Update taking the message.
+func TestCommitDefersTheLiveConfigMutationToUpdate(t *testing.T) {
+	t.Run("a saved commit moves the file, never the live Config, until Update runs it", func(t *testing.T) {
+		f := newLiveWriteFixture(t, liveSeedJSON)
+		l := f.holder(t)
+		if f.cfg.CompactionThreshold != 0.42 || f.cfg.CompactionMode != appconfig.CompactionModeShadow {
+			t.Fatalf("the fixture's live Config says %q/%v, want the seed's shadow/0.42",
+				f.cfg.CompactionMode, f.cfg.CompactionThreshold)
+		}
+
+		d := l.draft()
+		d.Threshold = 0.33
+		d.Mode = appconfig.CompactionModeEnabled
+		out := l.commit(d, true) // the tea.Cmd's body, off Update
+		if out.Refused != "" || !out.Saved {
+			t.Fatalf("the save did not happen: %+v", out)
+		}
+
+		// The file it wrote is already the new one — the deferral is only ever
+		// about the in-memory document.
+		raw, err := os.ReadFile(f.configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", f.configPath, err)
+		}
+		var written map[string]any
+		if err := json.Unmarshal(raw, &written); err != nil {
+			t.Fatalf("the written file does not parse: %v\n%s", err, raw)
+		}
+		if written[planKeyThreshold] != 0.33 || written[planKeyMode] != appconfig.CompactionModeEnabled {
+			t.Errorf("the file is not the drafted one yet: %s=%v %s=%v", planKeyThreshold, written[planKeyThreshold], planKeyMode, written[planKeyMode])
+		}
+
+		// THE RACE THIS CLOSES, asserted before anything else: an Update-side
+		// reader (whole-struct SaveConfig, the model picker's
+		// `stagedConfig := *m.AppConfig`) still sees the OLD values at this
+		// instant, because nothing but Update may write that struct.
+		if f.cfg.CompactionThreshold != 0.42 || f.cfg.CompactionMode != appconfig.CompactionModeShadow {
+			t.Errorf("commit() mutated the live Config on its command goroutine: %q/%v — Update is the only writer, which is why the mutation is returned, not applied",
+				f.cfg.CompactionMode, f.cfg.CompactionThreshold)
+		}
+		if out.CommitLive == nil {
+			t.Fatal("a saved outcome carries no CommitLive: the file moved and nothing will ever move the live Config with it")
+		}
+
+		// Delivering the msg (what finishCompactionCommit does) lands it.
+		out.CommitLive()
+		if f.cfg.CompactionThreshold != 0.33 || f.cfg.CompactionMode != appconfig.CompactionModeEnabled {
+			t.Errorf("after CommitLive the live Config says %q/%v, want enabled/0.33: the file and this run's reads cannot be edited apart",
+				f.cfg.CompactionMode, f.cfg.CompactionThreshold)
+		}
+		// And the value it applied to the holder is the same pair — the holder
+		// took the draft on the command goroutine, and the Config now agrees.
+		if got := l.snapshot(); got.threshold != 0.33 || got.mode != appconfig.CompactionModeEnabled {
+			t.Errorf("the holder says %q/%v while the Config says %q/%v", got.mode, got.threshold, f.cfg.CompactionMode, f.cfg.CompactionThreshold)
+		}
+		// The deferred call copies what it stores. It runs LATER, over a draft the
+		// screen keeps editing, so a Config that shared the draft's map would be
+		// edited by keystrokes long after the file was written.
+		d.Thresholds["tool:read"] = 0.9
+		if f.cfg.CompactionThresholds["tool:read"] == 0.9 {
+			t.Error("CommitLive stored the draft's own override map: the editor can still write a saved document")
+		}
+	})
+
+	t.Run("a refused save hands back nothing and leaves the Config alone", func(t *testing.T) {
+		f := newLiveWriteFixture(t, liveSeedJSON)
+		// An EPHEMERAL destination: the hot apply happens, the write is refused,
+		// so this is the path where a mutation handed back anyway would be a
+		// Config that describes a file nobody wrote.
+		env := f.env
+		env.Durability = configenv.EphemeralCopy
+		if i, ok := layerIndex(env, configenv.LayerUser); ok {
+			env.Layers[i].Writable = false
+		}
+		r := resolveCompactionKnobsFrom(f.cfg)
+		l := newLiveCompaction(f.cfg, env, r.mode, r.threshold)
+		l.attach(compaction.NewOfflinePipeline(compaction.PipelineOptions{}), compaction.NewStore(), nil, nil, "typesafe", false, nil)
+
+		d := l.draft()
+		d.Threshold = 0.33
+		d.Layer = string(configenv.LayerUser)
+		out := l.commit(d, true)
+		if out.Refused == "" {
+			t.Fatal("an ephemeral destination accepted the save; the case proves nothing")
+		}
+		if !out.Applied {
+			t.Error("Applied = false: the hot-apply half happened, so the nil CommitLive below is a claim about the SAVE, not about the commit being inert")
+		}
+		if out.CommitLive != nil {
+			t.Error("a refused save still hands Update a live-Config mutation: the in-memory document would claim a write the file never got")
+		}
+		if f.cfg.CompactionThreshold != 0.42 {
+			t.Errorf("the live Config moved on a refused save: %v, want the seed's 0.42", f.cfg.CompactionThreshold)
+		}
+		if _, added := pathDiff(f.baseline, planTreePaths(t, f.root)); len(added) != 0 {
+			t.Errorf("the refused save created %v", added)
+		}
+	})
+
+	t.Run("apply-only hands back nothing", func(t *testing.T) {
+		// `a` writes no file, so it owes the live Config nothing — even though
+		// it applied, and even though the holder now differs from the file.
+		f := newLiveWriteFixture(t, liveSeedJSON)
+		l := f.holder(t)
+
+		d := l.draft()
+		d.Threshold = 0.33
+		applied := l.commit(d, false)
+		if applied.Refused != "" || !applied.Applied || applied.Saved {
+			t.Fatalf("`a` should have applied without saving: %+v", applied)
+		}
+		if applied.CommitLive != nil {
+			t.Error("`a` hands back a live-Config mutation: nothing was written, so the document the rest of the process reads must not move")
+		}
+		if f.cfg.CompactionThreshold != 0.42 {
+			t.Errorf("`a` moved the live Config to %v, want the file's 0.42", f.cfg.CompactionThreshold)
+		}
+		if _, added := pathDiff(f.baseline, planTreePaths(t, f.root)); len(added) != 0 {
+			t.Errorf("`a` wrote to disk: %v", added)
+		}
+	})
+
+	t.Run("a no-change commit hands back nothing", func(t *testing.T) {
+		// Its own fixture and holder: an EDITED holder whose file was never
+		// written differs from the document by design, and that difference is a
+		// write waiting to happen, not the no-op this case is about.
+		f := newLiveWriteFixture(t, liveSeedJSON)
+		l := f.holder(t)
+
+		unchanged := l.commit(l.draft(), true)
+		if unchanged.Refused != "" || unchanged.Saved {
+			t.Fatalf("an unchanged draft should be a reported no-op: %+v", unchanged)
+		}
+		if unchanged.CommitLive != nil {
+			t.Error("a no-change commit hands back a live-Config mutation, so an in-process read would change with no file behind the change")
+		}
+		if f.cfg.CompactionThreshold != 0.42 {
+			t.Errorf("the no-change commit moved the live Config to %v", f.cfg.CompactionThreshold)
+		}
+		if _, added := pathDiff(f.baseline, planTreePaths(t, f.root)); len(added) != 0 {
+			t.Errorf("the no-change commit wrote to disk: %v", added)
+		}
+	})
 }
 
 // TestCommitBacksUpTheBytesItReplaces is the promise that makes a config write
@@ -1475,6 +1659,14 @@ func TestCommitIsIdempotent(t *testing.T) {
 	if first.Refused != "" || !first.Saved {
 		t.Fatalf("the first save should have written: %+v", first)
 	}
+	// The half Update does: the saved outcome carries the live-Config mutation,
+	// and the second `y` is a no-op only once that has run (the file was already
+	// written when commit returned). A test that skipped it would be re-discovering
+	// the deferred write rather than testing idempotence.
+	if first.CommitLive == nil {
+		t.Fatal("the first save returned no CommitLive, so nothing can bring the live Config up to date")
+	}
+	first.CommitLive()
 	bakBefore, err := os.ReadFile(first.BackupPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s): %v", first.BackupPath, err)

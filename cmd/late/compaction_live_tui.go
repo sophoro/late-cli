@@ -35,7 +35,10 @@
 // gate so the gate's KeepThreshold cannot be overwritten by a stale value; and
 // the live Config is written onto only after SaveConfigTo's rename succeeded,
 // through the SAME helper that staged the bytes, so "what was written" and
-// "what the process now believes" cannot be edited apart.
+// "what the process now believes" cannot be edited apart. That last step is
+// handed BACK to the Update goroutine as outcome.CommitLive rather than done
+// here — commit is off Update, and the Config has one writer — so the ordering
+// it describes is unchanged and only the thread moves.
 package main
 
 import (
@@ -290,6 +293,14 @@ func (l *liveCompaction) draft() tui.CompactionDraft {
 // field (Applied, Mode, Applies, Autocompact*) is set on the
 // save-refused-but-applied path too: the hot-apply half really happened, and
 // the TUI needs those values to keep its footer and its trigger honest.
+//
+// WHICH GOROUTINE, because the last step of that list is the one that cannot
+// happen here: commit runs on applyCommit's COMMAND goroutine (it publishes
+// pipeline status and pushes footer facts with p.Send, whose only reader is
+// Update), while the shared *appconfig.Config it also has to update has one
+// writer by convention — Update. So the file write stays here and the in-memory
+// mutation leaves as outcome.CommitLive for Update to run; see the note at that
+// assignment. Nothing else about the order below moves.
 func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.CompactionEditOutcome {
 	if l == nil {
 		return tui.CompactionEditOutcome{Refused: commitRefusalNoHolder}
@@ -532,47 +543,40 @@ func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.Compact
 		return out
 	}
 
-	// The write is a fact: commit it onto the LIVE config through the same
-	// helper that produced the bytes, so an in-process read agrees with the
-	// file from here on.
+	// The write is a fact, and the in-memory Config has to agree with it — but
+	// not from this goroutine. The shared *appconfig.Config has no lock, so by
+	// convention it has exactly ONE writer: the Update goroutine, where the theme
+	// pick, `/infobar` and `/timestamps` assign into m.AppConfig and then call
+	// config.SaveConfig, which MARSHALS EVERY FIELD (the compaction rows
+	// included), and where the model picker copies the whole struct. This commit
+	// runs on applyCommit's COMMAND goroutine, so it computes the values and
+	// writes the file here and hands the in-memory mutation back to Update as
+	// out.CommitLive (internal/tui/update.go's finishCompactionCommit invokes
+	// it). It is set only here, after the rename succeeded — every refusal above
+	// and the no-change path leave it nil, and the live Config stays exactly as
+	// it was. Capturing `d` is safe: applyCommit hands commit a Clone the command
+	// goroutine owns, and applyDraftToConfig copies the map, the slice and the
+	// tri-state on assignment, so the live Config never ends up sharing storage
+	// with the editor's draft.
 	//
-	// WHICH GOROUTINE, stated plainly, because the invariant this line used to
-	// rest on is gone: this is the commit's COMMAND goroutine (tui.applyCommit
-	// hands the commit to a tea.Cmd), not the Update goroutine, and
-	// *appconfig.Config has no lock. The readers of that same struct are on
-	// their own threads: main.go's subagent-spawn closure calls
-	// appConfig.GetModelForAgent on tool goroutines, draft() reads
-	// jev-autocompact* out of it on Update when the editor opens, and a theme
-	// pick / `/infobar` / `/timestamps` on Update assigns into m.AppConfig and
-	// calls config.SaveConfig, which MARSHALS EVERY FIELD — the compaction rows
-	// included.
+	// ACCEPTED CONSEQUENCE: if the program quits before the Cmd's msg is
+	// delivered, the file IS written and the in-memory Config is not updated. The
+	// process is exiting, and the next start reads the file.
 	//
-	// Is that a NEW hazard? The pattern is not: a runtime write to the shared
-	// *Config with no synchronisation, against off-Update readers, is what the
-	// /model picker has always done (update.go assigns
-	// m.AppConfig.AgentModels — the whole map — while that spawn closure reads
-	// it). What is new is only the writer's thread, and the one pairing that
-	// moved away from Update creates: this loop against Update's own
-	// whole-struct SaveConfig, which used to be excluded by both sides running
-	// on Update. It is a real data race in the Go sense, and `-race` would
-	// report it if a theme/infobar/timestamps save overlapped a compaction save.
-	//
-	// Why no behaviour rides on it: for the RUNNING process the compaction
-	// holder is authoritative, not appConfig. Every mode/threshold/gate/retrieval
-	// read goes through snapshot()/knobState() under l.mu, and a commit installs
-	// its own values through set()/setKnobs, also under that lock, before this
-	// line — nothing at runtime re-resolves a compaction key out of the shared
-	// Config, and the auto-trigger reads the Model's jev-autocompact
-	// fields, which finishCompactionCommit refreshes on Update. So a torn read of
-	// a compaction field cannot change what this process does. The residual is a
-	// FILE hazard, not a behaviour one, and it is narrow: a save from the theme
-	// or toggle path, racing this loop, can marshal a mix of old and new
-	// compaction rows into config.json (two unsynchronised whole-document writers
-	// already win or lose the file wholesale; this adds the chance that one of
-	// them is half-applied). Making it safe is a mutex on Config, or routing
-	// every TUI save through one serialised writer — both beyond this file, and
-	// neither should be inferred from this comment as already done.
-	applyDraftToConfig(l.appConfig, d)
+	// What this does NOT fix, so nobody reads it as "Config is thread-safe":
+	// main.go's subagent-spawn closure reads appConfig (GetModelForAgent) on TOOL
+	// goroutines while Update writes it. That mismatch predates this file — the
+	// /model picker has always assigned m.AppConfig.AgentModels on Update against
+	// those readers — and it stays exactly as it was. Nor does commit become a
+	// synchronised READER: it still copies this document (configDeepCopyConfig)
+	// to stage the bytes, off Update, so a theme or `/model` save landing
+	// mid-staging can still be mixed into what gets written. That residual is
+	// about BYTES reaching the file, never about what this session does: for the
+	// running process the HOLDER is authoritative, not appConfig. Every
+	// mode/threshold/gate/retrieval read goes through snapshot()/knobState()
+	// under l.mu, and this commit already installed its values there through
+	// set()/setKnobs.
+	out.CommitLive = func() { applyDraftToConfig(l.appConfig, d) }
 	out.Saved = true
 	out.WrittenPath = dest
 	out.BackupPath = backupPath
@@ -645,10 +649,16 @@ func (l *liveCompaction) armRelocationTools() {
 // applyDraftToConfig writes every key the draft edits onto cfg, and is the ONLY
 // place a draft reaches an appconfig.Config. commit() calls it twice — once on
 // the staged copy that becomes the file's bytes, once on the live config after
-// the rename — and that single helper behind both is the whole reason "what was
-// written" and "what the process now believes" cannot be edited apart: a field
-// added to the draft has one place to be handled, and forgetting it fails both
-// the file and the in-memory read identically.
+// the rename (deferred onto Update through outcome.CommitLive) — and that single
+// helper behind both is the whole reason "what was written" and "what the
+// process now believes" cannot be edited apart: a field added to the draft has
+// one place to be handled, and forgetting it fails both the file and the
+// in-memory read identically.
+//
+// The copying below is also what lets that second call happen LATER: the draft
+// it captured keeps being edited by the screen in the meantime, so a call that
+// aliased d's map, slice or *bool into the live Config would let the editor
+// change a saved document after the save.
 //
 // It writes the draft's values as-given (the editor validated them at entry),
 // including an empty CompactionMode or a 0 threshold — the draft is what the
