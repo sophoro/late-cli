@@ -64,6 +64,14 @@ func SaveSessionMeta(meta SessionMeta) error {
 		tmpFile.Close()
 		return fmt.Errorf("failed to write to temp file: %w", err)
 	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to chmod temp file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to sync temp file: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file: %w", err)
 	}
@@ -71,6 +79,7 @@ func SaveSessionMeta(meta SessionMeta) error {
 	if err := os.Rename(tmpFile.Name(), metaPath); err != nil {
 		return fmt.Errorf("failed to rename temp file: %w", err)
 	}
+	syncDir(sessionsDir)
 
 	return nil
 }

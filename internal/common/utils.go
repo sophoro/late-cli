@@ -27,14 +27,26 @@ func ApplyOptionalSection(text, name string, keep bool) string {
 	return re.ReplaceAllString(text, "")
 }
 
-// EstimateTokenCount returns the true cl100k_base BPE token count for text.
-// cl100k_base is the de-facto reference tokenizer used by OpenAI-compatible
-// APIs, so the displayed count matches what the model's context window sees.
-// It falls back to a character heuristic only if the embedded vocab fails to
-// load (it should not).
+// maxExactBPEBytes bounds exact tiktoken-go (dlclark/regexp2) tokenization so
+// multi-megabyte payloads never stall the process or mutex holders for minutes.
+const maxExactBPEBytes = 256 * 1024
+
+func estimateLargeStringTokens(text string) int {
+	tokens := (len(text) + 2) / 3
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
+}
+
+// EstimateTokenCount returns the true cl100k_base BPE token count for text up to
+// maxExactBPEBytes, and a fast conservative bound above that threshold.
 func EstimateTokenCount(text string) int {
 	if text == "" {
 		return 0
+	}
+	if len(text) > maxExactBPEBytes {
+		return estimateLargeStringTokens(text)
 	}
 	enc, err := bpe()
 	if err != nil || enc == nil {
@@ -46,10 +58,13 @@ func EstimateTokenCount(text string) int {
 }
 
 // EstimateTokenCountFast estimates token count using a fast character heuristic
-// if BPE vocabulary is still loading in background.
+// if BPE vocabulary is still loading in background or text exceeds maxExactBPEBytes.
 func EstimateTokenCountFast(text string) int {
 	if text == "" {
 		return 0
+	}
+	if len(text) > maxExactBPEBytes {
+		return estimateLargeStringTokens(text)
 	}
 	if enc := bpeIfReady(); enc != nil {
 		return len(enc.Encode(text, nil, nil))
@@ -96,25 +111,47 @@ type tokenEstimator func(string) int
 // share, so the two can only ever disagree on per-token precision, never on
 // which fields count.
 func estimateMessageTokensWith(msg client.ChatMessage, est tokenEstimator) int {
-	tokens := est(msg.Content.String()) + est(msg.ReasoningContent)
+	tokens := est(msg.ReasoningContent) + est(msg.ToolCallID)
+	if len(msg.Content.Parts) > 0 {
+		for _, p := range msg.Content.Parts {
+			switch p.Type {
+			case client.ContentPartText:
+				tokens += est(p.Text)
+			case client.ContentPartImageURL:
+				partTok := 85
+				if p.ImageURL != nil && len(p.ImageURL.URL) > 0 {
+					if urlTok := (len(p.ImageURL.URL) + 3) / 4; urlTok > partTok {
+						partTok = urlTok
+					}
+				}
+				tokens += partTok
+			default:
+				partTok := est(p.Text)
+				if partTok < 16 {
+					partTok = 16
+				}
+				tokens += partTok
+			}
+		}
+	} else {
+		tokens += est(msg.Content.Text)
+	}
 	for _, tc := range msg.ToolCalls {
-		tokens += est(tc.Function.Name) + est(tc.Function.Arguments)
+		tokens += est(tc.ID) + est(tc.Function.Name) + est(tc.Function.Arguments)
 	}
 	return tokens + 4
 }
 
 // estimateToolDefinitionTokensWith estimates tokens used by tool
-// definitions, counting name and description with est and the JSON
-// parameters as raw bytes/4, plus the base overhead for the tools block
-// (none when there are no tools).
+// definitions, counting name, description, and JSON parameters with est,
+// plus the base overhead for the tools block (none when there are no tools).
 func estimateToolDefinitionTokensWith(tools []client.ToolDefinition, est tokenEstimator) int {
 	if len(tools) == 0 {
 		return 0
 	}
 	total := 0
 	for _, t := range tools {
-		total += est(t.Function.Name) + est(t.Function.Description)
-		total += len(t.Function.Parameters) / 4
+		total += est(t.Function.Name) + est(t.Function.Description) + est(string(t.Function.Parameters))
 	}
 	return total + 10 // Base overhead for tools block
 }

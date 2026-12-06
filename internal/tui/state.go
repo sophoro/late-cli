@@ -273,7 +273,10 @@ type Model struct {
 	// CompactionRunning is the shared in-flight guard: exactly one
 	// CompactContext run (manual command or auto-trigger) may execute at a
 	// time. Set when the run is dispatched, cleared by compactionResultMsg.
-	CompactionRunning bool
+	CompactionRunning     bool
+	compactionCancel      context.CancelFunc
+	compactionEpoch       uint64
+	activeCompactionEpoch uint64
 
 	// CompactionApplies reports that the session's compaction mode is
 	// "enabled" — the mode whose runs actually rewrite (shrink) history.
@@ -442,8 +445,10 @@ type Model struct {
 	CommitDetail  string // Full commit detail when viewing a single commit
 
 	// Rewind view
-	RewindEntries []RewindEntry
-	RewindIndex   int
+	RewindEntries       []RewindEntry
+	RewindIndex         int
+	RewindHistoryGen    uint64
+	RewindHasHistoryGen bool
 
 	// Slash-command autocomplete
 	ShowAutocomplete   bool

@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"late/internal/client"
 	"late/internal/common"
@@ -9,6 +10,21 @@ import (
 	"path/filepath"
 	"time"
 )
+
+// ErrEmptyHistoryFile is returned when an existing history file on disk has 0 bytes.
+var ErrEmptyHistoryFile = errors.New("history file is empty (0 bytes)")
+
+// saveHistoryFn is a package-internal test hook for SaveHistory.
+var saveHistoryFn = SaveHistory
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
 
 // SaveHistory atomically saves the chat history to the specified path.
 func SaveHistory(path string, history []client.ChatMessage) error {
@@ -36,6 +52,14 @@ func SaveHistory(path string, history []client.ChatMessage) error {
 		tmpFile.Close()
 		return fmt.Errorf("failed to write to temp file: %w", err)
 	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to chmod temp file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to sync temp file: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file: %w", err)
 	}
@@ -44,6 +68,7 @@ func SaveHistory(path string, history []client.ChatMessage) error {
 	if err := os.Rename(tmpFile.Name(), path); err != nil {
 		return fmt.Errorf("failed to rename temp file: %w", err)
 	}
+	syncDir(dir)
 
 	return nil
 }
@@ -59,12 +84,12 @@ func LoadHistory(path string) ([]client.ChatMessage, error) {
 		return nil, fmt.Errorf("failed to read history file: %w", err)
 	}
 
-	// A zero-length file holds zero messages: treat it like a missing file
-	// instead of a hard unmarshal failure ("unexpected end of JSON input")
-	// that would brick resume for a file late itself never writes empty
-	// (SaveHistory only ever renames complete documents over the target).
+	// An existing zero-length file is a torn/crashed file rather than valid
+	// empty history (SaveHistory only renames synced complete JSON arrays).
+	// Return ErrEmptyHistoryFile so LoadHistoryRecovering surfaces a warning
+	// instead of silently wiping a session.
 	if len(data) == 0 {
-		return []client.ChatMessage{}, nil
+		return nil, fmt.Errorf("history file %s: %w", path, ErrEmptyHistoryFile)
 	}
 
 	var history []client.ChatMessage
@@ -76,14 +101,12 @@ func LoadHistory(path string) ([]client.ChatMessage, error) {
 }
 
 // LoadHistoryRecovering loads the chat history like LoadHistory, but when
-// the load of a NON-EMPTY file fails — a corrupt or truncated document
-// (external edit, filesystem damage, a file from an older broken build) —
-// it first preserves the raw bytes at <path>.corrupt-<timestamp> so the
+// loading an existing file fails — a corrupt, truncated, or 0-byte document —
+// it first preserves non-empty raw bytes at <path>.corrupt-<timestamp> so the
 // caller's subsequent empty-start + first save cannot destroy them, and
 // records the failure in the critical-error log. The load error is still
 // returned; callers decide what to do (the resume path warns and starts
-// empty). A zero-length file is not corruption: LoadHistory already treats
-// it as an empty history, and no backup is made.
+// empty).
 func LoadHistoryRecovering(path string) ([]client.ChatMessage, error) {
 	history, err := LoadHistory(path)
 	if err == nil {

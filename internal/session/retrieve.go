@@ -20,11 +20,10 @@ import (
 // or disk: the block is request-scoped and every call overwrites it.
 
 // retrievedContextRole is the role of the ephemeral retrieved-context
-// message. "system" marks the block as harness-injected context rather
-// than a user turn (a trailing user message would read as a fresh prompt);
-// the message exists only in the outgoing request copy, so the transcript
-// is never polluted either way.
-const retrievedContextRole = "system"
+// message. Using "user" (coalesced into an adjacent user turn by
+// SanitizeForRequest) avoids emitting a trailing role="system" message after
+// conversation turns while keeping s.History and the frozen head intact.
+const retrievedContextRole = "user"
 
 // InjectRetrieved scores the store's digest against the session's current
 // task through p.Retrieve and stages the results for the next StartStream

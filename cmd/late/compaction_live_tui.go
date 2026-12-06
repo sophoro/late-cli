@@ -243,6 +243,9 @@ func (l *liveCompaction) draft() tui.CompactionDraft {
 	// or guessing it here would break the one thing the row exists to say.
 	d.Backend = l.backend
 	d.Autocompact, d.AutocompactPercent, _ = appconfig.ResolveAutocompact(l.appConfig)
+	if l.appConfig != nil {
+		d.BaseConfig = l.appConfig.Clone()
+	}
 	// The write destination defaults to the file this run would actually edit:
 	// configenv's own EditThis() answer is the project file inside a throwaway
 	// container (the only path that both survives the run and is writable from
@@ -457,11 +460,15 @@ func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.Compact
 		out.Refused = commitRefusalNoDest
 		return out
 	}
-	if l.appConfig == nil {
-		out.Refused = commitRefusalNoConfig
-		return out
+	base := d.BaseConfig
+	if base == nil {
+		if l.appConfig == nil {
+			out.Refused = commitRefusalNoConfig
+			return out
+		}
+		base = configDeepCopyConfig(l.appConfig)
 	}
-	if l.appConfig.Degraded {
+	if base.Degraded {
 		out.Refused = fmt.Sprintf(commitRefusalDegraded, dest)
 		return out
 	}
@@ -486,9 +493,9 @@ func (l *liveCompaction) commit(d tui.CompactionDraft, persist bool) tui.Compact
 	// staged-copy-then-swap idiom stageSetupPlan exists for), and compute the
 	// diff from THAT pair: "does a write change anything?" is a question about
 	// the bytes, answered against the document the user has.
-	staged := configDeepCopyConfig(l.appConfig)
+	staged := base.Clone()
 	applyDraftToConfig(staged, d)
-	edited := draftedConfigDiffKeys(staged, l.appConfig)
+	edited := draftedConfigDiffKeys(staged, base)
 	if len(edited) == 0 {
 		// Reported, not refused: the values ARE applied. And provably nothing
 		// was created — this returns before backupConfigFile and before

@@ -157,6 +157,11 @@ type CompactionDraft struct {
 	// value that is correct and still doing nothing for the next hour is the
 	// other way to earn a "nothing happened" report.
 	FlagOverrides []string
+
+	// BaseConfig carries an isolated deep copy of Model.AppConfig captured on
+	// the Update goroutine in applyCommit so the async commit worker never reads
+	// live AppConfig concurrently with Update mutations.
+	BaseConfig *appconfig.Config
 }
 
 // Clone returns a copy of the draft that shares no storage with it.
@@ -182,6 +187,9 @@ func (d CompactionDraft) Clone() CompactionDraft {
 	if d.QuarantineRejected != nil {
 		rejected := *d.QuarantineRejected
 		out.QuarantineRejected = &rejected
+	}
+	if d.BaseConfig != nil {
+		out.BaseConfig = d.BaseConfig.Clone()
 	}
 	return out
 }

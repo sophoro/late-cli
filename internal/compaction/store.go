@@ -462,8 +462,29 @@ func (s *Store) PutRecord(rec Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if stored, inserted := s.upsertLocked(rec, false); inserted {
-		s.persistLocked(*stored)
+		_ = s.persistLocked(*stored)
 	}
+}
+
+// PutRecordChecked stores rec under rec.ID and returns any backing-file
+// persistence error. If persistence fails for a newly inserted record, the
+// in-memory insertion is rolled back so callers never emit pointers to
+// non-durable records.
+func (s *Store) PutRecordChecked(rec Record) error {
+	if s == nil || rec.ID == "" || rec.Text == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, inserted := s.upsertLocked(rec, false)
+	if !inserted {
+		return nil
+	}
+	if err := s.persistLocked(*stored); err != nil {
+		s.deleteLocked([]string{rec.ID})
+		return err
+	}
+	return nil
 }
 
 // Touch bumps an existing record's counters — expand when the expand tool
@@ -491,7 +512,7 @@ func (s *Store) Touch(id string, expand, hit bool) bool {
 		rec.HitCount++
 	}
 	if expand || hit {
-		s.persistLocked(*rec)
+		_ = s.persistLocked(*rec)
 	}
 	return true
 }
@@ -631,24 +652,35 @@ func (s *Store) upsertLocked(rec Record, lastWriterWins bool) (*Record, bool) {
 // file does not have it, so the session's pointers resolve until restart and
 // then become "unknown elided id" — exactly the operational failure the
 // critical-error log exists to record.
-func (s *Store) persistLocked(rec Record) {
+func (s *Store) persistLocked(rec Record) error {
 	if s.path == "" {
-		return
+		return nil
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return // Record fields are all JSON-native; defensive only
+		return fmt.Errorf("marshal compaction record %s: %w", rec.ID, err)
 	}
 	line = append(line, '\n')
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		common.LogErrorf("compaction-store", "append to %s failed (record %s stays memory-only): %v", s.path, rec.ID, err)
-		return
+		common.LogErrorf("compaction-store", "append to %s failed (record %s not persisted): %v", s.path, rec.ID, err)
+		return err
 	}
-	defer f.Close()
 	if _, err := f.Write(line); err != nil {
-		common.LogErrorf("compaction-store", "append to %s failed (record %s stays memory-only): %v", s.path, rec.ID, err)
+		_ = f.Close()
+		common.LogErrorf("compaction-store", "append to %s failed (record %s not persisted): %v", s.path, rec.ID, err)
+		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		common.LogErrorf("compaction-store", "sync %s failed (record %s may not be durable): %v", s.path, rec.ID, err)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		common.LogErrorf("compaction-store", "close %s failed (record %s may not be durable): %v", s.path, rec.ID, err)
+		return err
+	}
+	return nil
 }
 
 // repairTornTail terminates a torn trailing line — the residue of a crash

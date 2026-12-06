@@ -99,5 +99,57 @@ func SanitizeForRequest(msgs []client.ChatMessage) []client.ChatMessage {
 	}
 	closePending()
 
-	return sanitized
+	// Coalesce consecutive user messages (for example, an EvictOldestTurns
+	// marker followed by a user turn, or an appended retrieved-context block
+	// following a user turn) on the outgoing request copy without mutating the
+	// caller's slices.
+	if len(sanitized) <= 1 {
+		return sanitized
+	}
+	merged := make([]client.ChatMessage, 0, len(sanitized))
+	for _, m := range sanitized {
+		if m.Role == "user" && len(merged) > 0 && merged[len(merged)-1].Role == "user" {
+			prev := &merged[len(merged)-1]
+			mergeUserMessages(prev, m)
+			continue
+		}
+		merged = append(merged, m)
+	}
+	return merged
+}
+
+func mergeUserMessages(dst *client.ChatMessage, src client.ChatMessage) {
+	if len(dst.Content.Parts) == 0 && len(src.Content.Parts) == 0 {
+		switch {
+		case dst.Content.Text == "":
+			dst.Content.Text = src.Content.Text
+		case src.Content.Text != "":
+			dst.Content.Text += "\n\n" + src.Content.Text
+		}
+		return
+	}
+	parts := make([]client.ContentPart, 0, max(1, len(dst.Content.Parts))+max(1, len(src.Content.Parts)))
+	if len(dst.Content.Parts) > 0 {
+		for _, p := range dst.Content.Parts {
+			if p.ImageURL != nil {
+				img := *p.ImageURL
+				p.ImageURL = &img
+			}
+			parts = append(parts, p)
+		}
+	} else if dst.Content.Text != "" {
+		parts = append(parts, client.ContentPart{Type: client.ContentPartText, Text: dst.Content.Text})
+	}
+	if len(src.Content.Parts) > 0 {
+		for _, p := range src.Content.Parts {
+			if p.ImageURL != nil {
+				img := *p.ImageURL
+				p.ImageURL = &img
+			}
+			parts = append(parts, p)
+		}
+	} else if src.Content.Text != "" {
+		parts = append(parts, client.ContentPart{Type: client.ContentPartText, Text: src.Content.Text})
+	}
+	dst.Content = client.MessageContent{Parts: parts}
 }

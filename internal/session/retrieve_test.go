@@ -128,17 +128,18 @@ func TestInjectRetrievedStagesWorkAreaBlock(t *testing.T) {
 		t.Fatalf("decode captured request: %v\nbody: %s", err, body)
 	}
 
-	// Expect: the user message, then the retrieved block LAST.
-	if len(payload.Messages) != 2 {
-		t.Fatalf("outgoing messages = %d, want 2:\n%s", len(payload.Messages), body)
+	// Expect: the user message coalesced with the retrieved context block (role="user"),
+	// avoiding trailing role="system" or consecutive role="user" messages.
+	if len(payload.Messages) != 1 {
+		t.Fatalf("outgoing messages = %d, want 1:\n%s", len(payload.Messages), body)
 	}
 	last := payload.Messages[len(payload.Messages)-1]
 	if last.Role != retrievedContextRole {
 		t.Errorf("last outgoing message role = %q, want %q", last.Role, retrievedContextRole)
 	}
 	content := last.Content.String()
-	if !strings.HasPrefix(content, compaction.RetrievedContextHeader) {
-		t.Errorf("last outgoing message = %q, want the retrieved-context header", content)
+	if !strings.Contains(content, "please fix the login bug") || !strings.Contains(content, compaction.RetrievedContextHeader) {
+		t.Errorf("last outgoing message = %q, want both user prompt and retrieved-context header", content)
 	}
 	if !strings.Contains(content, "stored original A") {
 		t.Errorf("block does not carry the injected record text: %q", content)

@@ -134,14 +134,10 @@ func (o contextCompactionOutcome) summary() string {
 const freedNothingSummary = "auto-compaction ran but freed nothing"
 
 // freedSomething reports whether a completed run actually shrank the
-// conversation: the executor may only spend a retry on a request that got
-// smaller. Shadow-mode reports (would-save numbers) never free anything.
-// A zero-token delta with messages compacted still counts — segment
-// re-wrapping can trade bytes for identical estimated tokens while
-// genuinely restructuring the prompt.
+// conversation: the executor may only spend a retry on a request whose
+// token count strictly decreased. Shadow-mode reports never free anything.
 func (o contextCompactionOutcome) freedSomething() bool {
-	return o.err == nil && !o.report.ShadowOnly &&
-		(o.report.TokensSaved > 0 || o.report.MessagesCompacted > 0)
+	return o.err == nil && !o.report.ShadowOnly && o.report.TokensSaved > 0
 }
 
 // runContextCompaction invokes the installed compactor. A nil compactor

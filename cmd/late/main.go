@@ -472,10 +472,12 @@ func main() {
 	// the run degrades to an empty history with a loud warning — silently
 	// starting over (the old behavior) also silently destroyed the user's
 	// session on the next save.
+	historyRecoveredEmpty := false
 	history, err := session.LoadHistoryRecovering(historyPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load history %s (%v); starting with an empty history (the previous bytes were backed up alongside it if they could be read)\n", historyPath, err)
 		history = []client.ChatMessage{}
+		historyRecoveredEmpty = true
 	}
 	// Initialize MCP client
 	mcpClient := mcp.NewClient()
@@ -720,7 +722,15 @@ func main() {
 		// append-only across restarts: resumed sessions never re-score or
 		// rewrite messages a previous run already froze. Legacy sidecars
 		// without the field carry zero — the count-based prefix then applies.
-		sess.SetCompactionHighWater(loadedSessionMeta.CompactionHighWater)
+		// Never trust a stale high-water mark when history recovery cleared
+		// or truncated the file.
+		hw := loadedSessionMeta.CompactionHighWater
+		if historyRecoveredEmpty {
+			hw = 0
+		} else if hw > len(history) {
+			hw = len(history)
+		}
+		sess.SetCompactionHighWater(hw)
 	} else {
 		sess.SetSubagentMetadata(0, &saveSubagentHistories)
 	}
@@ -1526,7 +1536,7 @@ func main() {
 							diagSink(fmt.Sprintf("Warning: compaction retrieval skipped (%v); later turns retry\n", err))
 							return
 						}
-						fmt.Fprintf(os.Stderr, "Warning: compaction retrieval skipped (%v); later turns retry\n", err)
+						common.LogErrorf("compaction", "retrieval skipped: %v", err)
 					})
 				}
 			}
@@ -1797,24 +1807,9 @@ func main() {
 	// replay ledger.
 	if compactionPipeline != nil && compactionBackend != nil {
 		probeBackend := *compactionBackend
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), compactionProbeTimeout)
-			defer cancel()
-			if err := compaction.ProbeBackend(ctx, probeBackend, ""); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: compaction backend probe failed (%v); scoring fails open this session\n", err)
-				common.LogErrorf("compaction", "backend probe failed: %v", err)
-				p.Send(tui.BootstrapStatusMsg{
-					Text:    "compaction: backend probe failed — scoring fails open",
-					Warning: true,
-				})
-				var ce *compaction.Error
-				if errors.As(err, &ce) && ce.Kind == compaction.KindAuth {
-					compactionPipeline.DisableAuth(ce.Error())
-				}
-				return
-			}
-			p.Send(tui.BootstrapStatusMsg{Text: "compaction: backend probe OK", Active: false})
-		}()
+		go runStartupCompactionProbe(context.Background(), compactionPipeline, probeBackend, func(msg any) {
+			p.Send(msg)
+		})
 	}
 
 	if *enableSubagentsReq {
@@ -2446,6 +2441,7 @@ type historyCompactionParams struct {
 	allowEmergencyEvict bool
 	economics           *compaction.CacheEconomics
 	contextUsagePercent int
+	trigger             string
 }
 
 type historyCompactionOption func(*historyCompactionParams)
@@ -2464,7 +2460,36 @@ func withHistoryCacheEconomics(econ *compaction.CacheEconomics) historyCompactio
 	}
 }
 
+func runStartupCompactionProbe(ctx context.Context, pipeline *compaction.Pipeline, backend compaction.ResolvedBackend, send func(any)) {
+	probeCtx, cancel := context.WithTimeout(ctx, compactionProbeTimeout)
+	defer cancel()
+	if err := compaction.ProbeBackend(probeCtx, backend, ""); err != nil {
+		common.LogErrorf("compaction", "backend probe failed: %v", err)
+		if send != nil {
+			send(tui.BootstrapStatusMsg{
+				Text:    "compaction: backend probe failed — scoring fails open",
+				Warning: true,
+			})
+		}
+		var ce *compaction.Error
+		if errors.As(err, &ce) && ce.Kind == compaction.KindAuth && pipeline != nil {
+			pipeline.DisableAuth(ce.Error())
+		}
+		return
+	}
+	if send != nil {
+		send(tui.BootstrapStatusMsg{Text: "compaction: backend probe OK", Active: false})
+	}
+}
+
 func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, p historyCompactionParams) (session.CompactionReport, error) {
+	releaseCompaction, acquired := sess.TryBeginCompaction(p.allowEmergencyEvict)
+	if !acquired {
+		return session.CompactionReport{}, nil
+	}
+	defer releaseCompaction()
+
+	started := time.Now()
 	report, err := sess.CompactContext(ctx, scorer, store, session.CompactionOptions{
 		Threshold:           p.threshold,
 		ShadowOnly:          p.shadow,
@@ -2483,19 +2508,29 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 		Economics:           p.economics,
 		ContextUsagePercent: p.contextUsagePercent,
 	})
+	evictedCount := 0
+	archiveID := ""
 	if p.allowEmergencyEvict && !p.shadow {
 		needEvict := err != nil || (report.TokensSaved <= 0 && report.MessagesCompacted == 0)
 		targetFree := 0
-		if !needEvict && sess.Client() != nil {
-			if ctxSize := sess.Client().ContextSize(); ctxSize > 0 {
-				if curTokens := sess.EstimatedTokens(); curTokens > ctxSize*90/100 {
-					needEvict = true
+		ctxSize := 0
+		if sess.Client() != nil {
+			ctxSize = sess.Client().ContextSize()
+		}
+		if ctxSize > 0 {
+			if curTokens := sess.EstimatedTokens(); curTokens > ctxSize*90/100 {
+				needEvict = true
+				if curTokens-ctxSize*70/100 > targetFree {
 					targetFree = curTokens - ctxSize*70/100
 				}
 			}
 		}
 		if needEvict {
 			evRep, evErr := sess.EvictOldestTurns(store, targetFree)
+			evictedCount = evRep.MessagesEvicted
+			if evRep.ArchiveID != "" {
+				archiveID = evRep.ArchiveID
+			}
 			if evRep.MessagesEvicted > 0 && evRep.TokensSaved > 0 {
 				if err != nil {
 					common.LogErrorf("compaction", "emergency turn eviction recovered after JEV compaction failure: %v", err)
@@ -2511,6 +2546,29 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 			if evErr != nil {
 				err = errors.Join(err, evErr)
 			}
+		}
+		if ctxSize > 0 && sess.EstimatedTokens() > ctxSize {
+			truncRep, truncErr := sess.TruncateOversizedToolResults(store, ctxSize*70/100)
+			if truncRep.ArchiveID != "" {
+				archiveID = truncRep.ArchiveID
+			}
+			if truncRep.TokensSaved > 0 {
+				if err != nil && errors.Is(err, session.ErrBudgetExceeded) {
+					err = nil
+				}
+				if report.TokensBefore == 0 {
+					report.TokensBefore = truncRep.TokensBefore
+				}
+				report.TokensAfter = truncRep.TokensAfter
+				report.TokensSaved = report.TokensBefore - report.TokensAfter
+				report.MessagesCompacted += truncRep.MessagesEvicted
+			}
+			if truncErr != nil {
+				err = errors.Join(err, truncErr)
+			}
+		}
+		if ctxSize > 0 && sess.EstimatedTokens() > ctxSize && !errors.Is(err, session.ErrBudgetExceeded) {
+			err = errors.Join(err, session.ErrBudgetExceeded)
 		}
 	}
 	if !p.shadow {
@@ -2533,6 +2591,17 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 		common.LogErrorf("compaction", "history compaction run failed (shadow=%v): %v", p.shadow, err)
 	}
 	if p.shadowLog != nil {
+		trigger := p.trigger
+		if trigger == "" {
+			switch {
+			case p.allowEmergencyEvict:
+				trigger = "emergency"
+			case p.contextUsagePercent > 0:
+				trigger = "auto"
+			default:
+				trigger = "manual"
+			}
+		}
 		run := compaction.RunSummary{
 			Shadow:       p.shadow,
 			Scanned:      report.MessagesScanned,
@@ -2541,14 +2610,19 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 			TokensBefore: report.TokensBefore,
 			TokensAfter:  report.TokensAfter,
 			TokensSaved:  report.TokensSaved,
+			Trigger:      trigger,
+			DurationMS:   time.Since(started).Milliseconds(),
+			FrozenPrefix: sess.CompactionHighWater(),
+			Evicted:      evictedCount,
+			ArchiveID:    archiveID,
 		}
 		if err != nil {
 			run.Err = err.Error()
 		}
 		// Best-effort: a logging failure must never fail the compaction
-		// itself, so it only surfaces as a warning.
+		// itself, so it only surfaces via file logging.
 		if appendErr := p.shadowLog.AppendRun(report.TaskHash, run); appendErr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: compaction run summary not logged (%v)\n", appendErr)
+			common.LogErrorf("compaction", "compaction run summary not logged: %v", appendErr)
 		}
 	}
 	return report, err
@@ -2617,10 +2691,12 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 		}
 		if usagePct, isAuto := session.AutoCompactionMeta(ctx); isAuto {
 			params.contextUsagePercent = usagePct
+			params.trigger = "auto"
 		} else {
 			// Cache break-even guard applies only to proactive auto-compaction,
 			// never manual /jev-compact-context runs.
 			params.economics = nil
+			params.trigger = "manual"
 		}
 		return runSessionHistoryCompaction(ctx, sess, scorer, store, params)
 	}
@@ -2658,6 +2734,12 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 			stripOldReasoning:   true,
 			elideOldWriteArgs:   true,
 			allowEmergencyEvict: req.Emergency,
+			trigger: func() string {
+				if req.Emergency {
+					return "emergency"
+				}
+				return "proactive"
+			}(),
 		}
 		for _, opt := range extraOpts {
 			if opt != nil {

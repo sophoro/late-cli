@@ -6,9 +6,11 @@ import (
 	"late/internal/common"
 	"late/internal/compaction"
 	"late/internal/pathutil"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -420,6 +422,34 @@ type Config struct {
 	// serialized (json:"-") and is NOT set when the file is merely missing
 	// — that is a normal fresh install.
 	Degraded bool `json:"-"`
+}
+
+// Clone returns a deep copy of c sharing no mutable slices, maps, or pointer
+// fields. A nil receiver yields a zero-valued Config.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return &Config{}
+	}
+	out := *c
+	out.EnabledTools = maps.Clone(c.EnabledTools)
+	out.EnabledExternalTools = maps.Clone(c.EnabledExternalTools)
+	out.Models = slices.Clone(c.Models)
+	out.AgentModels = maps.Clone(c.AgentModels)
+	out.CompactionProtectedRoles = slices.Clone(c.CompactionProtectedRoles)
+	out.CompactionThresholds = maps.Clone(c.CompactionThresholds)
+	if c.ShowTodoPane != nil {
+		v := *c.ShowTodoPane
+		out.ShowTodoPane = &v
+	}
+	if c.CompactionQuarantineRejected != nil {
+		v := *c.CompactionQuarantineRejected
+		out.CompactionQuarantineRejected = &v
+	}
+	if c.ShowInfoBar != nil {
+		v := *c.ShowInfoBar
+		out.ShowInfoBar = &v
+	}
+	return &out
 }
 
 const DefaultMaxAsyncSubagents = 1

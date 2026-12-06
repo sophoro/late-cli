@@ -531,7 +531,7 @@ func RunLoop(
 					// by history growth (tool results land between turns), so
 					// each turn re-estimates against current history once.
 					if predictedHistoryTokens == 0 {
-						predictedHistoryTokens = common.CalculateHistoryTokens(sess.History, sess.SystemPrompt(), sess.GetToolDefinitions())
+						predictedHistoryTokens = sess.EstimatedTokens()
 					}
 					if predictedHistoryTokens > ctxSize*95/100 {
 						predictiveCompactionDone = true

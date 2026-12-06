@@ -57,6 +57,10 @@ type Session struct {
 	// the lock is held only for the short rename-atomic write.
 	persistMu sync.Mutex
 
+	// compactionRunMu coordinates per-session compaction execution so TUI and
+	// executor compactions never run redundant overlapping walks on the same Session.
+	compactionRunMu sync.Mutex
+
 	// compactionHighWater is the history compaction high-water mark: the
 	// monotonic message index below which the frozen prefix ends. The
 	// compactor (compact.go) never re-scores or rewrites a message with a
@@ -175,6 +179,16 @@ func (s *Session) SetCompactionHighWater(n int) {
 // keep the mark in memory only, and a failed metadata write rolls the
 // in-memory advance back so memory and disk never disagree.
 func (s *Session) UpdateCompactionHighWater(n int) error {
+	s.historyMu.Lock()
+	history := cloneChatMessages(s.History)
+	s.historyMu.Unlock()
+	s.persistMu.Lock()
+	histPath := s.HistoryPath
+	s.persistMu.Unlock()
+	return s.updateCompactionHighWaterLocked(n, history, histPath)
+}
+
+func (s *Session) updateCompactionHighWaterLocked(n int, history []client.ChatMessage, histPath string) error {
 	s.compactionMu.Lock()
 	if n <= s.compactionHighWater {
 		s.compactionMu.Unlock()
@@ -184,10 +198,10 @@ func (s *Session) UpdateCompactionHighWater(n int) error {
 	s.compactionHighWater = n
 	s.compactionMu.Unlock()
 
-	if s.skipMetadata || s.HistoryPath == "" {
+	if s.skipMetadata || histPath == "" {
 		return nil
 	}
-	if err := s.UpdateSessionMetadata(); err != nil {
+	if err := SaveSessionMeta(s.generateSessionMetaLocked(history, histPath)); err != nil {
 		s.compactionMu.Lock()
 		s.compactionHighWater = previous
 		s.compactionMu.Unlock()
@@ -223,6 +237,113 @@ func (s *Session) ExecuteTool(ctx context.Context, tc client.ToolCall) (string, 
 	return t.Execute(ctx, json.RawMessage(tc.Function.Arguments))
 }
 
+// TryBeginCompaction acquires the per-session compaction exclusivity gate.
+// Non-emergency compactions fail fast (returning nil, false) when another
+// compaction is already running on s; emergency compactions serialize behind it.
+func (s *Session) TryBeginCompaction(emergency bool) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	if emergency {
+		s.compactionRunMu.Lock()
+		return s.compactionRunMu.Unlock, true
+	}
+	if !s.compactionRunMu.TryLock() {
+		return nil, false
+	}
+	return s.compactionRunMu.Unlock, true
+}
+
+func cloneChatMessage(m client.ChatMessage) client.ChatMessage {
+	c := m
+	if len(m.Content.Parts) > 0 {
+		parts := make([]client.ContentPart, len(m.Content.Parts))
+		for i, p := range m.Content.Parts {
+			if p.ImageURL != nil {
+				img := *p.ImageURL
+				p.ImageURL = &img
+			}
+			parts[i] = p
+		}
+		c.Content.Parts = parts
+	}
+	if len(m.ToolCalls) > 0 {
+		c.ToolCalls = append([]client.ToolCall(nil), m.ToolCalls...)
+	}
+	if len(m.AttachedFiles) > 0 {
+		c.AttachedFiles = append([]string(nil), m.AttachedFiles...)
+	}
+	return c
+}
+
+func cloneChatMessages(src []client.ChatMessage) []client.ChatMessage {
+	if len(src) == 0 {
+		if src == nil {
+			return nil
+		}
+		return []client.ChatMessage{}
+	}
+	out := make([]client.ChatMessage, len(src))
+	for i, m := range src {
+		out[i] = cloneChatMessage(m)
+	}
+	return out
+}
+
+func chatMessageEqual(a, b client.ChatMessage) bool {
+	if a.Role != b.Role ||
+		a.Content.Text != b.Content.Text ||
+		a.ReasoningContent != b.ReasoningContent ||
+		a.ToolCallID != b.ToolCallID ||
+		a.Timestamp != b.Timestamp ||
+		len(a.Content.Parts) != len(b.Content.Parts) ||
+		len(a.ToolCalls) != len(b.ToolCalls) {
+		return false
+	}
+	for i := range a.Content.Parts {
+		pa, pb := a.Content.Parts[i], b.Content.Parts[i]
+		if pa.Type != pb.Type || pa.Text != pb.Text || pa.IsAttachment != pb.IsAttachment {
+			return false
+		}
+		if (pa.ImageURL == nil) != (pb.ImageURL == nil) {
+			return false
+		}
+		if pa.ImageURL != nil && *pa.ImageURL != *pb.ImageURL {
+			return false
+		}
+	}
+	for i := range a.ToolCalls {
+		if a.ToolCalls[i] != b.ToolCalls[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func chatMessagesPrefixEqual(a, b []client.ChatMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !chatMessageEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// HistorySnapshot returns a deep-cloned, concurrency-safe copy of s.History.
+func (s *Session) HistorySnapshot() []client.ChatMessage {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return cloneChatMessages(s.History)
+}
+
+// HistoryGen returns the current monotonic history mutation generation.
+func (s *Session) HistoryGen() uint64 {
+	return s.historyGen.Load()
+}
+
 // persistHistorySnapshot is the shared persistence tail of every history
 // writer (commit saves, out-of-package PersistHistory). The write is
 // generation-checked: under persistMu, immediately before the write, the
@@ -235,20 +356,20 @@ func (s *Session) ExecuteTool(ctx context.Context, tc client.ToolCall) (string, 
 // upstream writeAtomic form, that marshal therefore runs under persistMu —
 // a deliberate, documented deviation: correctness first, writes are rare.)
 func (s *Session) persistHistorySnapshot(snapshot []client.ChatMessage, capturedGen uint64) error {
-	if s.HistoryPath == "" {
-		return nil // in-memory session: nothing to persist
-	}
 	if len(snapshot) == 0 {
 		return nil
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	if s.HistoryPath == "" {
+		return nil // in-memory session: nothing to persist
+	}
 	if s.historyGen.Load() != capturedGen {
 		// Stale: the history changed between the copy and this write; the
 		// mutation's own save persists the newer state.
 		return nil
 	}
-	return SaveHistory(s.HistoryPath, snapshot)
+	return saveHistoryFn(s.HistoryPath, snapshot)
 }
 
 // PersistHistory saves the session's current history to its history path —
@@ -260,23 +381,25 @@ func (s *Session) persistHistorySnapshot(snapshot []client.ChatMessage, captured
 // explicitly).
 func (s *Session) PersistHistory() error {
 	s.historyMu.Lock()
-	snapshot := make([]client.ChatMessage, len(s.History))
-	copy(snapshot, s.History)
+	snapshot := cloneChatMessages(s.History)
 	gen := s.historyGen.Load()
 	s.historyMu.Unlock()
 	return s.persistHistorySnapshot(snapshot, gen)
 }
 
 // EstimatedTokens returns the BPE-estimated token count for the current
-// history, system prompt, and tool definitions using a locked snapshot of
-// History.
+// history, system prompt, tool definitions, and staged retrieval block using a
+// locked snapshot of History.
 func (s *Session) EstimatedTokens() int {
 	s.historyMu.Lock()
-	snapshot := make([]client.ChatMessage, len(s.History))
-	copy(snapshot, s.History)
+	snapshot := cloneChatMessages(s.History)
 	systemPrompt := s.systemPrompt
 	s.historyMu.Unlock()
-	return common.CalculateHistoryTokens(snapshot, systemPrompt, s.GetToolDefinitions())
+	total := common.CalculateHistoryTokens(snapshot, systemPrompt, s.GetToolDefinitions())
+	if block := s.retrievedBlockForRequest(); block != "" {
+		total += common.EstimateTokenCount(block) + 4
+	}
+	return total
 }
 
 // appendMessage is the single path every Add* helper uses to record a
@@ -352,6 +475,61 @@ func (s *Session) AddAssistantMessage(content, reasoning string) error {
 	})
 }
 
+// Rewind truncates s.History to index, clears dropped backing-array references,
+// clamps CompactionHighWater, bumps historyGen, and persists metadata before
+// the shrunk history file.
+func (s *Session) Rewind(index int) error {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+
+	if index < 0 || index >= len(s.History) {
+		return fmt.Errorf("invalid history index")
+	}
+
+	prevHistory := cloneChatMessages(s.History)
+	prevMark := s.CompactionHighWater()
+
+	clear(s.History[index:len(s.History)])
+	s.History = s.History[:index:index]
+	s.ClampCompactionHighWater(index)
+	s.historyGen.Add(1)
+
+	if s.HistoryPath != "" {
+		s.persistMu.Lock()
+		histPath := s.HistoryPath
+		var metaErr error
+		if !s.skipMetadata {
+			metaErr = SaveSessionMeta(s.generateSessionMetaLocked(s.History, histPath))
+		}
+		if metaErr != nil {
+			s.persistMu.Unlock()
+			s.History = prevHistory
+			s.SetCompactionHighWater(prevMark)
+			s.historyGen.Add(1)
+			return metaErr
+		}
+		var histErr error
+		if len(s.History) == 0 {
+			if err := os.Remove(histPath); err != nil && !os.IsNotExist(err) {
+				histErr = err
+			}
+		} else {
+			histErr = saveHistoryFn(histPath, s.History)
+		}
+		s.persistMu.Unlock()
+		if histErr != nil {
+			s.History = prevHistory
+			s.SetCompactionHighWater(prevMark)
+			s.historyGen.Add(1)
+			if !s.skipMetadata {
+				_ = SaveSessionMeta(s.generateSessionMetaLocked(prevHistory, histPath))
+			}
+			return histErr
+		}
+	}
+	return nil
+}
+
 // PopLastUserMessage removes the trailing user message from history and
 // persists the change atomically. The bool reports whether a message was
 // removed (false = no-op: empty history or non-user tail). The error is a
@@ -362,38 +540,57 @@ func (s *Session) PopLastUserMessage() (bool, error) {
 		s.historyMu.Unlock()
 		return false, nil
 	}
-	s.History = s.History[:len(s.History)-1]
+	prevHistory := cloneChatMessages(s.History)
+	prevMark := s.CompactionHighWater()
+	last := len(s.History) - 1
+	clear(s.History[last:])
+	s.History = s.History[:last:last]
 	s.historyGen.Add(1) // invalidates stale in-flight snapshots (see persistHistorySnapshot)
-	s.historyMu.Unlock()
 	// The frozen prefix never outlives the history it froze: the high-water
 	// mark clamps to the truncated length, and the metadata write below
 	// persists the clamp.
 	s.ClampCompactionHighWater(len(s.History))
+	snapshot := cloneChatMessages(s.History)
+	gen := s.historyGen.Load()
+	s.historyMu.Unlock()
 
-	// Popping the first-and-only message empties the history. saveAndNotify()
-	// treats empty history as "nothing to persist" (its empty-guard exists so
-	// fresh sessions don't create files at startup), which would leave the
-	// just-popped message stale on disk and let --continue resurrect the
-	// rejected turn. So when the history file exists on disk, remove it
-	// instead of saving an empty file. The .meta.json sidecar lives in the
-	// sessions directory (never next to the history file) and is kept — only
-	// refreshed — so --continue scoping still finds this session.
-	if len(s.History) == 0 && s.HistoryPath != "" {
-		if err := os.Remove(s.HistoryPath); err != nil {
-			if !os.IsNotExist(err) {
-				return true, fmt.Errorf("failed to remove emptied history file %s: %w", s.HistoryPath, err)
+	s.persistMu.Lock()
+	histPath := s.HistoryPath
+	s.persistMu.Unlock()
+	if histPath == "" {
+		return true, nil
+	}
+
+	if !s.skipMetadata {
+		meta := s.generateSessionMetaLocked(snapshot, histPath)
+		if err := SaveSessionMeta(meta); err != nil {
+			s.historyMu.Lock()
+			if s.historyGen.Load() == gen {
+				s.History = prevHistory
+				s.SetCompactionHighWater(prevMark)
+				s.historyGen.Add(1)
 			}
-			// Nothing persisted yet (history lived only in memory), so there
-			// is no file or sidecar to update either.
-			return true, nil
-		}
-		if err := s.UpdateSessionMetadata(); err != nil {
+			s.historyMu.Unlock()
 			return true, err
+		}
+	}
+
+	if len(snapshot) == 0 {
+		s.persistMu.Lock()
+		var rmErr error
+		if s.historyGen.Load() == gen && s.HistoryPath == histPath {
+			if err := os.Remove(histPath); err != nil && !os.IsNotExist(err) {
+				rmErr = fmt.Errorf("failed to remove emptied history file %s: %w", histPath, err)
+			}
+		}
+		s.persistMu.Unlock()
+		if rmErr != nil {
+			return true, rmErr
 		}
 		return true, nil
 	}
 
-	return true, s.saveAndNotify()
+	return true, s.persistHistorySnapshot(snapshot, gen)
 }
 
 // AppendToLastMessage appends content to the last message (continuation).
@@ -460,9 +657,22 @@ func (s *Session) StartStream(ctx context.Context, extraBody map[string]any, onC
 	// concurrent mutator (append, truncate, pop) holds historyMu for its
 	// slice write; SanitizeForRequest then works on the pinned copy.
 	s.historyMu.Lock()
-	currentHistory := make([]client.ChatMessage, len(s.History))
-	copy(currentHistory, s.History)
+	currentHistory := cloneChatMessages(s.History)
 	s.historyMu.Unlock()
+
+	// Retrieved context (Step 17, compaction-retrieval): the block staged by
+	// InjectRetrieved is appended LAST, so it lands in the work area — after
+	// the frozen prefix by construction — and is ephemeral: it lives only in
+	// this request copy, never in s.History, never on disk, and the TUI
+	// transcript (which renders History) never shows it. Appending before
+	// SanitizeForRequest ensures consecutive user turns are coalesced cleanly
+	// without emitting a trailing role="system" message.
+	if block := s.retrievedBlockForRequest(); block != "" {
+		currentHistory = append(currentHistory, client.ChatMessage{
+			Role:    retrievedContextRole,
+			Content: client.TextContent("<retrieved_context>\n" + block + "\n</retrieved_context>"),
+		})
+	}
 
 	// Prepare messages with system prompt
 	messages := make([]client.ChatMessage, 0, len(currentHistory)+1)
@@ -472,22 +682,9 @@ func (s *Session) StartStream(ctx context.Context, extraBody map[string]any, onC
 	// Sanitize per request: a history interrupted mid-tool-run (crash, fatal
 	// stream error) can end with assistant tool_calls that never got results,
 	// which strict OpenAI-compatible endpoints reject with HTTP 400. The
-	// sanitizer repairs the copy sent to the API; the saved history is
-	// intentionally left untouched.
+	// sanitizer repairs the copy sent to the API (and coalesces consecutive
+	// user turns); the saved history is intentionally left untouched.
 	messages = append(messages, SanitizeForRequest(currentHistory)...)
-
-	// Retrieved context (Step 17, compaction-retrieval): the block staged by
-	// InjectRetrieved is appended LAST, so it lands in the work area — after
-	// the frozen prefix by construction — and is ephemeral: it lives only in
-	// this request copy, never in s.History, never on disk, and the TUI
-	// transcript (which renders History) never shows it. Role "system" marks
-	// it as harness-injected context rather than a user turn.
-	if block := s.retrievedBlockForRequest(); block != "" {
-		messages = append(messages, client.ChatMessage{
-			Role:    retrievedContextRole,
-			Content: client.TextContent(block),
-		})
-	}
 
 	var onConn func()
 	if len(onConnect) > 0 && onConnect[0] != nil {
@@ -592,14 +789,24 @@ func (s *Session) Impersonate(ctx context.Context) (string, error) {
 	return resp.Content, nil
 }
 
-// GenerateSessionMeta creates metadata from session state
+// GenerateSessionMeta creates metadata from session state safely under locks.
 func (s *Session) GenerateSessionMeta() SessionMeta {
+	s.historyMu.Lock()
+	history := cloneChatMessages(s.History)
+	s.historyMu.Unlock()
+	s.persistMu.Lock()
+	historyPath := s.HistoryPath
+	s.persistMu.Unlock()
+	return s.generateSessionMetaLocked(history, historyPath)
+}
+
+func (s *Session) generateSessionMetaLocked(history []client.ChatMessage, historyPath string) SessionMeta {
 	title := "Untitled Session"
 	lastPrompt := ""
 
-	if len(s.History) > 0 {
+	if len(history) > 0 {
 		// Find first real user message for title (skip synthetic eviction markers)
-		for _, msg := range s.History {
+		for _, msg := range history {
 			if msg.Role == "user" && title == "Untitled Session" {
 				txt := msg.Content.String()
 				if strings.HasPrefix(txt, evictionMarkerPrefix) {
@@ -614,9 +821,9 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 			}
 		}
 		// Last real user message for last prompt (skip synthetic eviction markers)
-		for i := len(s.History) - 1; i >= 0; i-- {
-			if s.History[i].Role == "user" {
-				txt := s.History[i].Content.String()
+		for i := len(history) - 1; i >= 0; i-- {
+			if history[i].Role == "user" {
+				txt := history[i].Content.String()
 				if strings.HasPrefix(txt, evictionMarkerPrefix) {
 					continue
 				}
@@ -629,7 +836,7 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 		}
 	}
 
-	id := filepath.Base(s.HistoryPath)
+	id := filepath.Base(historyPath)
 	id = strings.TrimSuffix(id, ".json")
 
 	return SessionMeta{
@@ -637,9 +844,9 @@ func (s *Session) GenerateSessionMeta() SessionMeta {
 		Title:                 title,
 		CreatedAt:             time.Now(),
 		LastUpdated:           time.Now(),
-		HistoryPath:           s.HistoryPath,
+		HistoryPath:           historyPath,
 		LastUserPrompt:        lastPrompt,
-		MessageCount:          len(s.History),
+		MessageCount:          len(history),
 		SubagentSeq:           s.subagentSeq,
 		SaveSubagentHistories: s.saveSubagentHistories,
 		WorkingDir:            s.workingDir,
@@ -663,20 +870,26 @@ func (s *Session) StartNewConversation() error {
 	// Copy the preserved conversation under historyMu (concurrent appends and
 	// snapshots hold the same lock).
 	s.historyMu.Lock()
-	preserved := make([]client.ChatMessage, len(s.History))
-	copy(preserved, s.History)
+	preserved := cloneChatMessages(s.History)
 	s.historyMu.Unlock()
-	if s.HistoryPath != "" && len(preserved) > 0 {
-		if err := SaveHistory(s.HistoryPath, preserved); err != nil {
+
+	s.persistMu.Lock()
+	oldPath := s.HistoryPath
+	if oldPath != "" && len(preserved) > 0 {
+		if err := saveHistoryFn(oldPath, preserved); err != nil {
+			s.persistMu.Unlock()
 			return err
 		}
-		if err := s.UpdateSessionMetadata(); err != nil {
+	}
+	s.persistMu.Unlock()
+	if oldPath != "" && len(preserved) > 0 && !s.skipMetadata {
+		if err := SaveSessionMeta(s.generateSessionMetaLocked(preserved, oldPath)); err != nil {
 			return err
 		}
 	}
 
-	dir := filepath.Dir(s.HistoryPath)
-	if s.HistoryPath == "" || dir == "." {
+	dir := filepath.Dir(oldPath)
+	if oldPath == "" || dir == "." {
 		var err error
 		dir, err = SessionDir()
 		if err != nil {
@@ -686,21 +899,19 @@ func (s *Session) StartNewConversation() error {
 
 	now := time.Now()
 	sessionID := fmt.Sprintf("session-%s-%09d", now.Format("20060102-150405"), now.Nanosecond())
-	s.HistoryPath = filepath.Join(dir, sessionID+".json")
-	// historyMu guards the slice header against concurrent readers and
-	// writers. The generation bump matters most here: an in-flight writer
-	// that copied the history before the reset would otherwise write the
-	// OLD conversation's bytes into the NEW history path
-	// (persistHistorySnapshot reads HistoryPath at write time); the bump
-	// makes its write a no-op.
+	newPath := filepath.Join(dir, sessionID+".json")
+
+	// Hold historyMu -> persistMu while resetting History, bumping historyGen,
+	// and switching HistoryPath so no concurrent persistHistorySnapshot can
+	// observe the new HistoryPath with an old snapshot.
 	s.historyMu.Lock()
+	s.persistMu.Lock()
+	s.HistoryPath = newPath
 	s.History = []client.ChatMessage{}
 	s.historyGen.Add(1)
-	s.historyMu.Unlock()
-	// A fresh conversation has no frozen prefix: the compaction high-water
-	// mark resets with the history (the sidecar of the preserved old
-	// conversation keeps its own mark for when it is resumed).
 	s.SetCompactionHighWater(0)
+	s.persistMu.Unlock()
+	s.historyMu.Unlock()
 	return nil
 }
 
@@ -719,14 +930,16 @@ func (s *Session) saveAndNotify() error {
 		s.historyMu.Unlock()
 		return nil
 	}
-	if s.HistoryPath == "" {
-		s.historyMu.Unlock()
-		return nil // Skip saving if no path provided (e.g., in-memory sessions, subagents without history opt-in)
-	}
-	snapshot := make([]client.ChatMessage, len(s.History))
-	copy(snapshot, s.History)
+	snapshot := cloneChatMessages(s.History)
 	gen := s.historyGen.Load()
 	s.historyMu.Unlock()
+
+	s.persistMu.Lock()
+	histPath := s.HistoryPath
+	s.persistMu.Unlock()
+	if histPath == "" {
+		return nil // Skip saving if no path provided (e.g., in-memory sessions, subagents without history opt-in)
+	}
 
 	if err := s.persistHistorySnapshot(snapshot, gen); err != nil {
 		return err

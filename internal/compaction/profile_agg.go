@@ -154,14 +154,25 @@ func round4(v float64) float64 {
 	return float64(int64(v*10000+0.5)) / 10000
 }
 
+const maxExtractNamesBytes = 64 * 1024
+
 // ExtractNames returns the literal names a text mentions — paths, defined
 // names, error types, test names (profile.py extract_names), in order of
 // first appearance, capped at limit (<=0 uses DefaultNameLimit). The
 // scorer cannot write text, so the retrieval vocabulary is regex-extracted
-// by code.
+// by code. Inputs exceeding maxExtractNamesBytes are capped on a UTF-8
+// boundary to keep regex matching bounded on pathological multi-megabyte tool
+// outputs.
 func ExtractNames(text string, limit int) []string {
 	if limit <= 0 {
 		limit = DefaultNameLimit
+	}
+	if len(text) > maxExtractNamesBytes {
+		cut := maxExtractNamesBytes
+		for cut > 0 && (text[cut]&0xc0) == 0x80 {
+			cut--
+		}
+		text = text[:cut]
 	}
 	type found struct {
 		pos   int

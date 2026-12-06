@@ -713,7 +713,12 @@ func (o *BaseOrchestrator) IsStopRequested() bool {
 }
 
 func (o *BaseOrchestrator) History() []client.ChatMessage {
-	return o.sess.History
+	return o.sess.HistorySnapshot()
+}
+
+// HistoryGen returns the underlying session's history mutation generation.
+func (o *BaseOrchestrator) HistoryGen() uint64 {
+	return o.sess.HistoryGen()
 }
 
 func (o *BaseOrchestrator) Session() *session.Session {
@@ -773,24 +778,7 @@ func (o *BaseOrchestrator) Reset() error {
 func (o *BaseOrchestrator) Rewind(index int) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if index < 0 || index >= len(o.sess.History) {
-		return fmt.Errorf("invalid history index")
-	}
-	o.sess.History = o.sess.History[:index]
-	// The frozen prefix never outlives the history it froze: the compaction
-	// high-water mark clamps to the truncated length, and the metadata write
-	// below persists the clamp.
-	o.sess.ClampCompactionHighWater(index)
-	if o.sess.HistoryPath != "" {
-		// PersistHistory copies under historyMu (a plain SaveHistory of
-		// sess.History read the slice header unlocked) and is
-		// generation-checked against concurrent writers.
-		if err := o.sess.PersistHistory(); err != nil {
-			return err
-		}
-		return o.sess.UpdateSessionMetadata()
-	}
-	return nil
+	return o.sess.Rewind(index)
 }
 
 // NextChildID atomically reserves and mints the next child ID under o.mu. The

@@ -609,19 +609,15 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 			Tokens:  er.Tokens,
 			Summary: summary,
 		})
-		if !runQuarantined && scores.Profiles != nil && common.EstimateTokenCount(pointer) >= er.Tokens {
-			// No savings: keep the original bytes (a blank line between
-			// stanzas, say). Nothing stored, nothing lost. This guard is
-			// the reference's flush_run check; it applies only with the
-			// profiling gate on — the keep-only path has run without it
-			// since the first port (segments there are already floored by
-			// MinGateTokens) and stays as pinned.
+		if !runQuarantined && (scores.Profiles != nil || p.minGateTokens() > 0) && common.EstimateTokenCount(pointer) >= er.Tokens {
+			// No savings: keep the original bytes whenever profiling or a
+			// positive MinGateTokens floor is active.
 			b.WriteString(er.Text)
 			run = run[:0]
 			runQuarantined = false
 			return
 		}
-		store.PutRecord(Record{
+		if err := store.PutRecordChecked(Record{
 			ID:           er.ID,
 			Text:         er.Text,
 			Kind:         RecordKindElidedSegment,
@@ -633,7 +629,14 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 			Names:        names,
 			FullOutputID: fullOutputID,
 			Lifecycle:    aggLifetime(runAgg),
-		})
+		}); err != nil {
+			// Store persistence failed: keep original bytes verbatim so a
+			// dangling pointer can never enter tool output.
+			b.WriteString(er.Text)
+			run = run[:0]
+			runQuarantined = false
+			return
+		}
 		e := ElidedSegment{
 			ID:          er.ID,
 			Lines:       [2]int{run[0].LineStart, run[len(run)-1].LineEnd},
@@ -717,10 +720,18 @@ func (p *Pipeline) CompactToolResult(ctx context.Context, toolName, result strin
 	}
 	ids := make([]string, 0, len(compacted.Elided))
 	elidedSegments := 0
+	anyQuarantined := false
 	for _, e := range compacted.Elided {
 		elidedSegments += e.Segments
 		ids = append(ids, e.ID)
+		if e.Quarantined {
+			anyQuarantined = true
+		}
 	}
-	return fmt.Sprintf("%s\n\n%d segments elided — use the expand tool with the elided ids to retrieve originals (%s).",
+	finalText := fmt.Sprintf("%s\n\n%d segments elided — use the expand tool with the elided ids to retrieve originals (%s).",
 		compacted.CompactText, elidedSegments, strings.Join(ids, ", "))
+	if !anyQuarantined && p.minGateTokens() > 0 && common.EstimateTokenCount(finalText) >= common.EstimateTokenCount(result) {
+		return result
+	}
+	return finalText
 }

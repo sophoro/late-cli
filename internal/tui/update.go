@@ -71,6 +71,80 @@ const compactionUnavailableStatus = "compaction unavailable — enable compactio
 type compactionResultMsg struct {
 	report session.CompactionReport
 	err    error
+	epoch  uint64
+}
+
+type historyTokensUpdatedMsg struct {
+	agentID string
+	epoch   uint64
+	tokens  int
+}
+
+type historyGenProvider interface {
+	HistoryGen() uint64
+}
+
+func historyGenFor(orch common.Orchestrator) (uint64, bool) {
+	if orch == nil {
+		return 0, false
+	}
+	if p, ok := orch.(historyGenProvider); ok {
+		return p.HistoryGen(), true
+	}
+	return 0, false
+}
+
+func buildRewindEntries(history []client.ChatMessage) []RewindEntry {
+	var entries []RewindEntry
+	for idx, msg := range history {
+		if msg.Role != "user" {
+			continue
+		}
+		content := strings.TrimSpace(msg.Content.UIString())
+		if content == "" {
+			content = strings.TrimSpace(msg.Content.String())
+		}
+		if strings.HasPrefix(content, session.EvictionMarkerPrefix) {
+			continue
+		}
+		if content == "" && len(msg.AttachedFiles) == 0 {
+			continue
+		}
+		entries = append(entries, RewindEntry{
+			Index:   idx,
+			Content: content,
+		})
+	}
+	return entries
+}
+
+func refreshHistoryTokensCmd(orch common.Orchestrator, epoch uint64) tea.Cmd {
+	if orch == nil {
+		return nil
+	}
+	agentID := orch.ID()
+	return func() tea.Msg {
+		tokens := common.CalculateHistoryTokens(
+			orch.History(),
+			orch.SystemPrompt(),
+			orch.ToolDefinitions(),
+		)
+		return historyTokensUpdatedMsg{
+			agentID: agentID,
+			epoch:   epoch,
+			tokens:  tokens,
+		}
+	}
+}
+
+func (m *Model) cancelCompaction() {
+	if m.compactionCancel != nil {
+		m.compactionCancel()
+		m.compactionCancel = nil
+	}
+	m.CompactionRunning = false
+	m.activeCompactionEpoch = 0
+	m.compactionEpoch++
 }
 
 // compactionEditResultMsg carries the outcome of one /compaction editor commit
@@ -260,6 +334,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	// Global Key Handling (Ctrl+C, Ctrl+D)
 	if msg, ok := msg.(tea.KeyMsg); ok {
 		if msg.String() == "ctrl+c" {
+			m.cancelCompaction()
 			return m, tea.Quit
 		}
 		if msg.String() == "ctrl+d" {
@@ -268,6 +343,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			} else {
 				now := time.Now().UnixMilli()
 				if now < m.QuitArmedUntil {
+					m.cancelCompaction()
 					return m, tea.Quit
 				}
 				m.QuitArmedUntil = now + 2000
@@ -538,16 +614,34 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		m = m.finishSubmit(msg.target, msg.input)
 		return m, nil
 	}
+	if msg, ok := msg.(historyTokensUpdatedMsg); ok {
+		if msg.epoch == 0 || msg.epoch == m.compactionEpoch {
+			if s, exists := m.AgentStates[msg.agentID]; exists {
+				s.CumulativeTokenCount = msg.tokens
+			}
+			m.updateViewport()
+		}
+		return m, nil
+	}
 	if msg, ok := msg.(compactionResultMsg); ok {
+		// Ignore results belonging to an already cancelled or superseded run.
+		if msg.epoch != 0 && msg.epoch != m.activeCompactionEpoch {
+			return m, nil
+		}
 		// Exactly one compaction run may be in flight (Model.CompactionRunning
 		// guards both the manual command and the auto-trigger); it just ended.
 		m.CompactionRunning = false
-		if !msg.report.ShadowOnly && !msg.report.DeclinedByCacheEconomics {
+		m.compactionCancel = nil
+		m.activeCompactionEpoch = 0
+		stale := msg.epoch != 0 && msg.epoch != m.compactionEpoch
+
+		var tokenCmd tea.Cmd
+		if !msg.report.ShadowOnly && !msg.report.DeclinedByCacheEconomics && m.Root != nil {
 			// The walk rewrote (possibly partially, on a mid-walk scorer
 			// failure) the root session's history: invalidate the root
 			// state's render and token caches so the transcript re-renders
 			// from the compacted messages and the context bar reflects the
-			// new size — the same bookkeeping the rewind path does.
+			// new size off the Update goroutine when not superseded.
 			if rootState, ok := m.AgentStates[m.Root.ID()]; ok {
 				rootState.Transcript.generation++
 				rootState.Transcript.dirty = true
@@ -555,17 +649,17 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				rootState.LastTotalContent = ""
 				rootState.CachedHistoryLen = 0
 				rootState.CachedHistoryTokens = 0
-				rootState.CumulativeTokenCount = common.CalculateHistoryTokens(
-					m.Root.History(),
-					m.Root.SystemPrompt(),
-					m.Root.ToolDefinitions(),
-				)
+			}
+			if !stale {
+				tokenCmd = refreshHistoryTokensCmd(m.Root, msg.epoch)
 			}
 		}
 		// The status lands on whichever agent the user is looking at; the
 		// compaction itself always targets the root session.
 		s := m.GetAgentState(m.Focused.ID())
 		switch {
+		case errors.Is(msg.err, context.Canceled):
+			s.StatusText = "compaction cancelled"
 		case msg.err != nil:
 			s.StatusText = fmt.Sprintf("compaction failed after scoring %d/%d messages: %v",
 				msg.report.MessagesScored, msg.report.MessagesScanned, msg.err)
@@ -576,17 +670,14 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				msg.report.TokensSaved, msg.report.SegmentsElided,
 				msg.report.MessagesScored, msg.report.MessagesScanned)
 		default:
-			// The suffix is honesty, not decoration: the count above was just
-			// recomputed locally (CalculateHistoryTokens), while steady state
-			// tracks the provider-reported usage — the two estimators
-			// disagree, and the bar may jump once the next request's real
-			// usage arrives.
+			// The suffix is honesty, not decoration: the count above is
+			// recomputed locally while steady state tracks provider usage.
 			s.StatusText = fmt.Sprintf("compacted: saved ~%d tokens, %d segments elided (scored %d/%d messages)… (estimate — the next request's usage refreshes the bar)",
 				msg.report.TokensSaved, msg.report.SegmentsElided,
 				msg.report.MessagesScored, msg.report.MessagesScanned)
 		}
 		m.updateViewport()
-		return m, nil
+		return m, tokenCmd
 	}
 
 	if msg, ok := msg.(compactionEditResultMsg); ok {
@@ -1111,6 +1202,29 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.Viewport.SetYOffset(max(0, 2+m.RewindIndex*2-m.Viewport.Height()/2))
 				return m, nil
 			case "enter":
+				if m.CompactionRunning {
+					m.ToastMessage = "cannot rewind while compaction is running"
+					m.ToastWarning = true
+					m.ToastExpireTime = time.Now().UnixMilli() + 3000
+					m.updateViewport()
+					return m, nil
+				}
+				if curGen, hasGen := historyGenFor(m.Focused); m.RewindHasHistoryGen && hasGen && curGen != m.RewindHistoryGen {
+					entries := buildRewindEntries(m.Focused.History())
+					m.RewindHistoryGen = curGen
+					m.RewindHasHistoryGen = true
+					m.RewindEntries = entries
+					if len(entries) == 0 {
+						m.Mode = ViewChat
+					} else {
+						m.RewindIndex = min(m.RewindIndex, len(entries)-1)
+					}
+					m.ToastMessage = "history changed while rewind menu was open — targets refreshed"
+					m.ToastWarning = true
+					m.ToastExpireTime = time.Now().UnixMilli() + 3000
+					m.updateViewport()
+					return m, nil
+				}
 				if m.RewindIndex >= 0 && m.RewindIndex < len(m.RewindEntries) {
 					entry := m.RewindEntries[m.RewindIndex]
 
@@ -1127,16 +1241,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 
 					m.Mode = ViewChat
 					m.RewindEntries = nil
+					m.RewindHistoryGen = 0
+					m.RewindHasHistoryGen = false
+					m.compactionEpoch++
 
 					focusedState.RenderedHistory = nil
 					focusedState.CachedHistoryLen = 0
 					focusedState.CachedHistoryTokens = 0
 					focusedState.LastTotalContent = ""
-					focusedState.CumulativeTokenCount = common.CalculateHistoryTokens(
-						m.Focused.History(),
-						m.Focused.SystemPrompt(),
-						m.Focused.ToolDefinitions(),
-					)
 					// A rewind rewrote this agent's history: re-arm the
 					// one-shot 413 payload-recovery compaction, exactly like
 					// /new does. Without this, a conversation that already
@@ -1150,14 +1262,17 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
 						return clearToastMsg{}
 					})
+					tokenCmd := refreshHistoryTokensCmd(m.Focused, m.compactionEpoch)
 
 					m.updateViewport()
-					return m, clearCmd
+					return m, tea.Batch(clearCmd, tokenCmd)
 				}
 				return m, nil
 			case "esc":
 				m.Mode = ViewChat
 				m.RewindEntries = nil
+				m.RewindHistoryGen = 0
+				m.RewindHasHistoryGen = false
 				focusedState.RenderedHistory = nil
 				m.updateViewport()
 				return m, nil
@@ -1248,13 +1363,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			case "y", "Y":
 				m.EscConfirmPending = false
 				focusedState := m.GetAgentState(m.Focused.ID())
-				if focusedState.State == StateThinking || focusedState.State == StateStreaming || focusedState.State == StateStopping {
+				if focusedState.State == StateThinking || focusedState.State == StateStreaming || focusedState.State == StateStopping || m.CompactionRunning {
 					m, _ = m.interruptFocusedAgent()
 					if s := m.GetAgentState(m.Focused.ID()); s != nil {
 						s.LastTotalContent = ""
 					}
 					m.updateViewport()
 				} else {
+					m.cancelCompaction()
 					return m, tea.Quit
 				}
 				return m, nil
@@ -1319,6 +1435,9 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					focusedState.RenderedHistory = nil
 					m.updateViewport()
 					return m, nil
+				}
+				if m.CompactionRunning {
+					return m.interruptFocusedAgent()
 				}
 				// Main view Esc — always show confirmation
 				m.escBgContent = m.Viewport.View()
@@ -1648,6 +1767,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.Err = fmt.Errorf("failed to start new conversation: %w", err)
 					return m, nil
 				}
+				m.compactionEpoch++
 				m.Focused = m.Root
 				m.Pastes = make(map[string]string)
 				for _, state := range m.AgentStates {
@@ -1694,23 +1814,13 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			if cmd == "/rewind" {
 				m.Input.Reset()
 				m.Input.SetValue("")
-				history := m.Focused.History()
-				var entries []RewindEntry
-				for idx, msg := range history {
-					if msg.Role == "user" {
-						content := strings.TrimSpace(msg.Content.UIString())
-						if content == "" {
-							content = strings.TrimSpace(msg.Content.String())
-						}
-						if content == "" && len(msg.AttachedFiles) == 0 {
-							continue
-						}
-						entries = append(entries, RewindEntry{
-							Index:   idx,
-							Content: content,
-						})
-					}
+				if m.CompactionRunning {
+					m.GetAgentState(m.Focused.ID()).StatusText = "cannot rewind while a context compaction is running — try again when it finishes"
+					m.updateViewport()
+					return m, nil
 				}
+				gen, hasGen := historyGenFor(m.Focused)
+				entries := buildRewindEntries(m.Focused.History())
 				if len(entries) == 0 {
 					m.ToastMessage = "no messages to rewind to"
 					m.ToastWarning = false
@@ -1722,6 +1832,8 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					return m, clearCmd
 				}
 				m.RewindEntries = entries
+				m.RewindHistoryGen = gen
+				m.RewindHasHistoryGen = hasGen
 				m.RewindIndex = len(entries) - 1 // Default to last user message
 				m.Mode = ViewRewind
 				m.updateViewport()
@@ -2134,6 +2246,9 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			// usage can drive the trigger (a focused subagent's usage
 			// crossing is its own context, never compacted here).
 			if event.ID == m.Root.ID() {
+				if event.Completed {
+					m.compactionEpoch++
+				}
 				autoCompactCmd = m.maybeJevAutoCompact(m.GetAgentState(m.Root.ID()))
 			}
 		case common.StatusEvent:
@@ -2393,9 +2508,21 @@ func (m *Model) startCompactionWithContext(ctx context.Context) tea.Cmd {
 	if runner == nil {
 		return nil
 	}
+	if m.compactionCancel != nil {
+		m.compactionCancel()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.compactionEpoch++
+	epoch := m.compactionEpoch
+	m.compactionCancel = cancel
+	m.activeCompactionEpoch = epoch
 	return func() tea.Msg {
-		report, err := runner(ctx)
-		return compactionResultMsg{report: report, err: err}
+		defer cancel()
+		report, err := runner(runCtx)
+		return compactionResultMsg{report: report, err: err, epoch: epoch}
 	}
 }
 
@@ -2936,6 +3063,7 @@ func (m *Model) applyCommit(persist bool) (Model, tea.Cmd) {
 
 	commit := m.CommitCompaction
 	draft := m.CompactionDraft.Clone()
+	draft.BaseConfig = m.AppConfig.Clone()
 
 	// Mark the screen busy BEFORE returning, because the next keystroke is
 	// handled as soon as this Update does: `a`/`y` then refuse (above), the
@@ -3170,6 +3298,7 @@ func (m Model) finishSubmit(target common.Orchestrator, expandedInput string) Mo
 	m.Input.Reset()
 	m.Input.SetValue("")
 	m.AttachedFiles = nil // Clear attachments after submit
+	m.compactionEpoch++
 
 	// Only update state to thinking if it was idle, else let it stay in its current busy state
 	if focusedState.State == StateIdle || focusedState.State == StateContextWarning {
@@ -3453,6 +3582,12 @@ func (m Model) interruptFocusedAgent() (Model, tea.Cmd) {
 		m.updateViewport()
 		return m, nil
 	}
+	compactionCanceled := false
+	if m.CompactionRunning {
+		m.cancelCompaction()
+		focusedState.StatusText = "compaction cancelled"
+		compactionCanceled = true
+	}
 	if focusedState.State == StateThinking || focusedState.State == StateStreaming || focusedState.State == StateStopping {
 		focusedState.PendingStop = true
 		focusedState.State = StateStopping
@@ -3462,7 +3597,7 @@ func (m Model) interruptFocusedAgent() (Model, tea.Cmd) {
 		m.updateViewport()
 		return m, nil
 	}
-	if len(drained) > 0 {
+	if compactionCanceled || len(drained) > 0 {
 		m.updateViewport()
 	}
 	return m, nil

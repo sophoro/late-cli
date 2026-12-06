@@ -149,6 +149,11 @@ type RunSummary struct {
 	TokensAfter  int    `json:"tokens_after"`
 	TokensSaved  int    `json:"tokens_saved"`
 	Err          string `json:"error,omitempty"`
+	Trigger      string `json:"trigger,omitempty"`
+	DurationMS   int64  `json:"duration_ms,omitempty"`
+	FrozenPrefix int    `json:"frozen_prefix,omitempty"`
+	Evicted      int    `json:"evicted,omitempty"`
+	ArchiveID    string `json:"archive_id,omitempty"`
 }
 
 // ReplayReport summarizes what WOULD have been elided at a score threshold.

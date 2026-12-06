@@ -229,16 +229,24 @@ func TestHistoryCompactionRunnerAppendsRunSummary(t *testing.T) {
 	if e.Run == nil {
 		t.Fatal("run summary Run is nil")
 	}
-	want := compaction.RunSummary{
-		Scanned:      report.MessagesScanned,
-		Scored:       report.MessagesScored,
-		Elided:       report.SegmentsElided,
-		TokensBefore: report.TokensBefore,
-		TokensAfter:  report.TokensAfter,
-		TokensSaved:  report.TokensSaved,
+	if e.Run.Scanned != report.MessagesScanned ||
+		e.Run.Scored != report.MessagesScored ||
+		e.Run.Elided != report.SegmentsElided ||
+		e.Run.TokensBefore != report.TokensBefore ||
+		e.Run.TokensAfter != report.TokensAfter ||
+		e.Run.TokensSaved != report.TokensSaved {
+		t.Errorf("Run counts = %+v, want scanned=%d scored=%d elided=%d before=%d after=%d saved=%d",
+			*e.Run, report.MessagesScanned, report.MessagesScored, report.SegmentsElided,
+			report.TokensBefore, report.TokensAfter, report.TokensSaved)
 	}
-	if *e.Run != want {
-		t.Errorf("Run = %+v, want %+v", *e.Run, want)
+	if e.Run.Trigger != "manual" {
+		t.Errorf("Run.Trigger = %q, want %q", e.Run.Trigger, "manual")
+	}
+	if e.Run.FrozenPrefix != sess.CompactionHighWater() {
+		t.Errorf("Run.FrozenPrefix = %d, want %d", e.Run.FrozenPrefix, sess.CompactionHighWater())
+	}
+	if e.Run.DurationMS < 0 {
+		t.Errorf("Run.DurationMS = %d, want >= 0", e.Run.DurationMS)
 	}
 	if e.Run.Shadow {
 		t.Error("a mutating run must not report Shadow in its summary")
