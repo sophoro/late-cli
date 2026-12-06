@@ -261,3 +261,103 @@ func TestInjectRetrievedScoringErrorClearsStagedBlock(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectProactiveRecallTriggersOnNewUserMessageOnly(t *testing.T) {
+	var seenTasks []string
+	var status = http.StatusOK
+	decisionsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var wire struct {
+			State struct {
+				Task string `json:"task"`
+			} `json:"state"`
+			Questions map[string]any `json:"questions"`
+		}
+		_ = json.Unmarshal(body, &wire)
+		seenTasks = append(seenTasks, wire.State.Task)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		answers := make(map[string]any, len(wire.Questions))
+		for k := range wire.Questions {
+			answers[k] = map[string]any{"type": "noul", "noul": 0.9}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": answers,
+			"usage":   map[string]int{"input_tokens": 1},
+		})
+	}))
+	t.Cleanup(decisionsServer.Close)
+
+	p := compaction.NewPipeline(compaction.ResolvedBackend{
+		Backend: compaction.Backend{Name: "test", URL: decisionsServer.URL, Model: "jev-latest"},
+		APIKey:  "k",
+	}, "k", nil, compaction.PipelineOptions{})
+	store := compaction.NewStore()
+	store.PutRecord(compaction.Record{
+		ID:      "a:1",
+		Kind:    compaction.RecordKindAction,
+		Text:    "edit_file pkg/login.go\nfix validateToken check",
+		Summary: "your own edit_file of pkg/login.go",
+		Names:   []string{"pkg/login.go", "validateToken"},
+		Tokens:  12,
+	})
+
+	s := New(nil, "", []client.ChatMessage{
+		{Role: "user", Content: client.TextContent("check validateToken bug in pkg/login.go")},
+	}, "", false)
+
+	// 1. Scoring failure clears staged block and leaves user key unset so retry works.
+	status = http.StatusUnauthorized
+	if _, err := s.InjectProactiveRecall(context.Background(), p, store); err == nil {
+		t.Fatal("expected error on 401")
+	}
+	if s.retrievedBlockForRequest() != "" {
+		t.Fatal("failed InjectProactiveRecall must clear staged block")
+	}
+
+	// Reset auth poisoning via fresh pipeline for retry verification.
+	p = compaction.NewPipeline(compaction.ResolvedBackend{
+		Backend: compaction.Backend{Name: "test", URL: decisionsServer.URL, Model: "jev-latest"},
+		APIKey:  "k",
+	}, "k", nil, compaction.PipelineOptions{})
+	status = http.StatusOK
+
+	n, err := s.InjectProactiveRecall(context.Background(), p, store)
+	if err != nil {
+		t.Fatalf("InjectProactiveRecall error = %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("InjectProactiveRecall hits = %d, want 1", n)
+	}
+	block := s.retrievedBlockForRequest()
+	if !strings.Contains(block, `<recalled note="verbatim from earlier in this session, found for this message">`) || !strings.Contains(block, "validateToken") {
+		t.Fatalf("unexpected proactive block:\n%s", block)
+	}
+	callsAfterFirst := len(seenTasks)
+	if callsAfterFirst == 0 || !strings.Contains(seenTasks[0], "check validateToken bug") {
+		t.Fatalf("expected scoring task to contain new user message, got %v", seenTasks)
+	}
+
+	// 2. Inner tool turn on the same user message must NOT re-call scorer, keeping block stable.
+	s.History = append(s.History, client.ChatMessage{Role: "assistant", Content: client.TextContent("calling tool")})
+	n2, err := s.InjectProactiveRecall(context.Background(), p, store)
+	if err != nil || n2 != 0 {
+		t.Fatalf("inner turn = (%d, %v), want (0, nil)", n2, err)
+	}
+	if len(seenTasks) != callsAfterFirst {
+		t.Fatalf("inner tool turn triggered scorer (%d -> %d calls)", callsAfterFirst, len(seenTasks))
+	}
+	if s.retrievedBlockForRequest() != block {
+		t.Fatal("staged block should remain intact across inner tool turns")
+	}
+
+	// 3. New user message re-triggers proactive recall against the NEW message.
+	s.History = append(s.History, client.ChatMessage{Role: "user", Content: client.TextContent("new topic unrelated")})
+	_, err = s.InjectProactiveRecall(context.Background(), p, store)
+	if err != nil {
+		t.Fatalf("second user message proactive recall error = %v", err)
+	}
+	if len(seenTasks) <= callsAfterFirst || !strings.Contains(seenTasks[len(seenTasks)-1], "new topic unrelated") {
+		t.Fatalf("new user message did not re-trigger with new task, seenTasks=%v", seenTasks)
+	}
+}

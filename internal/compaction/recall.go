@@ -293,7 +293,11 @@ func recallCardText(rec *Record, query string, budget int, outdated string) stri
 			typ = rec.Profile.Type
 		}
 	}
-	header := fmt.Sprintf("[%s, %s] %s turn %d", role, typ, rec.Origin.Source, rec.CreatedTurn)
+	label := fmt.Sprintf("%s, %s", role, typ)
+	if rec.Kind == RecordKindAction {
+		label = "the agent's own edit"
+	}
+	header := fmt.Sprintf("[%s] %s turn %d", label, rec.Origin.Source, rec.CreatedTurn)
 	if names != "" {
 		header += names
 	}
@@ -309,6 +313,9 @@ func recallCardText(rec *Record, query string, budget int, outdated string) stri
 func recallMatches(rec *Record, type_, role, name, source string, minProb float64) bool {
 	if type_ == "" && role == "" && name == "" && source == "" {
 		return true
+	}
+	if rec.Kind == RecordKindAction && (type_ != "" || role != "") {
+		return false
 	}
 	types, roles := map[string]float64{}, map[string]float64{}
 	if rec.Profile != nil {
@@ -360,6 +367,9 @@ type RecallParams struct {
 	MinProb      float64
 	Threshold    float64
 	Shortlist    int
+	// Store optionally overrides the pipeline's armed store (used by
+	// tests and ProactiveRecall).
+	Store *Store
 	// Outdated explains why a record is out of date ('' when it is not);
 	// the reranker sees it on the card so a current copy can win, and the
 	// agent sees it on the hit. nil = no staleness signal.
@@ -372,7 +382,7 @@ type RecallParams struct {
 // deviation note applies identically here). Auth-class failures also
 // disable session scoring (the shared one-warning policy).
 func (p *Pipeline) Recall(ctx context.Context, params RecallParams) ([]RecallHit, error) {
-	if p == nil || p.client == nil {
+	if p == nil || (p.client == nil && !p.IsStaleOnly()) {
 		return nil, fmt.Errorf("compaction: pipeline has no decision client")
 	}
 	if strings.TrimSpace(params.Query) == "" {
@@ -401,7 +411,10 @@ func (p *Pipeline) Recall(ctx context.Context, params RecallParams) ([]RecallHit
 	if shortlist == 0 {
 		shortlist = DefaultRecallShortlist
 	}
-	store, _ := p.relocationArmed()
+	store := params.Store
+	if store == nil {
+		store, _ = p.relocationArmed()
+	}
 	if store == nil {
 		return nil, nil
 	}
@@ -494,19 +507,57 @@ func (p *Pipeline) Recall(ctx context.Context, params RecallParams) ([]RecallHit
 			}
 		}
 	}
-	items := make(map[string]Item, len(shortlisted))
-	for _, r := range shortlisted {
-		cardText := recallCardText(r, focus, DefaultRecallCardTokens, stale[r.ID])
-		items[r.ID] = Item{Text: cardText, Tokens: common.EstimateTokenCount(cardText)}
-	}
-
-	scores, err := p.client.ScoreBatch(ctx, RecallTask(params.Query, params.Task), items)
-	if err != nil {
-		var ce *Error
-		if errors.As(err, &ce) && ce.Kind == KindAuth {
-			p.noteAuthFailure(ce.Error())
+	var scores map[string]float64
+	if p.IsStaleOnly() {
+		// Judge-free mode: score purely from lexical BM25 + name-overlap +
+		// recency signal instead of calling an LLM reranker. Require at least
+		// some lexical or name match when the query contains searchable terms.
+		scores = make(map[string]float64, len(shortlisted))
+		rawScores := make(map[string]float64, len(shortlisted))
+		maxRaw := 0.0
+		queryLower := strings.ToLower(params.Query)
+		for _, r := range shortlisted {
+			matched := lexical[r.ID] > 0
+			if !matched {
+				for _, n := range r.Names {
+					if strings.Contains(queryLower, strings.ToLower(n)) || overlap(recallTerms(n), terms) > 0 {
+						matched = true
+						break
+					}
+				}
+			}
+			if len(terms) > 0 && !matched {
+				rawScores[r.ID] = 0
+				continue
+			}
+			v := prior(r)
+			rawScores[r.ID] = v
+			if v > maxRaw {
+				maxRaw = v
+			}
 		}
-		return nil, err // read side aborts on unreliable ranking (retrieve.go note)
+		if maxRaw > 0 {
+			for _, r := range shortlisted {
+				if rawScores[r.ID] > 0 {
+					scores[r.ID] = rawScores[r.ID] / maxRaw
+				}
+			}
+		}
+	} else {
+		items := make(map[string]Item, len(shortlisted))
+		for _, r := range shortlisted {
+			cardText := recallCardText(r, focus, DefaultRecallCardTokens, stale[r.ID])
+			items[r.ID] = Item{Text: cardText, Tokens: common.EstimateTokenCount(cardText)}
+		}
+		var err error
+		scores, err = p.client.ScoreBatch(ctx, RecallTask(params.Query, params.Task), items)
+		if err != nil {
+			var ce *Error
+			if errors.As(err, &ce) && ce.Kind == KindAuth {
+				p.noteAuthFailure(ce.Error())
+			}
+			return nil, err // read side aborts on unreliable ranking (retrieve.go note)
+		}
 	}
 
 	byID := map[string]*Record{}
@@ -628,8 +679,12 @@ func RenderHits(hits []RecallHit) string {
 		if h.Outdated != "" {
 			warning = "; out of date: " + h.Outdated
 		}
-		parts = append(parts, fmt.Sprintf("[[record id=%s from %s turn %d; %s, %s; match %.2f%s%s]]\n%s",
-			h.Record.ID, h.Record.Origin.Source, h.Record.CreatedTurn, role, typ, h.Score, warning, note, h.Text))
+		label := fmt.Sprintf("%s, %s", role, typ)
+		if h.Record.Kind == RecordKindAction {
+			label = "your own edit"
+		}
+		parts = append(parts, fmt.Sprintf("[[record id=%s from %s turn %d; %s; match %.2f%s%s]]\n%s",
+			h.Record.ID, h.Record.Origin.Source, h.Record.CreatedTurn, label, h.Score, warning, note, h.Text))
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -657,4 +712,52 @@ func (p *Pipeline) RecallForAgent(ctx context.Context, query, name, typ, role, t
 		return "", err
 	}
 	return RenderHits(hits), nil
+}
+
+// Defaults for proactive recall on new user messages (matching
+// integrations/opencode/jev.ts JEV_PROACTIVE=1).
+const (
+	DefaultProactiveRecallK            = 3
+	DefaultProactiveRecallThreshold    = 0.6
+	DefaultProactiveRecallBudgetTokens = 3000
+	DefaultProactiveRecallQueryChars   = 2000
+)
+
+// ProactiveRecallBlock renders recalled hits inside a tagged block for
+// request-scoped injection alongside the new user message ("" when empty).
+func ProactiveRecallBlock(hits []RecallHit) string {
+	if len(hits) == 0 {
+		return ""
+	}
+	return `<recalled note="verbatim from earlier in this session, found for this message">` + "\n" +
+		RenderHits(hits) + "\n</recalled>"
+}
+
+// ProactiveRecall searches store on the agent's behalf when a new user
+// message arrives, judging shortlist candidates against the new user message
+// itself at the higher proactive threshold.
+func (p *Pipeline) ProactiveRecall(ctx context.Context, userMessage string, store *Store) ([]RecallHit, error) {
+	if p == nil || store == nil || store.Len() == 0 {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(userMessage)
+	if trimmed == "" {
+		return nil, nil
+	}
+	query := trimmed
+	if r := []rune(query); len(r) > DefaultProactiveRecallQueryChars {
+		query = string(r[:DefaultProactiveRecallQueryChars])
+	}
+	return p.Recall(ctx, RecallParams{
+		Query:        query,
+		Task:         trimmed,
+		K:            DefaultProactiveRecallK,
+		Threshold:    DefaultProactiveRecallThreshold,
+		BudgetTokens: DefaultProactiveRecallBudgetTokens,
+		Shortlist:    DefaultRecallShortlist,
+		Store:        store,
+		Outdated: func(rec *Record) string {
+			return p.SupersedeNote(rec.Origin.Ref)
+		},
+	})
 }

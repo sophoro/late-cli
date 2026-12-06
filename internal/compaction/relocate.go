@@ -410,6 +410,9 @@ func (p *Pipeline) relocationArmed() (*Store, float64) {
 // touching the backend again.
 func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output string) (CompactResult, error) {
 	out := CompactResult{CompactText: output}
+	if p.IsStaleOnly() {
+		return out, nil
+	}
 
 	// Auth-poisoned pipeline: scoring is off for the session. Return the
 	// output untouched without another doomed backend round trip — the

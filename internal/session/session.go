@@ -76,8 +76,9 @@ type Session struct {
 	// call overwrites it (an empty result clears it). Guarded by
 	// retrievedMu, so a staged block is also safe against the TUI's
 	// cross-goroutine paths.
-	retrievedMu    sync.Mutex
-	retrievedBlock string
+	retrievedMu          sync.Mutex
+	retrievedBlock       string
+	lastProactiveUserKey string
 }
 
 func New(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string, useTools bool) *Session {
