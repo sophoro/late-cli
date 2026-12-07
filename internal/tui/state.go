@@ -337,6 +337,13 @@ type Model struct {
 	ShowCWD      bool   // Whether to show current working directory in status bar
 	GitBranch    string // Current git branch name, if in a git repo
 
+	// settingsWarnedKeys records which save destinations have already had the
+	// unknown-top-level-key loss warning appended to their save report this
+	// session, so a repeated save to the same path stays quiet after the
+	// first note. Lazily initialized by persistSettings; touched only there
+	// (Update runs on the bubbletea goroutine, like the rest of Model).
+	settingsWarnedKeys map[string]bool
+
 	// ConfigEnvironment is this run's config provenance, assigned by
 	// cmd/late/main.go from its ONE configenv.Detect() call before the program
 	// starts. /config renders from this value and nothing else: Detect

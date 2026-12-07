@@ -136,8 +136,10 @@ func TestTimestampsTogglePersistsToConfig(t *testing.T) {
 	if !m.ShowTimestamps {
 		t.Fatal("expected ShowTimestamps to be true after /timestamps")
 	}
-	if m.ToastMessage != "timestamps on" {
-		t.Fatalf("toast = %q, want %q", m.ToastMessage, "timestamps on")
+	// The success toast must state the save scope explicitly.
+	wantScope := "saved to user config: " + filepath.Join(userConfigDir, "late", "config.json")
+	if m.ToastMessage != "timestamps on. "+wantScope {
+		t.Fatalf("toast = %q, want %q", m.ToastMessage, "timestamps on. "+wantScope)
 	}
 	if !cfg.ShowTimestamps {
 		t.Fatal("expected cfg.ShowTimestamps to be true after /timestamps")
@@ -161,8 +163,8 @@ func TestTimestampsTogglePersistsToConfig(t *testing.T) {
 	if m.ShowTimestamps {
 		t.Fatal("expected ShowTimestamps to be false after second /timestamps")
 	}
-	if m.ToastMessage != "timestamps off" {
-		t.Fatalf("toast = %q, want %q", m.ToastMessage, "timestamps off")
+	if m.ToastMessage != "timestamps off. "+wantScope {
+		t.Fatalf("toast = %q, want %q", m.ToastMessage, "timestamps off. "+wantScope)
 	}
 	if cfg.ShowTimestamps {
 		t.Fatal("expected cfg.ShowTimestamps to be false after second /timestamps")

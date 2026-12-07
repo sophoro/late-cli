@@ -1042,13 +1042,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 						m.ToastExpireTime = time.Now().UnixMilli() + 3000
 						if m.AppConfig != nil {
 							m.AppConfig.Theme = info.ID
-							if err := config.SaveConfig(m.AppConfig); err != nil {
+							if scopeMsg, err := m.persistSettings(m.AppConfig); err != nil {
 								// The theme IS applied for this session, but a
-								// degraded config (config.json existed but could
-								// not be read/parsed) makes SaveConfig refuse to
-								// overwrite it: say so instead of silently
+								// degraded config or a non-durable location makes
+								// the save refuse: say so instead of silently
 								// dropping the user's choice on the next start.
 								focusedState.StatusText = "settings changed but won't persist: " + err.Error()
+							} else {
+								m.ToastMessage += ". " + scopeMsg
 							}
 						}
 					}
@@ -1110,6 +1111,12 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 
 				var applyModelCmd tea.Cmd
 
+				// scopeMsg carries the user-facing scope sentence returned by
+				// persistSettings so the success toast can state whether the
+				// save landed in project or user config. Declared outside the
+				// AppConfig block so it survives to the toast assignment.
+				var scopeMsg string
+
 				// Save choices to AppConfig
 				if m.AppConfig != nil {
 					stagedConfig := *m.AppConfig
@@ -1126,10 +1133,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 							stagedConfig.AgentModels[agent] = modelRef
 						}
 					}
-					// Write config to disk
-					if err := config.SaveConfig(&stagedConfig); err != nil {
+					// Write config to disk via the durability-aware resolver. A
+					// refused save must not leak into m.AppConfig: the staged
+					// copy is committed only after the save succeeds.
+					if saved, err := m.persistSettings(&stagedConfig); err != nil {
 						m.Err = fmt.Errorf("failed to save config: %w", err)
 						return m, nil
+					} else {
+						scopeMsg = saved
 					}
 					m.AppConfig.AgentModels = stagedConfig.AgentModels
 
@@ -1166,6 +1177,9 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				}
 
 				m.ToastMessage = "agent models updated"
+				if scopeMsg != "" {
+					m.ToastMessage += ". " + scopeMsg
+				}
 				m.ToastWarning = false
 				m.ToastExpireTime = time.Now().UnixMilli() + 3000
 				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
@@ -1641,17 +1655,25 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				if m.ShowInfoBar {
 					feedback = "info bar on"
 				}
-				// Persist best-effort, mirroring the theme-apply SaveConfig
-				// call sites; a save failure keeps the view toggle but is
-				// surfaced as status text.
+				// Persist best-effort through the durability-aware resolver;
+				// a save failure keeps the view toggle but is surfaced as
+				// status text, carrying the refusal reason. On success the
+				// returned scope sentence is appended to the toast so the
+				// save location is explicit.
+				scopeMsg := ""
 				if m.AppConfig != nil {
 					show := m.ShowInfoBar
 					m.AppConfig.ShowInfoBar = &show
-					if err := config.SaveConfig(m.AppConfig); err != nil {
-						focusedState.StatusText = "failed to save info bar setting"
+					if saved, err := m.persistSettings(m.AppConfig); err != nil {
+						focusedState.StatusText = "failed to save info bar setting: " + err.Error()
+					} else {
+						scopeMsg = saved
 					}
 				}
 				m.ToastMessage = feedback
+				if scopeMsg != "" {
+					m.ToastMessage += ". " + scopeMsg
+				}
 				m.ToastWarning = false
 				m.ToastExpireTime = time.Now().UnixMilli() + 3000
 				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
@@ -1668,13 +1690,18 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				if m.ShowTimestamps {
 					feedback = "timestamps on"
 				}
-				// Persist best-effort, mirroring the theme-apply SaveConfig
-				// call sites; a save failure keeps the view toggle but is
-				// surfaced as status text.
+				// Persist best-effort through the durability-aware resolver;
+				// a save failure keeps the view toggle but is surfaced as
+				// status text, carrying the refusal reason. On success the
+				// returned scope sentence is appended to the toast so the
+				// save location is explicit.
+				scopeMsg := ""
 				if m.AppConfig != nil {
 					m.AppConfig.ShowTimestamps = m.ShowTimestamps
-					if err := config.SaveConfig(m.AppConfig); err != nil {
-						focusedState.StatusText = "failed to save timestamps setting"
+					if saved, err := m.persistSettings(m.AppConfig); err != nil {
+						focusedState.StatusText = "failed to save timestamps setting: " + err.Error()
+					} else {
+						scopeMsg = saved
 					}
 				}
 				// The toggle changes how every cached block renders; mark
@@ -1683,6 +1710,9 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				// the state it was rendered with.
 				m.refreshTranscript()
 				m.ToastMessage = feedback
+				if scopeMsg != "" {
+					m.ToastMessage += ". " + scopeMsg
+				}
 				m.ToastWarning = false
 				m.ToastExpireTime = time.Now().UnixMilli() + 3000
 				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
@@ -1894,13 +1924,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.ToastExpireTime = time.Now().UnixMilli() + 3000
 					if m.AppConfig != nil {
 						m.AppConfig.Theme = info.ID
-						if err := config.SaveConfig(m.AppConfig); err != nil {
+						if scopeMsg, err := m.persistSettings(m.AppConfig); err != nil {
 							// The theme IS applied for this session, but a
-							// degraded config (config.json existed but could
-							// not be read/parsed) makes SaveConfig refuse to
-							// overwrite it: say so instead of silently
+							// degraded config or a non-durable location makes
+							// the save refuse: say so instead of silently
 							// dropping the user's choice on the next start.
 							focusedState.StatusText = "settings changed but won't persist: " + err.Error()
+						} else {
+							m.ToastMessage += ". " + scopeMsg
 						}
 					}
 				}

@@ -72,8 +72,10 @@ func TestInfoBarTogglePersistsToConfig(t *testing.T) {
 	if m.ShowInfoBar {
 		t.Fatal("expected ShowInfoBar to be false after /infobar")
 	}
-	if m.ToastMessage != "info bar off" {
-		t.Fatalf("toast = %q, want %q", m.ToastMessage, "info bar off")
+	// The success toast must state the save scope explicitly.
+	wantScope := "saved to user config: " + filepath.Join(userConfigDir, "late", "config.json")
+	if m.ToastMessage != "info bar off. "+wantScope {
+		t.Fatalf("toast = %q, want %q", m.ToastMessage, "info bar off. "+wantScope)
 	}
 	if cfg.InfoBarEnabled() {
 		t.Fatal("expected cfg info bar to be off after /infobar")
@@ -95,8 +97,8 @@ func TestInfoBarTogglePersistsToConfig(t *testing.T) {
 	if !m.ShowInfoBar {
 		t.Fatal("expected ShowInfoBar to be true after second /infobar")
 	}
-	if m.ToastMessage != "info bar on" {
-		t.Fatalf("toast = %q, want %q", m.ToastMessage, "info bar on")
+	if m.ToastMessage != "info bar on. "+wantScope {
+		t.Fatalf("toast = %q, want %q", m.ToastMessage, "info bar on. "+wantScope)
 	}
 	if !cfg.InfoBarEnabled() {
 		t.Fatal("expected cfg info bar to be on after second /infobar")
@@ -130,7 +132,11 @@ func TestInfoBarToggleSaveFailureSurfacesStatusText(t *testing.T) {
 		t.Fatal("view toggle should still apply when saving fails")
 	}
 	state := m.GetAgentState(m.Focused.ID())
-	if state.StatusText != "failed to save info bar setting" {
+	// The status intentionally appends the underlying error so the user
+	// learns why the save was refused (the path and the remedy), so the
+	// assertion is on the prefix, not the exact string — the same class of
+	// assertion config_persist_feedback_test.go makes with strings.Contains.
+	if !strings.HasPrefix(state.StatusText, "failed to save info bar setting") {
 		t.Fatalf("StatusText = %q, want save-failure status", state.StatusText)
 	}
 }

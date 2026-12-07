@@ -22,20 +22,17 @@ import (
 // the user's config the next time anything saves — hence a probe a tool can
 // call BEFORE the write to warn, not a post-mortem after it.
 
-// UnknownTopLevelKeys reports the top-level keys present in config.json that the
-// Config struct does not declare. SaveConfig marshals the struct, so every key
-// listed here is silently dropped the next time any caller saves — the probe
-// exists so a tool can warn BEFORE writing instead of after. It reads the raw
-// file (never LoadConfig, which CREATES a default config.json when missing) and
-// returns the keys sorted. A missing file is not an error: it yields (nil, nil).
-// A file that exists but cannot be parsed returns the error — callers must treat
-// this as "unknown-key check unavailable", never as "no unknown keys".
-func UnknownTopLevelKeys() ([]string, error) {
-	lateConfigDir, err := pathutil.LateConfigDir()
-	if err != nil {
-		return nil, err
-	}
-	configPath := filepath.Join(lateConfigDir, "config.json")
+// UnknownTopLevelKeysAt reports the top-level keys present in the file at path
+// that the Config struct does not declare. SaveConfigTo marshals the struct
+// rather than editing the file, so every key listed here is silently dropped
+// from path the next time anything saves — the probe exists so a tool can warn
+// BEFORE writing instead of after. It reads the raw file (never LoadConfig,
+// which CREATES a default config.json when missing) and returns the keys
+// sorted. A missing file is not an error: it yields (nil, nil). A file that
+// exists but cannot be parsed returns the error — callers must treat this as
+// "unknown-key check unavailable", never as "no unknown keys".
+func UnknownTopLevelKeysAt(path string) ([]string, error) {
+	configPath := path
 
 	content, err := os.ReadFile(configPath)
 	if err != nil {
@@ -84,6 +81,19 @@ func UnknownTopLevelKeys() ([]string, error) {
 	}
 	sort.Strings(unknown)
 	return unknown, nil
+}
+
+// UnknownTopLevelKeys is UnknownTopLevelKeysAt pointed at the default
+// destination, LateConfigDir()/config.json — the file SaveConfig marshals on
+// every save. It delegates entirely, keeping the same contract; an error from
+// LateConfigDir (no resolvable config directory) is returned as-is, matching
+// the behavior before the probe gained its path argument.
+func UnknownTopLevelKeys() ([]string, error) {
+	lateConfigDir, err := pathutil.LateConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	return UnknownTopLevelKeysAt(filepath.Join(lateConfigDir, "config.json"))
 }
 
 // The known-key set is derived from Config's own json tags rather than
