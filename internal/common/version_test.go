@@ -124,3 +124,66 @@ func TestVersionDisplayWrappersUseVars(t *testing.T) {
 		t.Errorf("VersionDisplayShort() = %q, want %q", got, "dev")
 	}
 }
+
+func TestBaseVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{
+			name:    "fork suffix is stripped",
+			version: "2.1.1+sophoro.3",
+			want:    "2.1.1",
+		},
+		{
+			name:    "plain upstream version is unchanged",
+			version: "2.1.1",
+			want:    "2.1.1",
+		},
+		{
+			name:    "empty string stays empty",
+			version: "",
+			want:    "",
+		},
+		{
+			name:    "dev stays dev",
+			version: "dev",
+			want:    "dev",
+		},
+		{
+			name:    "first plus wins",
+			version: "2.1.1+sophoro.3+extra",
+			want:    "2.1.1",
+		},
+		{
+			name:    "arbitrary label is stripped",
+			version: "a+b",
+			want:    "a",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := baseVersion(tt.version); got != tt.want {
+				t.Errorf("baseVersion(%q) = %q, want %q", tt.version, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestBaseVersionWrapper pins that BaseVersion reads the Version package
+// var and strips its build-metadata suffix.
+func TestBaseVersionWrapper(t *testing.T) {
+	origVersion := Version
+	defer func() { Version = origVersion }()
+
+	Version = "2.1.1+sophoro.3"
+	if got, want := BaseVersion(), "2.1.1"; got != want {
+		t.Errorf("BaseVersion() = %q, want %q", got, want)
+	}
+
+	Version = "dev"
+	if got, want := BaseVersion(), "dev"; got != want {
+		t.Errorf("BaseVersion() = %q, want %q", got, want)
+	}
+}

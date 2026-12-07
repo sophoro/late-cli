@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+#
+# pre-commit: auto-bump FORK_VERSION on commits touching code.
+#
+# Trigger rule: any staged file OUTSIDE docs/, *.md (any depth), VERSION,
+# and FORK_VERSION counts as a "code" file. If at least one code file is
+# staged and FORK_VERSION is not already staged (i.e. not already bumped
+# in this commit), FORK_VERSION is incremented n -> n+1 and staged too.
+#
+# Bypass: git commit --no-verify skips this hook entirely.
+# Docs-only commits (docs/, *.md, VERSION, FORK_VERSION only) never bump.
+set -euo pipefail
+
+staged=$(git diff --cached --name-only)
+[ -n "$staged" ] || exit 0
+
+# Guard: if FORK_VERSION is already staged, it was bumped in this commit
+# (e.g. via `make bump-fork` or the AGENTS.md mandatory rule) — do not
+# double-bump.
+if printf '%s\n' "$staged" | grep -Fxq 'FORK_VERSION'; then
+	exit 0
+fi
+
+# Code files = staged files excluding docs/, *.md (any depth), VERSION,
+# and FORK_VERSION.
+code_files=$(printf '%s\n' "$staged" | grep -Ev '^(docs/|.*\.md$|VERSION$|FORK_VERSION$)' || true)
+[ -n "$code_files" ] || exit 0
+
+# Read and validate FORK_VERSION.
+cur=$(tr -d '[:space:]' < FORK_VERSION 2>/dev/null || true)
+if ! printf '%s' "$cur" | grep -Eq '^[1-9][0-9]*$'; then
+	echo "pre-commit: FORK_VERSION must be a positive integer, got '$cur'" >&2
+	exit 1
+fi
+
+next=$((cur + 1))
+printf '%s\n' "$next" > FORK_VERSION
+git add FORK_VERSION
+
+# Notice: read upstream version for context; degrade gracefully if missing.
+upstream=$(tr -d '[:space:]' < VERSION 2>/dev/null || true)
+if [ -n "$upstream" ]; then
+	echo "pre-commit: FORK_VERSION bumped $cur -> $next (version will be ${upstream}+sophoro.${next})" >&2
+else
+	echo "pre-commit: FORK_VERSION bumped $cur -> $next" >&2
+fi

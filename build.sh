@@ -20,7 +20,10 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-VERSION=${VERSION:-2.1.1}
+VERSION=${VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null)}
+VERSION=${VERSION:-dev}
+FORK_VERSION=${FORK_VERSION:-$(tr -d '[:space:]' < "$ROOT/FORK_VERSION" 2>/dev/null)}
+FORK_LABEL=${FORK_LABEL:-sophoro}
 LATE_BUILD_IMAGE=${LATE_BUILD_IMAGE:-golang:1.27.4-bookworm}
 GOMOD_CACHE_VOLUME=${GOMOD_CACHE_VOLUME:-late-gomod-cache}
 GOCACHE_VOLUME=${GOCACHE_VOLUME:-late-gocache}
@@ -63,12 +66,28 @@ else
     [[ -n "$RUNTIME" ]] || { echo "build.sh: no docker or podman on PATH — install one or set CONTAINER_RUNTIME" >&2; exit 1; }
 fi
 
-# Version stamping mirrors the Makefile: git unavailable (tarball checkout)
-# degrades to "unknown" instead of failing. Computed HERE so the container
-# needs no git access to the repo (which buildvcs=false already skips).
+# Version stamping mirrors the Makefile: the root VERSION / FORK_VERSION
+# files compose a "<upstream>+sophoro.N" suffix (see docs/fork-versioning.md);
+# no suffix when VERSION is empty/"dev" or FORK_VERSION is empty/"0".
+# git unavailable (tarball checkout) degrades to "unknown" instead of
+# failing. Computed HERE so the container needs no git access to the repo
+# (which buildvcs=false already skips).
 GIT_COMMIT=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_NUMBER=$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo unknown)
 BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# FORK_VERSION, when non-empty, must be a positive integer ("0" is the
+# disable sentinel accepted alongside the suffix rules).
+if [[ -n "$FORK_VERSION" ]] && [[ "$FORK_VERSION" != "0" ]] && ! [[ "$FORK_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'build.sh: FORK_VERSION must be a positive integer, got "%s"\n' "$FORK_VERSION" >&2
+    exit 1
+fi
+
+if [[ -z "$VERSION" || "$VERSION" == "dev" || -z "$FORK_VERSION" || "$FORK_VERSION" == "0" ]]; then
+    VERSION_FULL=$VERSION
+else
+    VERSION_FULL="${VERSION}+${FORK_LABEL}.${FORK_VERSION}"
+fi
 
 mkdir -p "$ROOT/bin"
 
@@ -90,7 +109,7 @@ build_in_container() {
         -v "$GOCACHE_VOLUME:/root/.cache/go-build" \
         -w "/src/$pkg_dir" \
         -e GOFLAGS=-buildvcs=false \
-        -e VERSION="$VERSION" -e BUILD_NUMBER="$BUILD_NUMBER" \
+        -e VERSION="$VERSION_FULL" -e BUILD_NUMBER="$BUILD_NUMBER" \
         -e GIT_COMMIT="$GIT_COMMIT" -e BUILD_DATE="$BUILD_DATE" \
         -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
         "$LATE_BUILD_IMAGE" bash -c '
@@ -135,7 +154,7 @@ fi
 
 artifacts=()
 if $TARGET_LATE; then
-    echo "=> Building late ${VERSION} (${GIT_COMMIT}) in ${LATE_BUILD_IMAGE} via ${RUNTIME}..."
+    echo "=> Building late ${VERSION_FULL} (${GIT_COMMIT}) in ${LATE_BUILD_IMAGE} via ${RUNTIME}..."
     build_in_container "cmd/late" "/src/bin/late"
     artifacts+=("$ROOT/bin/late")
 fi

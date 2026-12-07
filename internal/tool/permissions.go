@@ -241,7 +241,7 @@ func isEntryValid(expiresAt time.Time, version string) bool {
 	if !expiresAt.IsZero() && nowFunc().After(expiresAt) {
 		return false
 	}
-	if strings.TrimSpace(version) != "" && version != common.Version {
+	if strings.TrimSpace(version) != "" && version != common.BaseVersion() {
 		return false
 	}
 	return true
@@ -492,7 +492,7 @@ func SaveAllowedCommand(command string, global bool) error {
 	}
 
 	file := persistedCommandsFile{
-		Version: common.Version,
+		Version: common.BaseVersion(),
 		Entries: make(map[string]persistedCommandEntry),
 	}
 	expiresAt := nowFunc().Add(projectApprovalTTL)
@@ -508,7 +508,7 @@ func SaveAllowedCommand(command string, global bool) error {
 			Flags:     flagList,
 			SavedAt:   nowFunc().UTC().Format(time.RFC3339),
 			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
-			Version:   common.Version,
+			Version:   common.BaseVersion(),
 		}
 		if existingEntry, ok := existingFile.Entries[cmd]; ok && !touched[cmd] {
 			entry.SavedAt = existingEntry.SavedAt
@@ -621,7 +621,7 @@ func SaveAllowedTool(name string, global bool) error {
 	allowed[name] = true
 
 	file := persistedToolsFile{
-		Version: common.Version,
+		Version: common.BaseVersion(),
 		Entries: make(map[string]persistedToolEntry),
 	}
 	expiresAt := nowFunc().Add(projectApprovalTTL)
@@ -632,7 +632,7 @@ func SaveAllowedTool(name string, global bool) error {
 		entry := persistedToolEntry{
 			SavedAt:   nowFunc().UTC().Format(time.RFC3339),
 			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
-			Version:   common.Version,
+			Version:   common.BaseVersion(),
 		}
 		// For tools other than the one being newly approved, preserve existing
 		// timestamps so their TTL is not accidentally reset by an unrelated save.

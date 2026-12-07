@@ -14,6 +14,19 @@ var Commit = "unknown"
 // BuildDate is the UTC build timestamp (RFC3339), set via -ldflags -X.
 var BuildDate = "unknown"
 
+// baseVersion strips semver build metadata (everything from the first
+// '+'), so "2.1.1+sophoro.3" yields "2.1.1". Used where the full fork
+// suffix would be noise (e.g. persisted permission grants).
+func baseVersion(version string) string {
+	if i := strings.IndexByte(version, '+'); i >= 0 {
+		return version[:i]
+	}
+	return version
+}
+
+// BaseVersion returns Version with any build-metadata suffix stripped.
+func BaseVersion() string { return baseVersion(Version) }
+
 // versionDisplay renders the one-line build identity:
 // "late <version> (build <N>, commit <hash>, built <date>)".
 func versionDisplay(version, buildNumber, commit, buildDate string) string {

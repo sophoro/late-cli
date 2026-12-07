@@ -42,6 +42,9 @@ jobs:
   build-and-release:
     needs: quality-checks
     runs-on: ubuntu-latest
+    env:
+      # Fork label used in the "+sophoro.N" version suffix (see docs/fork-versioning.md).
+      FORK_LABEL: sophoro
     strategy:
       matrix:
         include:
@@ -66,6 +69,19 @@ jobs:
         with:
           go-version: '1.27.4'
 
+      - name: Compute release version
+        id: version
+        run: |
+          # Mirror the Makefile/build.sh rules: strip the leading "v" from
+          # the tag; unless it already carries a "+" suffix or is exactly
+          # "dev", append "+${FORK_LABEL}.$(FORK_VERSION)".
+          BASE="${GITHUB_REF_NAME#v}"
+          case "$BASE" in
+            *+*|dev) RELEASE_VERSION="$BASE" ;;
+            *) RELEASE_VERSION="${BASE}+${FORK_LABEL}.$(tr -d '[:space:]' < FORK_VERSION)" ;;
+          esac
+          echo "RELEASE_VERSION=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build Binary
         env:
           GOOS: ${{ matrix.os }}
@@ -75,7 +91,7 @@ jobs:
           if [ "${{ matrix.os }}" = "windows" ]; then
             OUTPUT_NAME="${OUTPUT_NAME}.exe"
           fi
-          go build -ldflags "-X late/internal/common.Version=${{ github.ref_name }} -X late/internal/common.BuildNumber=${{ github.run_number }} -X late/internal/common.Commit=${{ github.sha }} -X 'late/internal/common.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)'" -o $OUTPUT_NAME ./cmd/late
+          go build -ldflags "-X late/internal/common.Version=${{ steps.version.outputs.RELEASE_VERSION }} -X late/internal/common.BuildNumber=${{ github.run_number }} -X late/internal/common.Commit=${{ github.sha }} -X 'late/internal/common.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)'" -o $OUTPUT_NAME ./cmd/late
 
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
@@ -83,6 +99,8 @@ jobs:
           files: late-${{ matrix.os }}-${{ matrix.arch }}*
 
   update-homebrew:
+    # NOTE: targets the upstream tap (mlhher/homebrew-late) and upstream
+    # releases — not used by this fork as-is.
     needs: build-and-release
     runs-on: ubuntu-latest
     steps:
