@@ -1578,7 +1578,159 @@ func (m *Model) renderRewindView() {
 	m.Viewport.SetContent(strings.Join(lines, "\n"))
 }
 
+// The /model picker's row geometry (D6/D8).
+//
+// An endpoint can advertise hundreds of ids — internal/client caps the list at
+// maxModelsCount (500) — and the picker's rows are NOT wrapped: the viewport
+// paints a content line and the terminal wraps whatever runs past its width, so
+// the old one-chip-per-candidate row turned a live catalog into a wall of
+// overflow that pushed the footer and the status line off the screen. The focused
+// row therefore renders a WINDOW of chips and every other row renders a single
+// label. These numbers are shared with the key handler on purpose:
+// modelPickerWindowSize is BOTH what the row shows and what [ and ] page by, and
+// two separate computations would let the keys scroll to a range the row never
+// paints.
+const (
+	// modelPickerAgentColumns is the right-padded agent-name column ("%‑22s").
+	modelPickerAgentColumns = 22
+	// modelPickerRowPaddingColumns is rowStyle's Padding(0, 1).
+	modelPickerRowPaddingColumns = 2
+	// modelPickerMarkerColumns reserves the "‹ " and " ›" slots.
+	modelPickerMarkerColumns = 4
+	// modelPickerChipColumns is one chip's whole footprint: its label, its
+	// Padding(0, 1), and the two-column gap between chips. Labels are cut to fit
+	// (modelPickerClip) because an advertised id may be 96 runes long, and
+	// counting candidates without bounding their width would overflow the row
+	// regardless of how few of them are on screen.
+	modelPickerChipColumns = 24
+	// modelPickerChipLabelColumns is what one chip may actually print: the
+	// footprint less Padding(0, 1) and less the gap.
+	modelPickerChipLabelColumns = modelPickerChipColumns - 4
+	// modelPickerWindowFloor is the smallest window. Below four candidates ←/→
+	// is a picker that moves a highlight the user cannot see, so on a terminal
+	// too narrow for four chips the row overflows instead — the failure the
+	// picker always had, and paging still keeps the selection visible.
+	modelPickerWindowFloor = 4
+)
+
+// modelPickerWindowSize is how many candidate chips fit on the focused row for a
+// terminal this wide. Contract with update.go: the [ and ] keys page by exactly
+// this many candidates.
+func modelPickerWindowSize(width int) int {
+	n := (width - modelPickerAgentColumns - modelPickerRowPaddingColumns - modelPickerMarkerColumns) / modelPickerChipColumns
+	if n < modelPickerWindowFloor {
+		return modelPickerWindowFloor
+	}
+	return n
+}
+
+// modelPickerClampWindowStart is the paging clamp: a window never starts before
+// the first candidate, and never starts so late that it runs past the last one —
+// so the final page begins at count-size, and a list shorter than a window has
+// exactly one page (0). The max(1, size) keeps a size of 0 or less, which only a
+// caller passing an uninitialised window can produce, from making `last` exceed
+// `count` and letting the start run off the end.
+func modelPickerClampWindowStart(count, start, size int) int {
+	if count <= 0 {
+		return 0
+	}
+	last := count - max(1, size)
+	if last < 0 {
+		last = 0
+	}
+	return min(max(start, 0), last)
+}
+
+// modelPickerScrollToSelected returns the window start that shows `selected`.
+//
+// The view calls it on every render and ←/→ call it when they move the
+// selection, so "selected but off-screen" is not a state either half can produce
+// on its own: Enter saves what the index says, so a selection the row hides is a
+// write the user cannot check.
+func modelPickerScrollToSelected(count, start, selected, size int) int {
+	start = modelPickerClampWindowStart(count, start, size)
+	if count <= 0 || selected < 0 {
+		return start
+	}
+	if size < 1 {
+		size = 1
+	}
+	if selected < start {
+		return modelPickerClampWindowStart(count, selected, size)
+	}
+	if selected >= start+size {
+		return modelPickerClampWindowStart(count, selected-size+1, size)
+	}
+	return start
+}
+
+// modelPickerClip keeps a candidate label inside a column budget. Ids come from a
+// remote endpoint — internal/client sanitizes and caps them at 96 runes, which is
+// still four chips wide — and ansi.Truncate is the ANSI- and East-Asian-width
+// aware cutter the rest of this file already uses (see renderActivityAt,
+// view.go:1706).
+func modelPickerClip(label string, columns int) string {
+	if columns < 4 {
+		columns = 4
+	}
+	return ansi.Truncate(label, columns, "…")
+}
+
+// modelPickerRefAt reads a selection index bounds-checked. An index is only ever
+// valid against the list it was taken from (see the comment on
+// ModelPickerAgentSelections in state.go:404-428); the render must degrade to
+// "default" rather than panic when a refetch lands between two keystrokes.
+func modelPickerRefAt(models []string, idx int) string {
+	if idx < 0 || idx >= len(models) {
+		return "default"
+	}
+	return models[idx]
+}
+
+// modelPickerCandidateLabel is a candidate's display form. A configured entry
+// prints "model (id)" because two entries may share a bare model name and only
+// the id separates them; "default" is a routing choice rather than a model; and a
+// DISCOVERED candidate has no models[] entry at all, so it renders its raw id —
+// which is exactly the name Enter will write into config.
+func (m *Model) modelPickerCandidateLabel(ref string) string {
+	if ref == "default" || m.AppConfig == nil {
+		return ref
+	}
+	for _, setting := range m.AppConfig.Models {
+		if setting.Reference() == ref {
+			label := setting.Model
+			if setting.ID != "" {
+				label += " (" + setting.ID + ")"
+			}
+			return label
+		}
+	}
+	return ref
+}
+
+// modelPickerNothingToOffer guards the picker's empty state, which now has three
+// parts to be sure of: what config declares, what the endpoint answered, and
+// whether an answer is still on its way. The configured-only test this replaces
+// would have printed "Please add a 'models' array" on top of a live list of
+// hundreds.
+func (m *Model) modelPickerNothingToOffer() bool {
+	if m.ModelPickerLoading {
+		// Say "fetching", not "add a model": the list may be one second away.
+		return false
+	}
+	configured := m.AppConfig != nil && len(m.AppConfig.Models) > 0
+	return !configured && len(m.ModelPickerDiscovered) == 0 && len(m.ModelPickerModels) <= 1
+}
+
 // renderModelPickerView renders the active agent models configuring list in the viewport.
+//
+// Endpoint discovery changed what this function has to survive. It used to print
+// every candidate as a chip on one line per agent, which suited the two or three
+// entries config.json declared and became unusable at an OpenRouter-class
+// catalog: the rows do not wrap (see the geometry constants above), so the screen
+// grew with the provider's inventory instead of the terminal's. The focused row
+// now shows a window of chips with ‹/› markers, and a row the user is not on
+// shows only the label that agent would route to.
 func (m *Model) renderModelPickerView() {
 	s := m.GetAgentState(m.Focused.ID())
 	s.LastTotalContent = ""
@@ -1587,7 +1739,7 @@ func (m *Model) renderModelPickerView() {
 	header := viewHeaderStyle.Render("── Configure Agent Models ──────────────────────────")
 	lines = append(lines, header, "")
 
-	if len(m.ModelPickerModels) <= 1 && (m.AppConfig == nil || len(m.AppConfig.Models) == 0) {
+	if m.modelPickerNothingToOffer() {
 		// Point the user at the real OS config location; fall back to the
 		// literal only if the platform config dir cannot be resolved.
 		configPath := "~/.config/late/config.json"
@@ -1596,15 +1748,28 @@ func (m *Model) renderModelPickerView() {
 		}
 		emptyMsg := fmt.Sprintf("No models configured in %s", configPath)
 		hint := "Please add a 'models' array to your config file first."
-		if m.AppConfig != nil && m.AppConfig.Degraded {
+		switch {
+		case m.AppConfig != nil && m.AppConfig.Degraded:
 			emptyMsg = fmt.Sprintf("config.json could not be loaded; fix %s first", configPath)
 			hint = "Your settings cannot be saved until the config file is fixed."
+		case m.ModelPickerDiscovered != nil:
+			// An endpoint that answered with an empty list answered truthfully, and
+			// applyDiscoveredModels always leaves a NON-nil slice behind
+			// (update.go:2805-2811), so nil still means "never asked". Telling the
+			// user to edit config.json here would send them to the wrong file: what
+			// is empty is the provider, and `r` is the action that can fix it.
+			hint = "The endpoint served no models either — press r to ask it again."
 		}
 		lines = append(lines, viewEmptyStyle.Copy().Foreground(warnBorderColor).Render(emptyMsg))
 		lines = append(lines, "", viewEmptyStyle.Render(hint))
 	} else {
-		// Instructions
-		lines = append(lines, viewEmptyStyle.Render("Use ↑/↓ to choose an agent, and ←/→ to select a model."), "")
+		// Instructions. Paging and refetch belong in this sentence now that the row
+		// can no longer show everything it knows about.
+		lines = append(lines, viewEmptyStyle.Render("Use ↑/↓ to choose an agent, and ←/→ to select a model ([ ] pages, r refetches)."), "")
+
+		// The row's chip budget, shared with the [ / ] keys (modelPickerWindowSize).
+		window := modelPickerWindowSize(m.Width)
+		markerStyle := lipgloss.NewStyle().Foreground(subtextColor)
 
 		// Print agents and their models
 		for aIdx, agentName := range m.ModelPickerAgents {
@@ -1626,28 +1791,34 @@ func (m *Model) renderModelPickerView() {
 			agentNameStr := fmt.Sprintf("%-22s", agentNamePart)
 			agentNameRendered := agentStyle.Background(appBgColor).Render(agentNameStr)
 
-			// Build the model choices list for this agent
-			var modelChoices []string
 			selectedIdx := m.ModelPickerAgentSelections[agentName]
+			rowContent := agentNameRendered
 
-			for mIdx, modelRef := range m.ModelPickerModels {
-				modelLabel := modelRef
-				if modelRef != "default" && m.AppConfig != nil {
-					for _, setting := range m.AppConfig.Models {
-						if setting.Reference() == modelRef {
-							modelLabel = setting.Model
-							if setting.ID != "" {
-								modelLabel += " (" + setting.ID + ")"
-							}
-							break
-						}
-					}
-				}
+			if aIdx != m.ModelPickerAgentIndex {
+				// A row the user is not on renders ONLY the label that agent would
+				// route to. It cannot be paged (there is one window, for the focused
+				// row), so printing its whole candidate list would put hundreds of
+				// unreadable chips on screen for information nobody is choosing.
+				label := modelPickerClip(m.modelPickerCandidateLabel(modelPickerRefAt(m.ModelPickerModels, selectedIdx)),
+					m.Width-modelPickerAgentColumns-modelPickerRowPaddingColumns-1)
+				rowContent += lipgloss.NewStyle().
+					Foreground(appBgColor).
+					Background(secondaryColor).
+					Bold(true).
+					Padding(0, 1).
+					Render(label)
+			} else {
+				// The focused row: a window of candidates that always contains the
+				// selection, whatever key or late list change moved it last.
+				start := modelPickerScrollToSelected(len(m.ModelPickerModels), m.ModelPickerWindow, selectedIdx, window)
+				end := min(start+window, len(m.ModelPickerModels))
 
-				var optStr string
-				if mIdx == selectedIdx {
-					// This option is selected
-					if aIdx == m.ModelPickerAgentIndex {
+				var modelChoices []string
+				for mIdx := start; mIdx < end; mIdx++ {
+					modelLabel := modelPickerClip(m.modelPickerCandidateLabel(m.ModelPickerModels[mIdx]), modelPickerChipLabelColumns)
+
+					var optStr string
+					if mIdx == selectedIdx {
 						// Row is active: highlight selected model with primary color
 						optStr = lipgloss.NewStyle().
 							Foreground(appBgColor).
@@ -1656,22 +1827,24 @@ func (m *Model) renderModelPickerView() {
 							Padding(0, 1).
 							Render("✦ " + modelLabel)
 					} else {
-						// Row is inactive: highlight selected model with secondary color
-						optStr = lipgloss.NewStyle().
-							Foreground(appBgColor).
-							Background(secondaryColor).
-							Bold(true).
-							Padding(0, 1).
-							Render(modelLabel)
+						// Not selected
+						optStr = modelPickerChipStyle.Render(modelLabel)
 					}
-				} else {
-					// Not selected
-					optStr = modelPickerChipStyle.Render(modelLabel)
+					modelChoices = append(modelChoices, optStr)
 				}
-				modelChoices = append(modelChoices, optStr)
-			}
 
-			rowContent := agentNameRendered + strings.Join(modelChoices, "  ")
+				// The markers are the only answer to "is there more?", and without
+				// them a window in the middle of a 300-id catalog is
+				// indistinguishable from the whole list.
+				row := strings.Join(modelChoices, "  ")
+				if start > 0 {
+					row = markerStyle.Render("‹") + " " + row
+				}
+				if end < len(m.ModelPickerModels) {
+					row += " " + markerStyle.Render("›")
+				}
+				rowContent += row
+			}
 
 			// Wrap row in a box style if it's active for extra pop
 			rowStyle := lipgloss.NewStyle().Background(appBgColor).Padding(0, 1)
@@ -1683,10 +1856,24 @@ func (m *Model) renderModelPickerView() {
 		}
 	}
 
+	// Discovery's two live signals, both UNDER the rows so the agent list never
+	// jumps as the answer arrives: the spinner while the endpoint is still
+	// thinking, and the sentence that names why it will not. The status line is
+	// not decoration — finishEndpointModelList refuses to change the list when a
+	// lookup fails (update.go:2678-2688), so this is the only place
+	// "endpoint model list unavailable: …" can surface at all.
+	if m.ModelPickerLoading {
+		lines = append(lines, "", viewEmptyStyle.Render(m.Spinner.View()+" fetching endpoint models…"))
+	}
+	if m.ModelPickerStatus != "" {
+		lines = append(lines, "", viewEmptyStyle.Copy().Foreground(warnBorderColor).Render(m.ModelPickerStatus))
+	}
+
 	lines = append(lines, "", "")
 
-	// Footer hints
-	footer := viewFooterStyle.Render("[Enter] Save & Apply  ·  [Esc] Cancel  ·  [↑/↓] Select Agent  ·  [←/→] Choose Model")
+	// Footer hints — every key the row now needs, including the two that reach
+	// candidates the row itself cannot show.
+	footer := viewFooterStyle.Render("[Enter] Save & Apply  ·  [Esc] Cancel  ·  [↑/↓] Agent  ·  [←/→] Model  ·  [ ] Page  ·  r Refetch")
 	lines = append(lines, footer)
 
 	m.Viewport.SetContent(strings.Join(lines, "\n"))

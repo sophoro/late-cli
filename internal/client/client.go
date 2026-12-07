@@ -513,64 +513,101 @@ func (c *Client) DiscoverBackend(ctx context.Context) BackendType {
 	return res
 }
 
-// probeModelsEndpoint fetches /v1/models and extracts n_ctx from the loaded model.
-func (c *Client) probeModelsEndpoint(ctx context.Context, baseURL string) int {
-	modelsURLs := []string{baseURL + "/v1/models"}
+// fetchModelsBody GETs one /models candidate on the shared c.httpClient and
+// returns its body. It is the single fetch behind both the n_ctx probe (via
+// fetchModelsJSON) and ListModels (models.go), which is the point: the probe and
+// the model listing must never disagree about how the endpoint is addressed or
+// what a failure costs.
+//
+// Rules: 2xx only (anything else becomes a typed error through formatError, so
+// a 401 reads "API error (401): …"), the body read is bounded by
+// maxModelsBodyBytes with the one-byte-past-the-cap trick used above for
+// completions, and the API key is passed in rather than read here so callers
+// keep their own snapshot under c.mu.
+func (c *Client) fetchModelsBody(ctx context.Context, apiKey, modelsURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	// Attribution headers ride along (openrouter.ai gates its catalog on them).
+	c.applyHeaders(req)
 
-	// Also try parent path
-	if u, err := url.Parse(baseURL); err == nil && u.Path != "" && u.Path != "/" {
-		parent := strings.TrimSuffix(baseURL, u.Path)
-		if parent != baseURL {
-			modelsURLs = append(modelsURLs, parent+"/v1/models")
-		}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, c.formatError(resp)
 	}
 
-	for _, url := range modelsURLs {
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-		if err != nil {
-			continue
-		}
-		if c.cfg.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-		}
-		c.applyHeaders(req)
+	// Read one byte past the cap: exactly maxModelsBodyBytes is legal, the
+	// presence of a further byte proves the response exceeded it, and a
+	// silently truncated read would surface as a confusing decode failure.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxModelsBodyBytes {
+		return nil, &BodyTooLargeError{Limit: maxModelsBodyBytes}
+	}
+	return body, nil
+}
 
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			continue
-		}
+// fetchModelsJSON is the probe's view of fetchModelsBody: (body, ok) with every
+// failure — transport, non-2xx, oversized body, read error — collapsed into
+// false. The bool shape is what keeps probeModelsEndpoint's "never fails,
+// returns 0" contract honest at its own layer instead of swallowing errors in
+// shared code, and it never panics: a nil body with ok=false is the only
+// failure signal a caller gets.
+func (c *Client) fetchModelsJSON(ctx context.Context, modelsURL string) ([]byte, bool) {
+	// Snapshot under the read lock (the convention at client.go:436-437, not
+	// the unguarded read this function used to do inline).
+	c.mu.RLock()
+	apiKey := c.cfg.APIKey
+	c.mu.RUnlock()
 
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
+	body, err := c.fetchModelsBody(ctx, apiKey, modelsURL)
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// probeModelsEndpoint fetches /v1/models and extracts n_ctx from the loaded model.
+//
+// It never fails and never blocks longer than ctx allows: every candidate
+// failure is swallowed with `continue` because this runs inline on the chat and
+// refresh paths, where "no n_ctx" (0) is a fine answer and an error is not.
+// The candidate list comes from ModelsURLs (models.go), so a base of
+// "…/v1" is probed at "…/v1/models" and never at the dead "…/v1/v1/models".
+func (c *Client) probeModelsEndpoint(ctx context.Context, baseURL string) int {
+	for _, modelsURL := range ModelsURLs(baseURL) {
+		body, ok := c.fetchModelsJSON(ctx, modelsURL)
+		if !ok {
 			continue
 		}
 
 		// Parse the OpenAI /v1/models response to find the loaded model's n_ctx
-		var modelsResp struct {
-			Data []struct {
-				ID     string `json:"id"`
-				Status struct {
-					Value string `json:"value"`
-				} `json:"status"`
-				Meta *struct {
-					NCtx int `json:"n_ctx"`
-				} `json:"meta,omitempty"`
-			} `json:"data"`
-		}
-
-		if err := json.Unmarshal(body, &modelsResp); err != nil {
+		// (modelsEnvelope is the shared decode shape, mirroring the anonymous
+		// struct this replaces here).
+		env, err := decodeModelsEnvelope(body)
+		if err != nil {
 			continue
 		}
 
-		for _, m := range modelsResp.Data {
+		for _, m := range env.Data {
 			if m.Status.Value == "loaded" && m.Meta != nil && m.Meta.NCtx > 0 {
 				return m.Meta.NCtx
 			}
 		}
 
 		// Also accept any model with meta.n_ctx, even if not marked loaded
-		for _, m := range modelsResp.Data {
+		for _, m := range env.Data {
 			if m.Meta != nil && m.Meta.NCtx > 0 {
 				return m.Meta.NCtx
 			}

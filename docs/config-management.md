@@ -20,6 +20,7 @@ One question, three parts: **which config file is in force right now, can a writ
   - [`late config show` — effective value and source layer](#late-config-show--effective-value-and-source-layer)
   - [`late config diff` — the two files side by side](#late-config-diff--the-two-files-side-by-side)
   - [`late config sync` — copy settings between layers](#late-config-sync--copy-settings-between-layers)
+  - [Adding a model without an editor — `list-models`, `add-model`, `remove-model`](#adding-a-model-without-an-editor--list-models-add-model-remove-model)
   - [`late config edit` — open the file you can actually persist](#late-config-edit--open-the-file-you-can-actually-persist)
   - [`late config` with no verb — the interactive menu](#late-config-with-no-verb--the-interactive-menu)
   - [`/config` in the TUI](#config-in-the-tui)
@@ -240,6 +241,50 @@ re-run with --apply to write
 - **The git verdict is printed, never fixed.** Writing to your repository's `.git/info/exclude` is your decision; when git could not be asked at all, the conservative answer is "NOT ignored".
 - **`--to` accepts `user | project` only.** `--to effective` is refused with an explanation: it names where you are standing, not a file.
 
+### Adding a model without an editor — `list-models`, `add-model`, `remove-model`
+
+`sync` moves settings that already exist somewhere; these three verbs create and delete the one thing it cannot invent — a `models[]` entry. They share its contract: **dry run unless `--apply`**, exit `0` for a dry run or a completed write and `1` for anything you have to act on, injected output so the same bytes are testable, and a `--json` document carrying exactly what the terminal was shown.
+
+```bash
+late config list-models [--url U] [--key|--key-env NAME] [--model-id ID] [--filter SUBSTR]
+                        [--sort id|created] [--all] [--timeout D] [--json]
+late config add-model   --url U [--model M | --discover [--pick N]] [--id ID]
+                        [--key|--key-stdin|--key-env NAME] [--model-id ID] [--filter SUBSTR]
+                        [--context-size-tokens N] [--jev-autocompact-percent P] [--timeout D]
+                        [--default] [--for ROLE[,ROLE]] [--replace] [--layer L] [--apply] [--json]
+late config remove-model REFERENCE [--cascade] [--layer L] [--apply] [--json]
+```
+
+- **`list-models` reads; it never writes, not even when it succeeds.** No file is created — it reads the in-force config by hand, the same reason as [the footgun below](#late-config-never-creates-a-config-file), so it answers on a machine with no `config.json` at all. Human output is a numbered `id  owned_by  ctx` table capped at 200 rows (`…and N more (use --all)`), where `ctx` is the window the endpoint advertises (llama.cpp's `meta.n_ctx`) or `-`; the closing line names the endpoint, how many of how many rows are shown, and **where the credential came from** (`--url`-style provenance, not the key — a key appears on neither stream). `--json` gives `{schema_version, url, count, truncated, key_source, models:[{id, owned_by, created, context_size_tokens}]}`, and `context_size_tokens: 0` means *not advertised*, never "a zero-token model". An unreachable endpoint or a refused key is exit `1` carrying the typed error (`API error (401): …` says the key, a dial error says the URL). The write flags — `--apply`, `--model`, `--layer`, `--key-stdin`, … — are **refused by name** rather than ignored: a user who typed `list-models --apply` meant to change something.
+- **The endpoint and its key resolve in one order, and every step is reported.** `--url`/`--key*` flags win; then `--model-id ID`, which borrows the URL **and** the key from an existing entry (borrow both or neither, so one provider's credential never travels to another's host); then the in-force config and its environment. Exactly one of `--key`, `--key-stdin` and `--key-env NAME` may supply a credential, and `--key-stdin` on empty stdin is an error rather than an empty key — "no credential" and "I meant to pipe one" must stay distinguishable. Each request is bounded by `--timeout` (default `10s`) via a context, never by a client timeout the streaming path needs unbounded.
+- **Prefer `--key-stdin` or `--key-env NAME` to `--key`.** `--key` is visible in `ps` and in your shell history, and `add-model` says so on every run: `warning: --key is visible in \`ps\` and in your shell history; prefer --key-stdin or --key-env NAME`. Say the consequence too: a `models[]` entry stores its `key`, so **when the credential came from the environment, the write puts it on disk** (`warning: the credential came from $OPENAI_API_KEY, so this write puts it in … (it is on disk now, not only in the environment)`). An entry created with no key says that as well — `late` will send no `Authorization` header.
+- **`add-model`'s order of operations *is* the safety story:** validate → refuse a destination that cannot persist the write (before touching any file) → read the destination → refuse a typo'd key inside a `models[]` entry with the loader's own located message → ask the endpoint → preview → *(dry run: print, `re-run with --apply to write`, exit `0`)* → back up to `<destination>.bak` → write → the `what did NOT change:` footer. The nested-key refusal exists because this verb is otherwise the one tool that would happily rewrite a file the program itself refuses to read ([Strict parsing](config-reference.md#strict-parsing)).
+- **The endpoint is best effort; the entry is not.** An unreachable endpoint with an explicit `--model` warns (`could not be checked … the entry is written as given`) and writes, because "add this model" is a statement about `config.json`, not about the network. `--discover` is the opposite case: it needs the list, so a failure is exit `1` with nothing written. With `--discover` and no `--model` on a terminal you are shown the numbered list and asked once; `--pick N` answers it non-interactively (1-based). A `--model` that a *successful* list does not contain warns by name and still writes — gateways paginate.
+- **A free name gets no `id`; a collision is refused, not guessed.** An entry is referenced by its `id`, else its model name, so the common case stays as clean as a hand-written config. When the name you are adding already answers for a **different URL**, `agent_models` would silently pick whichever entry came first, so the verb refuses and names the incumbent; `--replace` consents, and the new entry is stored under a distinct id (`name-2`). A re-run that changes nothing prints `no change: … already has this entry` and takes **no backup** — rewriting the file would replace the `.bak` that made the re-run safe. `--default` routes the `orchestrator` role; `--for ROLE[,ROLE]` names roles explicitly (an unknown role warns, because `agent_models` is an open map).
+
+```bash
+late config add-model --url https://api.example.com/v1 --model qwen3-coder:latest \
+                      --key-env OPENAI_API_KEY --default           # DRY RUN — nothing is written
+```
+
+```text
+action: add
+model:  qwen3-coder:latest
+url:    https://api.example.com/v1 (--url)
+key:    sk-a… ($OPENAI_API_KEY)
+entry:  {"url":"https://api.example.com/v1","key":"sk-a…","model":"qwen3-coder:latest"}
+route:  orchestrator -> qwen3-coder:latest
+destination: /home/you/.config/late/config.json (user, durable)
+warning: the credential came from $OPENAI_API_KEY, so this write puts it in /home/you/.config/late/config.json (it is on disk now, not only in the environment)
+re-run with --apply to write
+```
+
+- **The layer rules are inherited whole.** With no `--layer` the destination is the environment's own verdict — the user file on a durable host, the workspace file inside a `late-podman` run — and `--layer user | project` overrides it; `--layer effective` is refused with `sync`'s wording because it names where you are standing, not a file. Remember what the project layer *is*: `<workspace>/.late/podman-config.json` is staged as the container's **entire** `config.json`, so a project write is not an addition to the user file — it replaces it for this workspace's runs. For that layer both writers print the credential count (`this file will contain 1 model key(s)`) and the git verdict, and on a **terminal** writing a non-empty key there waits for a typed `y`; a script has nobody to answer a prompt, so it gets those two lines and proceeds, which is why the destination is always named.
+- **Saving drops keys `late` does not declare, and these verbs say so before they write.** The probe runs ahead of every `--apply` and prints `warning: saving drops keys late does not know: …` (or the `unknown-key check was unavailable` line, never an empty list); `--json` carries the same list as `dropped_unknown_keys`. See [Unknown top-level keys are dropped when anything saves](#unknown-top-level-keys-are-dropped-when-anything-saves) — for the default user path this probe is often the only notice you get.
+- **`remove-model` refuses an entry that is still routed to.** Deleting something `agent_models` points at leaves a reference resolving to nothing, and the agent falls back to the global endpoint quietly; so the refusal names the roles (`the roles still route to it (coder, researcher -> m1)`) and `--cascade` drops those routes with the entry. Dry run first, `--apply` backs up and writes.
+
+The `/model` picker creates entries under the same policy (`internal/config.UpsertModel`), so a model added from either surface lands in `models[]` the same way.
+
 ### `late config edit` — open the file you can actually persist
 
 ```bash
@@ -316,6 +361,6 @@ and every writer warns too: `sync` prints `warning: saving drops keys late does 
 
 ### `late config` never creates a config file
 
-Deliberately. The obvious implementation — "just call `LoadConfig` and report what it loaded" — **creates a default `config.json` when the file is missing**. An inspector that "only wanted to know" would then materialise the very file it is reporting on, and `late config path` could not work on a machine that has no config yet. So none of the verbs load the config: they read files by hand and use the nil-safe resolvers, and the only filesystem write `late config` ever performs is a real `sync --apply` / compaction-plan write, after its refusal checks.
+Deliberately. The obvious implementation — "just call `LoadConfig` and report what it loaded" — **creates a default `config.json` when the file is missing**. An inspector that "only wanted to know" would then materialise the very file it is reporting on, and `late config path` could not work on a machine that has no config yet. So none of the verbs load the config: they read files by hand and use the nil-safe resolvers, and the only filesystem writes `late config` ever performs are a real `sync --apply`, `add-model --apply` / `remove-model --apply`, or compaction-plan write, after their refusal checks. Of those, the model writers are the ones that may create the file: `add-model --apply` on a machine with no config writes a fresh `config.json` (creating its `0700` parent directory first, which `SaveConfigTo`'s writer assumes exists), and it does so only past the durability gate — an inspector never does.
 
 The consequence worth knowing: an ordinary `late` session, and any flag that starts the normal startup path, **does** create that default file, because the config is loaded early in startup — see the container gotchas in [jev-compaction.md](jev-compaction.md#operational-diagnostics-and-common-gotchas). Use `late config` when you want the answer without the side effect. `/compaction` is on that ordinary path, and it is a writer rather than an inspector: on a machine with no `config.json`, its `y` creates the file, holding the resolved values the screen was showing ([jev-compaction.md](jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)). The verbs above stay the only route that answers "which file?" and leaves nothing behind.

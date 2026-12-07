@@ -81,10 +81,20 @@ func parseConfigSyncDestination(value string) (string, error) {
 		return "", err
 	}
 	if layer == configLayerEffective {
-		return "", fmt.Errorf("--to effective is not a destination: \"effective\" names the file this run happens to load, which describes where you are standing rather than a file you can write to. Inside a late-podman run that is the project file staged under the user file's name; on a host it is the user file. Name the file you mean (valid destinations: %s)",
-			strings.Join(configSyncDestinationNames, " | "))
+		return "", effectiveLayerNotADestination("--to")
 	}
 	return layer, nil
+}
+
+// effectiveLayerNotADestination is that refusal, owned by one function because
+// two verbs make it: `sync --to effective` and `add-model --layer effective`
+// (config_models.go's resolveConfigModelTarget). The only thing that differs is
+// which flag typed the word, so the flag is the one thing passed in — and the
+// sentence stays word-for-word identical, which is what keeps a user who read the
+// explanation once from wondering whether the second one means something else.
+func effectiveLayerNotADestination(flag string) error {
+	return fmt.Errorf("%s effective is not a destination: \"effective\" names the file this run happens to load, which describes where you are standing rather than a file you can write to. Inside a late-podman run that is the project file staged under the user file's name; on a host it is the user file. Name the file you mean (valid destinations: %s)",
+		flag, strings.Join(configSyncDestinationNames, " | "))
 }
 
 // configSyncOptions is the parsed argument list of `late config sync`.

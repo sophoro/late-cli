@@ -61,6 +61,9 @@ var configVerbs = []struct{ usage, summary string }{
 	{"config show [key ...] [--json]", "Effective values with their source layer (secrets masked)"},
 	{"config diff [--from L] [--to L]", "Compare two config layers (the sync preview)"},
 	{"config sync [--from L] [--to L]", "Copy settings between config layers (dry run unless --apply)"},
+	{"config list-models [--url U]", "What an endpoint serves: GET /v1/models (writes nothing)"},
+	{"config add-model --url U --model M", "Add a models[] entry (dry run unless --apply)"},
+	{"config remove-model ID [--apply]", "Remove a models[] entry (dry run unless --apply)"},
 	{"config edit", "Open the config file you can actually persist"},
 	{"config help", "This help"},
 }
@@ -167,6 +170,15 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 		// functions above, which is the whole reason it can promise that what
 		// `diff` printed is what it writes.
 		return runConfigSync(out, errOut, rest)
+	case "list-models":
+		// The verb lives in config_models.go. It is the only one in this dispatch
+		// that talks to a server, and the only one that must work with no config
+		// file at all — hence the raw read inside it, never LoadConfig.
+		return runConfigListModels(out, errOut, rest)
+	case "add-model":
+		return runConfigAddModel(out, errOut, rest)
+	case "remove-model":
+		return runConfigRemoveModel(out, errOut, rest)
 	case "edit":
 		// No flags today. Reject arguments rather than ignore them: a user who
 		// typed `late config edit --json` should hear "there is no such form"

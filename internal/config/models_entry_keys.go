@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -40,6 +41,28 @@ var knownModelEntryKeys = map[string]bool{
 // maxSuggestionDistance is the largest Levenshtein distance still considered
 // "reasonably similar" for a did-you-mean suggestion.
 const maxSuggestionDistance = 3
+
+// ValidateModelsEntryKeysAt runs the models[] entry-key walk over the file at
+// path WITHOUT decoding it into a Config. `late config add-model` needs it as a
+// pre-flight check: the write re-marshals the struct, so a typo'd nested key
+// ("contxt-size-tokens") that the strict loader refuses would otherwise be
+// SILENTLY DELETED by this command — the loader is not in the path here.
+//
+// It reads with os.ReadFile rather than LoadConfig for the standing reason in
+// this repository (LoadConfig CREATES a default config.json when the file is
+// missing, so a check would materialise the file it is checking), which also
+// makes a missing file a clean non-error: no bytes, no bad key. A file that
+// cannot be read at all is likewise nil here rather than a second error string —
+// every caller in cmd/late reads the same path first to decode it and owns that
+// message — and a file that cannot be TOKEN-WALKED is not reported either,
+// because checkModelsEntryKeys defers syntax problems to the typed decode.
+func ValidateModelsEntryKeysAt(path string) error {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return checkModelsEntryKeys(path, content)
+}
 
 // checkModelsEntryKeys walks the raw models[] array in content and validates
 // every object's keys against the known ModelSetting key set: an unknown key

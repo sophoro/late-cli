@@ -8,6 +8,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/config"
+	"late/internal/configenv"
 	"late/internal/git"
 	"late/internal/session"
 	"math/rand/v2"
@@ -692,6 +693,17 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		return m.finishCompactionCommit(msg.out)
 	}
 
+	if msg, ok := msg.(modelsListMsg); ok {
+		// One /model endpoint-discovery attempt's outcome. Handled here for the
+		// reason the block above states: the picker's key handler lives under
+		// `case tea.KeyMsg:` and owns EVERY key, so a message that is not a key
+		// could never reach it. Landing here rather than there is also what makes
+		// "the user has already esc'd out" a safe case instead of a crash — the
+		// epoch check below discards the answer when the screen that asked for it
+		// is gone, and no config write happens on this path at all.
+		return m.finishEndpointModelList(msg)
+	}
+
 	if msg, ok := msg.(fileIndexLoadedMsg); ok {
 		m.fileIdxLoading = false
 		if msg.root == m.projectRoot() {
@@ -1071,6 +1083,22 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 
 		// Model picker view key handling
 		if m.Mode == ViewModelPicker {
+			// A pending D7 confirm owns the next key: `y` performs exactly the
+			// write that was described, and ANY other key drops it with nothing
+			// written. The staged commit already holds the finished Config copy
+			// (routing plus any models[] entry it creates), so answering is never
+			// re-deciding anything — and dropping it touches nothing, because
+			// the staged copy is not m.AppConfig.
+			if m.pendingModelPickerCommit != nil {
+				pending := m.pendingModelPickerCommit
+				m.pendingModelPickerCommit = nil
+				if msg.String() != "y" {
+					m.ModelPickerStatus = "cancelled: no model key was written to " + pending.projectSecretPath
+					m.updateViewport()
+					return m, nil
+				}
+				return m.commitModelPickerSelection(pending, focusedState)
+			}
 			switch msg.String() {
 			case "up":
 				m.ModelPickerAgentIndex = max(0, m.ModelPickerAgentIndex-1)
@@ -1086,6 +1114,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					currentSel := m.ModelPickerAgentSelections[activeAgent]
 					newSel := max(0, currentSel-1)
 					m.ModelPickerAgentSelections[activeAgent] = newSel
+					m.followModelPickerWindow(newSel)
 					m.updateViewport()
 				}
 				return m, nil
@@ -1095,9 +1124,69 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					currentSel := m.ModelPickerAgentSelections[activeAgent]
 					newSel := min(len(m.ModelPickerModels)-1, currentSel+1)
 					m.ModelPickerAgentSelections[activeAgent] = newSel
+					m.followModelPickerWindow(newSel)
 					m.updateViewport()
 				}
 				return m, nil
+			case "[", "]":
+				// Page the focused row's window. The step is exactly the width the
+				// row renders (modelPickerWindowSize), which is why the view and this
+				// key share it: page by a different number and the keys land on a
+				// range the row never paints.
+				//
+				// The selection rides along at the same offset inside the page. It
+				// has to: the row always scrolls to keep the selection visible
+				// (modelPickerScrollToSelected), so a page that left the selection
+				// behind would snap straight back and the key would look dead — and
+				// paging that also moved what Enter saves is what "the rest of the
+				// list" means here.
+				if len(m.ModelPickerAgents) > 0 && len(m.ModelPickerModels) > 0 {
+					activeAgent := m.ModelPickerAgents[m.ModelPickerAgentIndex]
+					window := modelPickerWindowSize(m.Width)
+					step := window
+					if msg.String() == "[" {
+						step = -step
+					}
+					start := modelPickerClampWindowStart(len(m.ModelPickerModels), m.ModelPickerWindow+step, window)
+					offset := m.ModelPickerAgentSelections[activeAgent] - m.ModelPickerWindow
+					if offset < 0 || offset >= window {
+						// The selection was not on the page to begin with (a refetch
+						// re-anchored it): start the new page from its first
+						// candidate rather than guessing.
+						offset = 0
+					}
+					newSel := min(start+offset, len(m.ModelPickerModels)-1)
+					if start == m.ModelPickerWindow {
+						// The page cannot advance — this is the end of the list. Keep
+						// walking the selection anyway, so the last page's candidates
+						// are reachable by paging alone instead of by a run of →;
+						// the window follows it and the clamp holds it at the edge.
+						newSel = min(max(m.ModelPickerAgentSelections[activeAgent]+step, 0), len(m.ModelPickerModels)-1)
+					}
+					m.ModelPickerWindow = modelPickerScrollToSelected(len(m.ModelPickerModels), start, newSel, window)
+					m.ModelPickerAgentSelections[activeAgent] = newSel
+					m.updateViewport()
+				}
+				return m, nil
+			case "r":
+				// Refetch the endpoint's list. This is a READ, so it deliberately
+				// does NOT carry hasActiveAgent(): that guard exists because a WRITE
+				// would swap the model under a running request (Enter, below), and
+				// refusing to look at the endpoint while an agent streams buys
+				// nothing but a stale list.
+				//
+				// cancelEndpointModelList moves the epoch first, so the answer of the
+				// attempt this replaces is discarded where it lands
+				// (finishEndpointModelList, update.go:2669) instead of being grafted
+				// onto the new one. startEndpointModelList then re-arms loading and
+				// clears the previous sentence, and the cache is bypassed by
+				// construction — it is written BY an answer, never consulted here.
+				if m.ListEndpointModels == nil {
+					return m, nil
+				}
+				m.cancelEndpointModelList()
+				m.ModelPickerStatus = ""
+				return m, m.startEndpointModelList(m.resolveModelPickerEndpoint())
 			case "enter":
 				if m.hasActiveAgent() {
 					m.ToastMessage = "Models can be changed when all agents are idle"
@@ -1109,90 +1198,43 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					return m, clearCmd
 				}
 
-				var applyModelCmd tea.Cmd
-
-				// scopeMsg carries the user-facing scope sentence returned by
-				// persistSettings so the success toast can state whether the
-				// save landed in project or user config. Declared outside the
-				// AppConfig block so it survives to the toast assignment.
-				var scopeMsg string
-
-				// Save choices to AppConfig
-				if m.AppConfig != nil {
-					stagedConfig := *m.AppConfig
-					stagedConfig.AgentModels = make(map[string]string, len(m.AppConfig.AgentModels))
-					for agent, modelRef := range m.AppConfig.AgentModels {
-						stagedConfig.AgentModels[agent] = modelRef
-					}
-					for _, agent := range m.ModelPickerAgents {
-						selIdx := m.ModelPickerAgentSelections[agent]
-						modelRef := m.ModelPickerModels[selIdx]
-						if modelRef == "default" {
-							delete(stagedConfig.AgentModels, agent)
-						} else {
-							stagedConfig.AgentModels[agent] = modelRef
-						}
-					}
-					// Write config to disk via the durability-aware resolver. A
-					// refused save must not leak into m.AppConfig: the staged
-					// copy is committed only after the save succeeds.
-					if saved, err := m.persistSettings(&stagedConfig); err != nil {
-						m.Err = fmt.Errorf("failed to save config: %w", err)
-						return m, nil
-					} else {
-						scopeMsg = saved
-					}
-					m.AppConfig.AgentModels = stagedConfig.AgentModels
-
-					// Update ModelName and SubagentInfo dynamically
-					if setting, ok := m.AppConfig.GetModelForAgent("orchestrator"); ok {
-						m.ModelName = setting.Model
-						if m.ApplyOrchestratorModel != nil {
-							applyModelCmd = m.ApplyOrchestratorModel(setting)
-						}
-					} else {
-						resolvedOpenAIConfig := config.ResolveOpenAISettings(m.AppConfig)
-						m.ModelName = resolvedOpenAIConfig.Model
-						if m.ApplyOrchestratorModel != nil {
-							applyModelCmd = m.ApplyOrchestratorModel(config.ModelSetting{
-								URL:   resolvedOpenAIConfig.BaseURL,
-								Key:   resolvedOpenAIConfig.APIKey,
-								Model: resolvedOpenAIConfig.Model,
-							})
-						}
-					}
-
-					var subagentInfos []string
-					for _, sub := range assets.GetSubagents() {
-						if setting, ok := m.AppConfig.GetModelForAgent(sub.Name); ok {
-							subagentInfos = append(subagentInfos, fmt.Sprintf("%s:%s", sub.Name, setting.Model))
-						}
-					}
-					if len(subagentInfos) > 0 {
-						m.SubagentInfo = strings.Join(subagentInfos, ", ")
-					} else {
-						resolvedSubagentConfig := config.ResolveSubagentSettings(m.AppConfig, config.ResolveOpenAISettings(m.AppConfig))
-						m.SubagentInfo = resolvedSubagentConfig.Model
-					}
+				// One staging pass, one save, one commit — see stageModelPickerCommit.
+				commit, refusal := m.stageModelPickerCommit()
+				if refusal != "" {
+					// The picker stays open: the user's other choices are still
+					// worth keeping, and the sentence names what to change.
+					m.ModelPickerStatus = refusal
+					m.updateViewport()
+					return m, nil
 				}
-
-				m.ToastMessage = "agent models updated"
-				if scopeMsg != "" {
-					m.ToastMessage += ". " + scopeMsg
+				if commit != nil && commit.projectSecretPath != "" {
+					// D7: the write would put a model key inside a working tree.
+					// Describe it and wait; nothing has been written yet.
+					m.pendingModelPickerCommit = commit
+					m.ModelPickerStatus = fmt.Sprintf(
+						"writing a model key into %s, which lives in your workspace — this file will contain %d model key(s); git: not probed here, so treat it as NOT ignored. Press y to write it anyway, any other key to cancel.",
+						commit.projectSecretPath, commit.stagedModelKeyCount())
+					// The same sentence in the status bar, because the picker's own
+					// status line is a later step (the view does not render
+					// ModelPickerStatus yet) and a question nobody can read is not a
+					// gate. It deliberately gets NO clear-toast tick: the house 3s
+					// timer would erase a prompt that is still waiting to be
+					// answered, and the next key replaces it either way.
+					m.ToastMessage = "press y to write a model key into the project config — any other key cancels"
+					m.ToastWarning = true
+					m.ToastExpireTime = time.Now().UnixMilli() + 60_000
+					m.updateViewport()
+					return m, nil
 				}
-				m.ToastWarning = false
-				m.ToastExpireTime = time.Now().UnixMilli() + 3000
-				clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
-					return clearToastMsg{}
-				})
-
-				m.Mode = ViewChat
-				focusedState.RenderedHistory = nil
-				m.updateLayout()
-				m.updateViewport()
-				return m, tea.Batch(clearCmd, applyModelCmd)
+				return m.commitModelPickerSelection(commit, focusedState)
 
 			case "esc":
+				// Leaving the picker drops the whole request: the epoch moves so
+				// an answer already in flight is discarded when it lands (it may
+				// have been a 2 MiB read on a slow endpoint, and the screen that
+				// asked for it is gone), and cancel tells the fetcher so.
+				m.cancelEndpointModelList()
+				m.pendingModelPickerCommit = nil
 				m.Mode = ViewChat
 				focusedState.RenderedHistory = nil
 				m.updateLayout()
@@ -1769,9 +1811,39 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.ModelPickerAgentSelections[agentName] = foundIdx
 				}
 
+				// What config.json declares is only half the answer: the endpoint
+				// may serve models that have no entry yet, and choosing one of
+				// those is how it GETS an entry (D5). The lookup is a network call,
+				// so it goes out as a tea.Cmd and comes back as a modelsListMsg —
+				// never inline here, which is the mistake that deadlocked this
+				// picker once (see the comment above Model.ListEndpointModels).
+				//
+				// Everything discovery carries is reset FIRST: a sentence from the
+				// previous open ("endpoint model list unavailable: …") must not be
+				// on screen while this one is still asking, and a declined D7
+				// confirm from an earlier visit must not be answerable now.
+				m.ModelPickerDiscovered = nil
+				m.ModelPickerStatus = ""
+				m.ModelPickerWindow = 0
+				m.pendingModelPickerCommit = nil
+
+				// A cache hit serves the previous answer WITHOUT a second request:
+				// /model reopened to change one agent must not re-walk the network,
+				// and only a deliberate refetch (a later step) asks again.
+				var endpointModelsCmd tea.Cmd
+				if m.ListEndpointModels != nil {
+					if endpoint := m.resolveModelPickerEndpoint(); endpoint.setting.URL != "" {
+						if cached, ok := m.modelListCache[endpoint.setting.URL]; ok {
+							m.applyDiscoveredModels(cached)
+						} else {
+							endpointModelsCmd = m.startEndpointModelList(endpoint)
+						}
+					}
+				}
+
 				focusedState.RenderedHistory = nil
 				m.updateLayout()
-				return m, nil
+				return m, endpointModelsCmd
 			}
 			if cmd == "/new" {
 				m.Input.Reset()
@@ -2523,6 +2595,541 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// modelsListMsg is one /model endpoint-discovery attempt's outcome, delivered by
+// the tea.Cmd startEndpointModelList returns.
+//
+// It is deliberately a message rather than a callback into the picker: the
+// fetch runs on its own goroutine (Model.ListEndpointModels), and the only
+// legal way to change a Model from there is to hand a value back to Update.
+// endpointURL carries the base URL the answer belongs to, which is both the
+// modelListCache key and the reason ids are never stored next to a credential —
+// this struct holds no key at all, and startEndpointModelList is what fixes
+// that shape.
+//
+// epoch is the guard every async picker path needs: a result for an attempt the
+// user has already replaced (or left) must be discarded rather than grafted
+// onto whatever list is on screen by then.
+type modelsListMsg struct {
+	ids         []string
+	endpointURL string
+	err         error
+	epoch       uint64
+}
+
+// modelPickerEndpoint is the endpoint the picker asks, plus WHERE its credential
+// came from. keySource is never the key: D7's whole point is that a key which
+// arrived from the environment is about to be written onto disk for the first
+// time, and the fact worth printing is the variable's name.
+type modelPickerEndpoint struct {
+	setting   config.ModelSetting
+	keySource string // "config.json", "$OPENAI_API_KEY", …; "" when there is no key
+}
+
+// resolveModelPickerEndpoint answers "which endpoint should /model ask?", using
+// the same precedence the running session uses: the orchestrator's routed
+// models[] entry when one exists, the global OpenAI resolution otherwise. That
+// is the only endpoint whose answer is actionable, because it is the endpoint
+// whose key a newly created entry inherits — asking a different provider would
+// offer models this session cannot call.
+func (m *Model) resolveModelPickerEndpoint() modelPickerEndpoint {
+	if m.AppConfig == nil {
+		return modelPickerEndpoint{}
+	}
+	if setting, ok := m.AppConfig.GetModelForAgent("orchestrator"); ok {
+		source := ""
+		if setting.Key != "" {
+			source = "config.json"
+		}
+		return modelPickerEndpoint{setting: setting, keySource: source}
+	}
+	resolved := config.ResolveOpenAISettings(m.AppConfig)
+	return modelPickerEndpoint{
+		setting: config.ModelSetting{
+			URL:   resolved.BaseURL,
+			Key:   resolved.APIKey,
+			Model: resolved.Model,
+		},
+		keySource: endpointKeySource(resolved.APIKey),
+	}
+}
+
+// endpointKeySource names where ResolveOpenAISettings' credential came from
+// rather than what it is. The resolver puts the environment above the file
+// (config.go:614-622), so a non-empty $OPENAI_API_KEY IS the key in force and
+// persisting it is a secret moving from the environment onto disk — a transition
+// the user is told about (D7), not one that is quietly made.
+func endpointKeySource(key string) string {
+	if key == "" {
+		return ""
+	}
+	if value, ok := os.LookupEnv("OPENAI_API_KEY"); ok && value != "" {
+		return "$OPENAI_API_KEY"
+	}
+	if value, ok := os.LookupEnv("LATE_SUBAGENT_API_KEY"); ok && value != "" && value == key {
+		return "$LATE_SUBAGENT_API_KEY"
+	}
+	return "config.json"
+}
+
+// startEndpointModelList returns the tea.Cmd that asks one endpoint what it
+// serves, following startCompactionWithContext's cancel/epoch shape for the same
+// two reasons: the work must not run on the Update goroutine, and its result
+// must be attributable. The Cmd calls nothing but the injected fetcher and
+// returns one modelsListMsg, so no network code can reach a Model.
+func (m *Model) startEndpointModelList(endpoint modelPickerEndpoint) tea.Cmd {
+	fetch := m.ListEndpointModels
+	if fetch == nil || endpoint.setting.URL == "" {
+		return nil
+	}
+	if m.modelListCancel != nil {
+		m.modelListCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.modelListEpoch++
+	epoch := m.modelListEpoch
+	m.modelListCancel = cancel
+	m.ModelPickerLoading = true
+	m.ModelPickerStatus = ""
+	return func() tea.Msg {
+		defer cancel()
+		// The fetcher belongs to cmd/late and is the only part of this that can
+		// see the network; its own recover keeps a panic there from taking the
+		// program down, converting it into the same kind of failure a refused
+		// endpoint produces.
+		ids, err := func() (ids []string, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					ids, err = nil, fmt.Errorf("endpoint model lookup panicked: %v", r)
+				}
+			}()
+			return fetch(ctx, endpoint.setting)
+		}()
+		return modelsListMsg{ids: ids, endpointURL: endpoint.setting.URL, err: err, epoch: epoch}
+	}
+}
+
+// cancelEndpointModelList drops an in-flight lookup without waiting for it. The
+// epoch moves FIRST so the result is discarded where it lands, and the cancel
+// tells the fetcher to stop spending the request — esc is a refusal, not a
+// background refresh.
+func (m *Model) cancelEndpointModelList() {
+	if m.modelListCancel != nil {
+		m.modelListCancel()
+		m.modelListCancel = nil
+	}
+	m.modelListEpoch++
+	m.ModelPickerLoading = false
+}
+
+// finishEndpointModelList lands one lookup's outcome. Nothing here writes a
+// config file: discovery only decides what the list offers, and the user's Enter
+// is what consents to a write.
+func (m *Model) finishEndpointModelList(msg modelsListMsg) (Model, tea.Cmd) {
+	if msg.epoch != m.modelListEpoch {
+		// A superseded or abandoned attempt: the picker it was asked for is gone,
+		// so its ids are not truth any more. Dropping it silently is the point —
+		// the newer attempt owns the screen and will report for itself.
+		return *m, nil
+	}
+	m.modelListCancel = nil
+	m.ModelPickerLoading = false
+
+	if msg.err != nil {
+		// The configured list is kept EXACTLY as it was: an unreachable endpoint
+		// must not cost the user access to what config.json already declares, so
+		// the failure is a sentence rather than a change of state. The picker
+		// stays open and Enter still saves the configured choices.
+		m.ModelPickerStatus = fmt.Sprintf("endpoint model list unavailable: %v", msg.err)
+		if m.Mode == ViewModelPicker {
+			m.updateViewport()
+		}
+		return *m, nil
+	}
+
+	if m.modelListCache == nil {
+		m.modelListCache = make(map[string][]string)
+	}
+	ids := append([]string(nil), msg.ids...)
+	m.modelListCache[msg.endpointURL] = ids
+	m.applyDiscoveredModels(ids)
+	m.ModelPickerStatus = ""
+	if m.Mode == ViewModelPicker {
+		m.updateViewport()
+	}
+	return *m, nil
+}
+
+// modelPickerBaseCandidates is the configured half of the picker's list: the
+// "default" routing first (it is a routing choice, not a model, and picking it
+// DELETES the agent_models entry), then one entry per models[] element in config
+// order. The second return is the set of names a discovered id must not
+// duplicate — every entry's Model as well as its Reference(), because
+// GetModelForAgent resolves an agent_models value through BOTH passes
+// (config.go:1233-1243): letting an advertised id that equals an existing
+// entry's bare model name through would create a second entry answering the same
+// reference, which is the ambiguity UpsertModel exists to prevent.
+func (m *Model) modelPickerBaseCandidates() ([]string, []string) {
+	refs := []string{"default"}
+	var reserved []string
+	if m.AppConfig != nil {
+		for _, entry := range m.AppConfig.Models {
+			refs = append(refs, entry.Reference())
+			if entry.Model != "" {
+				reserved = append(reserved, entry.Model)
+			}
+		}
+	}
+	return refs, reserved
+}
+
+// mergeModelPickerCandidates builds the picker's candidate list: `default`, then
+// the configured references in config order, then the endpoint's ids.
+//
+// Order is not cosmetic. The configured prefix keeps the two rows a user has
+// always seen where their muscle memory expects them, and the discovered tail is
+// sorted case-insensitively because a provider's list order is meaningless
+// across providers (llama.cpp reports load order, OpenRouter something else) and
+// `created` is not carried here.
+//
+// reserved names the additional ids a discovered entry must NOT duplicate even
+// though they are not selectable references themselves — a configured entry's
+// bare Model when it differs from its Reference(). It is variadic rather than a
+// third mandatory argument so the two-argument reading of this helper stays
+// legal: dedupe against the entries you can pick is the base rule, dedupe
+// against their aliases is what the picker needs.
+//
+// Nothing is truncated. ←/→ walk the WHOLE list, and clipping it here would make
+// a model unreachable rather than merely off-screen; how much of the list the row
+// shows is the view's window (ModelPickerWindow).
+func mergeModelPickerCandidates(base, discovered []string, reserved ...string) []string {
+	merged := make([]string, 0, len(base)+len(discovered))
+	seen := make(map[string]bool, len(base)+len(discovered)+len(reserved))
+	for _, ref := range base {
+		if ref == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		merged = append(merged, ref)
+	}
+	for _, ref := range reserved {
+		seen[ref] = true
+	}
+
+	tail := make([]string, 0, len(discovered))
+	for _, id := range discovered {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		tail = append(tail, id)
+	}
+	sort.SliceStable(tail, func(i, j int) bool {
+		return strings.ToLower(tail[i]) < strings.ToLower(tail[j])
+	})
+	return append(merged, tail...)
+}
+
+// applyDiscoveredModels rebuilds the candidate list from config plus the
+// endpoint's ids and RE-ANCHORS every agent's selection on its reference string.
+//
+// This is the function that makes an async list change safe. Selections are
+// indexes, and a list that grew between two key presses has different indexes —
+// so the index each agent holds is first translated back to the reference it was
+// taken against, then translated forward again against the NEW list, falling
+// back to 0 ("default") when that reference is gone. An index carried over would
+// not merely look wrong: Enter saves whatever the index says, so the user would
+// write a model they never selected.
+func (m *Model) applyDiscoveredModels(ids []string) {
+	if m.ModelPickerAgentSelections == nil {
+		m.ModelPickerAgentSelections = make(map[string]int)
+	}
+	refs := make(map[string]string, len(m.ModelPickerAgentSelections))
+	for agent, idx := range m.ModelPickerAgentSelections {
+		if idx >= 0 && idx < len(m.ModelPickerModels) {
+			refs[agent] = m.ModelPickerModels[idx]
+		}
+	}
+
+	base, reserved := m.modelPickerBaseCandidates()
+	merged := mergeModelPickerCandidates(base, ids, reserved...)
+	// ModelPickerDiscovered holds the ids that ACTUALLY joined the list, not the
+	// endpoint's raw response: what a user needs to distinguish afterwards is
+	// "candidates config already declared" from "candidates only the endpoint
+	// named", and an id dropped as a duplicate of a configured entry belongs to
+	// the first group.
+	inBase := make(map[string]bool, len(base))
+	for _, ref := range base {
+		inBase[ref] = true
+	}
+	tail := make([]string, 0, len(merged))
+	for _, ref := range merged {
+		if !inBase[ref] {
+			tail = append(tail, ref)
+		}
+	}
+	m.ModelPickerDiscovered = tail
+	m.ModelPickerModels = merged
+
+	anchor := func(agent string) {
+		m.ModelPickerAgentSelections[agent] = modelPickerRefIndex(m.ModelPickerModels, refs[agent])
+	}
+	for agent := range m.ModelPickerAgentSelections {
+		anchor(agent)
+	}
+	for _, agent := range m.ModelPickerAgents {
+		anchor(agent)
+	}
+
+	if m.ModelPickerWindow >= len(m.ModelPickerModels) {
+		m.ModelPickerWindow = 0
+	}
+}
+
+// followModelPickerWindow scrolls the focused row's window so a selection ←/→
+// just moved stays on screen. The row renders through the same helper
+// (modelPickerScrollToSelected, view.go), so keeping the field in step is what
+// makes the next `[`/`]` page from where the user is actually looking rather than
+// from a stale offset.
+func (m *Model) followModelPickerWindow(selected int) {
+	m.ModelPickerWindow = modelPickerScrollToSelected(len(m.ModelPickerModels), m.ModelPickerWindow,
+		selected, modelPickerWindowSize(m.Width))
+}
+
+// modelPickerRefIndex is the forward half of applyDiscoveredModels' re-anchor:
+// where does this reference live now? Anything not found — including the empty
+// reference of an agent with no routing — is 0, which is "default".
+func modelPickerRefIndex(models []string, ref string) int {
+	if ref == "" {
+		return 0
+	}
+	for idx, candidate := range models {
+		if candidate == ref {
+			return idx
+		}
+	}
+	return 0
+}
+
+// stagedModelPickerCommit is a /model commit that has been worked out in full
+// but NOT written. It exists because D7 puts a `y` between those two moments:
+// the confirm has to describe the exact write it is asking about, and answering
+// `y` must not re-decide anything. staged is a copy — never m.AppConfig — so a
+// declined or failed commit leaves the live config provably untouched.
+type stagedModelPickerCommit struct {
+	staged *config.Config
+
+	// created lists the references of models[] entries this commit ADDS, i.e.
+	// the selections that came from the endpoint rather than from config. Empty
+	// for the pre-existing case of re-routing configured models only.
+	created []string
+
+	// keySource names where the endpoint credential came from, "" when there is
+	// none. It decides the D7 sentence in the success toast.
+	keySource string
+
+	// projectSecretPath is non-empty when this commit would write a NON-EMPTY
+	// model key into the PROJECT layer (<workspace>/.late/podman-config.json),
+	// i.e. inside a working tree: the commit must be confirmed key-by-key first.
+	projectSecretPath string
+}
+
+// stagedModelKeyCount counts the models[] entries that carry a credential, which
+// is the number the project-layer warning states. It mirrors the CLI's
+// configCredentialCount (config_sync.go:667-699): a key is counted per entry
+// that actually has one, because that is what a `git add` would commit.
+func (c *stagedModelPickerCommit) stagedModelKeyCount() int {
+	if c == nil || c.staged == nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range c.staged.Models {
+		if entry.Key != "" {
+			count++
+		}
+	}
+	return count
+}
+
+// stageModelPickerCommit turns the picker's selections into the Config the save
+// would write — and into a refusal string when they cannot be turned into one.
+//
+// The rule it implements is the one GetModelForAgent imposes (config.go:1223-1245):
+// an agent_models value is only meaningful if some models[] entry answers it, by
+// ID or by Model. So a selection that came from the endpoint's list rather than
+// from config cannot just be written into agent_models — that would resolve to
+// ok == false and silently fall back to the global endpoint, routing the agent to
+// a model it never asked for. Such a selection therefore creates its entry, in
+// the SAME staged copy, through config.UpsertModel: one collision policy
+// (D5), one write, and a reference that resolves the moment it is saved.
+//
+// The staged copy is `*m.AppConfig` with AgentModels deep-copied, as before, and
+// UpsertModel supplies the other half: it returns a fresh Clone (never an alias
+// of cfg.Models), which is exactly what removes the hazard that the shallow copy
+// left — an append onto the shared slice would have written a new entry into the
+// live config even when the save is then refused.
+func (m *Model) stageModelPickerCommit() (*stagedModelPickerCommit, string) {
+	if m.AppConfig == nil {
+		return nil, ""
+	}
+	endpoint := m.resolveModelPickerEndpoint()
+
+	staged := *m.AppConfig
+	staged.AgentModels = make(map[string]string, len(m.AppConfig.AgentModels))
+	for agent, modelRef := range m.AppConfig.AgentModels {
+		staged.AgentModels[agent] = modelRef
+	}
+
+	commit := &stagedModelPickerCommit{}
+	for _, agent := range m.ModelPickerAgents {
+		selIdx := m.ModelPickerAgentSelections[agent]
+		if selIdx < 0 || selIdx >= len(m.ModelPickerModels) {
+			// A selection this list no longer has. Leave the agent's existing
+			// routing alone rather than guessing: applyDiscoveredModels anchors
+			// every index, so this is the shape of a race that was already lost,
+			// and "not changed" is the only honest outcome.
+			continue
+		}
+		modelRef := m.ModelPickerModels[selIdx]
+		if modelRef == "default" {
+			delete(staged.AgentModels, agent)
+			continue
+		}
+		if _, configured := config.ModelForRef(&staged, modelRef); configured {
+			staged.AgentModels[agent] = modelRef
+			continue
+		}
+
+		// Not an entry: this reference came from the endpoint.
+		if endpoint.setting.URL == "" {
+			return nil, fmt.Sprintf("%q is an endpoint model but no endpoint URL is configured — choose a configured model or \"default\"", modelRef)
+		}
+		var entry config.ModelSetting
+		next, entry := config.UpsertModel(&staged, config.ModelSetting{
+			URL:   endpoint.setting.URL,
+			Key:   endpoint.setting.Key,
+			Model: modelRef,
+		})
+		// Replace the staged value with the COPY UpsertModel returned: it owns a
+		// fresh Models slice, so nothing from here on can reach m.AppConfig's.
+		staged = *next
+		// The RETURNED reference, not the name the endpoint advertised: on a
+		// collision with a different provider's entry UpsertModel allocates
+		// `name-2`, and writing the bare name would point both entries at once.
+		staged.AgentModels[agent] = entry.Reference()
+		commit.created = append(commit.created, entry.Reference())
+	}
+	commit.staged = &staged
+	commit.keySource = endpoint.keySource
+
+	// D7: a non-empty key landing in the layer that lives inside a working tree
+	// is confirmed by hand. The TUI states the credential count the way the CLI
+	// does and says plainly that it did NOT ask git — running `git check-ignore`
+	// here would put a subprocess on the Update goroutine, which is the exact
+	// mistake this screen has already made once with the network.
+	if len(commit.created) > 0 && endpoint.setting.Key != "" {
+		if target, err := config.ResolveSaveTarget(m.ConfigEnvironment); err == nil &&
+			target.Layer == configenv.LayerProject {
+			commit.projectSecretPath = target.Path
+		}
+	}
+	return commit, ""
+}
+
+// commitModelPickerSelection performs the ONE save and publishes only what it
+// wrote.
+//
+// The order is the contract the existing picker already kept and this widens:
+// stage everything → persistSettings once → commit Models AND AgentModels to the
+// live config. A refusal at persistSettings returns with neither committed, so
+// the live config is byte-for-byte what it was; the staged copy that held the new
+// entry is garbage along with the failed attempt. That is why a test can prove
+// `m.AppConfig` unchanged after a failed save rather than merely "the file looks
+// right".
+func (m *Model) commitModelPickerSelection(commit *stagedModelPickerCommit, focusedState *AppState) (Model, tea.Cmd) {
+	var applyModelCmd tea.Cmd
+
+	// scopeMsg carries the user-facing scope sentence returned by
+	// persistSettings so the success toast can state whether the
+	// save landed in project or user config. Declared outside the
+	// AppConfig block so it survives to the toast assignment.
+	var scopeMsg string
+
+	if m.AppConfig != nil {
+		if commit != nil && commit.staged != nil {
+			if saved, err := m.persistSettings(commit.staged); err != nil {
+				m.Err = fmt.Errorf("failed to save config: %w", err)
+				return *m, nil
+			} else {
+				scopeMsg = saved
+			}
+			if len(commit.created) > 0 {
+				// The entries the picker created are part of what was saved, and
+				// GetModelForAgent below cannot resolve a routing without them.
+				m.AppConfig.Models = commit.staged.Models
+			}
+			m.AppConfig.AgentModels = commit.staged.AgentModels
+		}
+
+		// Update ModelName and SubagentInfo dynamically
+		if setting, ok := m.AppConfig.GetModelForAgent("orchestrator"); ok {
+			m.ModelName = setting.Model
+			if m.ApplyOrchestratorModel != nil {
+				applyModelCmd = m.ApplyOrchestratorModel(setting)
+			}
+		} else {
+			resolvedOpenAIConfig := config.ResolveOpenAISettings(m.AppConfig)
+			m.ModelName = resolvedOpenAIConfig.Model
+			if m.ApplyOrchestratorModel != nil {
+				applyModelCmd = m.ApplyOrchestratorModel(config.ModelSetting{
+					URL:   resolvedOpenAIConfig.BaseURL,
+					Key:   resolvedOpenAIConfig.APIKey,
+					Model: resolvedOpenAIConfig.Model,
+				})
+			}
+		}
+
+		var subagentInfos []string
+		for _, sub := range assets.GetSubagents() {
+			if setting, ok := m.AppConfig.GetModelForAgent(sub.Name); ok {
+				subagentInfos = append(subagentInfos, fmt.Sprintf("%s:%s", sub.Name, setting.Model))
+			}
+		}
+		if len(subagentInfos) > 0 {
+			m.SubagentInfo = strings.Join(subagentInfos, ", ")
+		} else {
+			resolvedSubagentConfig := config.ResolveSubagentSettings(m.AppConfig, config.ResolveOpenAISettings(m.AppConfig))
+			m.SubagentInfo = resolvedSubagentConfig.Model
+		}
+	}
+
+	m.ToastMessage = "agent models updated"
+	if commit != nil && len(commit.created) > 0 {
+		// Naming what was created is the difference between "the picker worked" and
+		// a config.json the user understands afterwards: the entry is new, and it
+		// is now a real part of their file.
+		m.ToastMessage = fmt.Sprintf("agent models updated — added %s to models[]", strings.Join(commit.created, ", "))
+	}
+	if scopeMsg != "" {
+		m.ToastMessage += ". " + scopeMsg
+	}
+	if commit != nil && len(commit.created) > 0 && strings.HasPrefix(commit.keySource, "$") {
+		// D7's stated secret transition: the key was only ever in the environment,
+		// and this write is what put it on disk.
+		m.ToastMessage += fmt.Sprintf(". the endpoint key came from %s, so this write stores it in config", commit.keySource)
+	}
+	m.ToastWarning = false
+	m.ToastExpireTime = time.Now().UnixMilli() + 3000
+	clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+		return clearToastMsg{}
+	})
+
+	m.Mode = ViewChat
+	focusedState.RenderedHistory = nil
+	m.updateLayout()
+	m.updateViewport()
+	return *m, tea.Batch(clearCmd, applyModelCmd)
 }
 
 // startCompaction returns the tea.Cmd that runs one full-history compaction

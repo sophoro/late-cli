@@ -1290,6 +1290,52 @@ func main() {
 			return nil
 		}
 	}
+	// The /model picker's sibling seam: where the one above applies a choice,
+	// this one answers "what else could I choose?". internal/tui owns no HTTP
+	// client — it never has, and the picker deadlocked once when work ran on the
+	// Update goroutine — so the endpoint query is injected here and runs on the
+	// picker's tea.Cmd. The client is THROWAWAY on purpose: the picker is asking
+	// about an endpoint, not switching to it, and sess must keep the client it
+	// has until the user actually saves.
+	//
+	// The deadline is 8s (the CLI's list-models uses 10s, plan D3: the caller
+	// owns the bound because client.Config.Timeout is dead and the shared
+	// http.Client is deliberately unbounded for streaming). Every failure —
+	// including a panic inside the client — comes back as an error the picker
+	// prints beside the configured list, which stays usable.
+	model.ListEndpointModels = func(ctx context.Context, setting appconfig.ModelSetting) ([]string, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		probe := client.NewClient(client.Config{
+			BaseURL:    setting.URL,
+			APIKey:     setting.Key,
+			AppVersion: common.Version,
+		})
+		cards, err := probe.ListModels(ctx)
+		if err != nil {
+			// Never (empty, nil) and never a panic: the picker distinguishes
+			// "this endpoint serves nothing" from "I could not look", and the
+			// sentence it prints is this error.
+			return nil, err
+		}
+		ids := make([]string, 0, len(cards))
+		for _, card := range cards {
+			// card.ID is already sanitized inside the client (D4): the ids are
+			// rendered in the TUI AND become a models[] entry when selected, so
+			// the filter has to have run before this point, which is why no
+			// re-cleaning happens here.
+			if card.ID != "" {
+				ids = append(ids, card.ID)
+			}
+		}
+		if len(ids) == 0 {
+			return nil, errors.New("endpoint advertised no usable models")
+		}
+		return ids, nil
+	}
 	// The /compaction editor's two seams into the running process — the
 	// sibling of ApplyOrchestratorModel directly above. That picker is this
 	// TUI's existing precedent for a surface that writes config.json AND

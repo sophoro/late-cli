@@ -174,8 +174,8 @@ equivalent flag where one exists; Go's flag package accepts one or two dashes
 
 | Key | Type | Default | CLI flag | Description |
 | --- | --- | --- | --- | --- |
-| `models` | array | `[]` | — | Model registry for `/model` and `agent_models`; each entry is `{id, url, key, model, context-size-tokens, jev-autocompact-percent}` (see the nested schema below). |
-| `agent_models` | object | `{}` | — | Maps agent roles (`orchestrator`, `researcher`, `coder`, …) to a `models` entry `id` (or, legacy, its model name); persisted by `/model`. |
+| `models` | array | `[]` | — | Model registry for `/model` and `agent_models`; each entry is `{id, url, key, model, context-size-tokens, jev-autocompact-percent}` (see the nested schema below). Create an entry with `late config add-model` and delete one with `late config remove-model` (both dry runs unless `--apply`) instead of editing the array by hand. |
+| `agent_models` | object | `{}` | — | Maps agent roles (`orchestrator`, `researcher`, `coder`, …) to a `models` entry `id` (or, legacy, its model name); persisted by `/model`, and by `late config add-model --default` / `--for ROLE`. A value with no matching entry resolves to nothing and the role silently falls back to the global endpoint, so `late config remove-model` refuses such a route unless `--cascade` deletes it too. |
 | `openai_base_url` | string | `http://localhost:9931` | — | Base URL of the main OpenAI-compatible API; `OPENAI_BASE_URL` env overrides when set. |
 | `openai_api_key` | string | `""` | — | API key for the main provider; `OPENAI_API_KEY` env overrides when set. |
 | `openai_model` | string | `""` | — | Main model id used when no `models`/`agent_models` routing applies; `OPENAI_MODEL` env overrides when set. |
@@ -276,6 +276,28 @@ Each element of the `models` array is an object:
   entry's value (when valid) > the global `jev-autocompact-percent` > `99`.
   Out-of-range values warn at startup and fall back to the global (the
   models[] key walk covers key names, not value ranges).
+
+**What an endpoint serves.** `late config list-models --url URL` asks the
+endpoint itself (`GET /v1/models`) and prints the ids it advertises, with
+`owned_by` and the advertised context window when it publishes one; the picker
+in `/model` fetches the same list next to the configured entries. A model the
+endpoint serves needs no entry to be *listed*, but routing to it needs one —
+`agent_models` resolves a value to a `models[]` entry by `id` first and by
+`model` second, so a name with no entry resolves to nothing and the role
+silently falls back to the global endpoint. Selecting such a model in `/model`,
+or running `late config add-model`, creates the entry — and because the ids
+come from a remote server, each one is sanitized (control characters and
+quotes dropped, capped at 96 characters) before it is displayed or written.
+
+**The `id` a created entry gets.** When the name is free, the entry is written
+with **no `id`**, so it is referenced by its `model` name — the same shape a
+hand-written config uses. When another entry already answers that name and
+describes the *same* `url` + `model`, that entry is updated in place and keeps
+its position and id. When another entry answers the same name for a *different*
+`url`, `late config add-model` refuses unless `--replace`, and the entry it
+creates gets the first free `name-2`, `name-3`, … id so both stay reachable;
+that suffixed id is what `agent_models` must then store, and it is what the
+verb prints.
 
 Unknown keys inside an entry are a fatal located error (see
 [Strict parsing](#strict-parsing)) — the rule the decoder cannot apply at the

@@ -753,6 +753,8 @@ func TestConfigVerbListMatchesHelp(t *testing.T) {
 		"config where [--json]", "config path", "config layers [--json]",
 		"config show [key ...] [--json]", "config diff [--from L] [--to L]",
 		"config sync [--from L] [--to L]", "config edit", "config help",
+		"config list-models [--url U]", "config add-model --url U --model M",
+		"config remove-model ID [--apply]",
 	} {
 		helpColumn, inHelp := summaryColumn(help, verb)
 		listColumn, inList := summaryColumn(list, verb)

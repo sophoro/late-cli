@@ -363,6 +363,14 @@ type Model struct {
 	AppConfig              *config.Config
 	ApplyOrchestratorModel func(config.ModelSetting) tea.Cmd
 
+	// ListEndpointModels fetches the endpoint's advertised model ids. Injected by
+	// cmd/late like ApplyOrchestratorModel: internal/tui owns no HTTP client, and
+	// the picker has deadlocked once when network work ran on the Update goroutine
+	// (see the comment above). A nil fetcher is a REFUSAL the picker reports as
+	// "config only", never a crash: /model is reachable in a run that never wired
+	// one (tests, and any future surface that has no endpoint to ask).
+	ListEndpointModels func(ctx context.Context, setting config.ModelSetting) ([]string, error)
+
 	// The /compaction editor's two callbacks into the running process, both
 	// installed by cmd/late. Either one being nil is a REFUSAL the editor
 	// prints, never a panic: /compaction is reachable in a run that never
@@ -398,6 +406,48 @@ type Model struct {
 	ModelPickerModels          []string
 	ModelPickerAgentIndex      int
 	ModelPickerAgentSelections map[string]int
+
+	// Live endpoint discovery for the /model picker (ListEndpointModels above).
+	//
+	// ModelPickerDiscovered holds the ids the endpoint advertised that NO
+	// models[] entry describes; ModelPickerModels is always the merged candidate
+	// list, so ←/→ walk configured and discovered candidates alike. A selection
+	// is stored as an INDEX into that merged list, which means the index is only
+	// ever valid against the list it was taken from: every list change re-anchors
+	// each agent on its REFERENCE string (applyDiscoveredModels), because an
+	// index that survives a reorder silently selects a different model.
+	//
+	// ModelPickerStatus is the picker's own status line, and the ONLY place a
+	// failed discovery is reported: the configured list stays usable, so a
+	// refusal that killed the picker would be a worse answer than a sentence.
+	// ModelPickerWindow is the first candidate of the view's window; paging is
+	// the view's concern, this field is the shared cursor.
+	ModelPickerDiscovered []string
+	ModelPickerLoading    bool
+	ModelPickerStatus     string
+	ModelPickerWindow     int
+
+	// pendingModelPickerCommit is the Enter commit that is waiting on the D7
+	// `y` confirm: a save that would move a model key into the PROJECT layer
+	// (<workspace>/.late/podman-config.json, i.e. inside a working tree) is not
+	// made until the user says so. It holds the fully staged Config — including
+	// any models[] entry the commit creates — so `y` performs exactly the write
+	// that was described, and any other key drops it with nothing written. The
+	// staged config is never m.AppConfig, so a dropped commit cannot leak.
+	pendingModelPickerCommit *stagedModelPickerCommit
+
+	// modelListCancel / modelListEpoch guard the in-flight endpoint fetch,
+	// copying compactionCancel / compactionEpoch above: the Cmd is the only
+	// thing that may touch the network, and a result whose epoch is no longer
+	// current belongs to a request the user already replaced or left.
+	//
+	// modelListCache remembers each endpoint's ids for the life of the session,
+	// keyed by base URL, so reopening /model does not re-hit the network. It
+	// holds MODEL IDS ONLY — never a key, never a header — because it is
+	// reachable from everything a View/Debug dump can print.
+	modelListCancel context.CancelFunc
+	modelListEpoch  uint64
+	modelListCache  map[string][]string
 
 	// /compaction editor state (ViewCompactionEdit). Screen state only — the
 	// values live in CompactionDraft, which is the editor's private copy of
