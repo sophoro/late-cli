@@ -81,6 +81,22 @@ grep -F -- '--i-promise-i-have-backups-and-will-not-file-issues' "$TEST_ROOT/arg
     exit 1
 }
 
+# Settings persistence depends on the /workspace mount staying writable: the
+# in-container config dir is a throwaway copy (--rm, and finish() syncs out
+# only the workspace volume), so saved settings land in
+# <workspace>/.late/podman-config.json. If ro=true is ever added to the
+# workspace mount (bind form: src=, volume form: source=), saving silently
+# breaks. Guard every captured argument that mounts /workspace against it.
+workspace_mounts=$(grep -F -- 'target=/workspace' "$TEST_ROOT/args" || true)
+[[ -n "$workspace_mounts" ]] || {
+    echo "expected a /workspace mount in Podman run args" >&2
+    exit 1
+}
+if grep -Fq -- 'ro=true' <<< "$workspace_mounts"; then
+    echo "unexpected ro=true on the /workspace mount: settings persistence writes into the workspace" >&2
+    exit 1
+fi
+
 # Test 2: devcontainer.json image, containerEnv, postCreateCommand on first run
 mkdir -p "$TEST_ROOT/dc-project/.devcontainer"
 cat > "$TEST_ROOT/dc-project/.devcontainer/devcontainer.json" <<'EOF'

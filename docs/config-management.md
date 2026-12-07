@@ -11,6 +11,7 @@ One question, three parts: **which config file is in force right now, can a writ
   - [The words `late` uses for them](#the-words-late-uses-for-them)
 - [Durability: will a write survive?](#durability-will-a-write-survive)
   - [What each state means for `sync`, `edit`, `-compaction-setup-apply`, and `/compaction`](#what-each-state-means-for-sync-edit--compaction-setup-apply-and-compaction)
+  - [What each state means for a TUI settings save](#what-each-state-means-for-a-tui-settings-save)
 - [Scope: writing one layer does not change the other](#scope-writing-one-layer-does-not-change-the-other)
 - [The verbs](#the-verbs)
   - [`late config where` — which file, and where to edit](#late-config-where--which-file-and-where-to-edit)
@@ -72,15 +73,36 @@ The winner is bind-mounted or copied into the container **as `/root/.config/late
 
 `read-only` is the *safe* failure; `container-copy` is the dangerous one, so the container marker is checked before the writability probe. Container-ness is decided on container evidence (`/.dockerenv`, `/run/.containerenv`, or a forwarded `LATE_PODMAN_WORKSPACE`), never on durability — telling a user with a permission problem that they are "in a container" sends them hunting for one that does not exist.
 
-### What each state means for `sync`, `edit`, `-compaction-setup-apply`, and `/compaction`
+### What each state means for `sync`, `edit`, `-compaction-setup-apply`, `/compaction`, and a TUI settings save
 
-| State | `late config sync --apply` | `late config edit` | `late -compaction-setup-apply` | `/compaction` (press `y`) |
-| --- | --- | --- | --- | --- |
-| `durable` | writes the destination, backing it up to `<destination>.bak` | opens the loaded file | writes the plan, backing the file up to `<file>.bak` | writes the layer its `write to` row names, backing that file up to `<file>.bak` |
-| `read-only` | **refused for the `user` layer** (exit 1, nothing written); `--to project` still works when the workspace is writable | opens the workspace project file when one is writable; when **nothing** is durable it warns before handing over the editor | **refused for the `user` layer** (exit 1) — the plan is printed, no file, no directory, no backup | **refused for the `user` layer** (nothing written, no directory, no backup), and the refusal names the row as the fix — *"switch the `write to` row to the project layer"* — rather than a command to go run elsewhere, because the screen can move it |
-| `container-copy` | **refused for the `user` layer**; the `project` layer (the workspace file) is durable in the same run and is offered instead | opens the **workspace project file**, never the throwaway copy | **refused for the `user` layer**; `-compaction-setup-project-config` targets the workspace file, which does persist | **refused for the `user` layer**; with a writable workspace the row opens on `project` already, because `EditThis()` says the loaded path is a copy |
+| State | `late config sync --apply` | `late config edit` | `late -compaction-setup-apply` | `/compaction` (press `y`) | TUI settings save (`/theme`, model picker, `/infobar`, `/timestamps`) |
+| --- | --- | --- | --- | --- | --- |
+| `durable` | writes the destination, backing it up to `<destination>.bak` | opens the loaded file | writes the plan, backing the file up to `<file>.bak` | writes the layer its `write to` row names, backing that file up to `<file>.bak` | writes the user file, as it always has — **no `.bak`** |
+| `read-only` | **refused for the `user` layer** (exit 1, nothing written); `--to project` still works when the workspace is writable | opens the workspace project file when one is writable; when **nothing** is durable it warns before handing over the editor | **refused for the `user` layer** (exit 1) — the plan is printed, no file, no directory, no backup | **refused for the `user` layer** (nothing written, no directory, no backup), and the refusal names the row as the fix — *"switch the `write to` row to the project layer"* — rather than a command to go run elsewhere, because the screen can move it | **refused**, and the refusal carries the reason on the status line while the change stays applied for this session — nothing written, so no backup either |
+| `container-copy` | **refused for the `user` layer**; the `project` layer (the workspace file) is durable in the same run and is offered instead | opens the **workspace project file**, never the throwaway copy | **refused for the `user` layer**; `-compaction-setup-project-config` targets the workspace file, which does persist | **refused for the `user` layer**; with a writable workspace the row opens on `project` already, because `EditThis()` says the loaded path is a copy | writes `<workspace>/.late/podman-config.json` instead, with **no `.bak`**, and the message says the project layer and "this workspace only" |
 
 Durability is a property of the **destination**, not of the run: inside a throwaway container the loaded path evaporates on exit while `<workspace>/.late/podman-config.json` in the very same run is perfectly durable. That is why "write the workspace layer from in here" is a real fix and not a consolation prize.
+
+### What each state means for a TUI settings save
+
+Changing a setting in the chat TUI — the theme picker, `/theme <name>`, the model picker, `/infobar`, `/timestamps` — no longer writes `~/.config/late/config.json` unconditionally. The destination is resolved from the same environment facts `/config` renders, before any byte is written (guard, then resolve, then write), so a nil or Degraded config and a destination that cannot persist both fail with nothing created.
+
+- **`durable`** — the user file, exactly as before.
+- **`container-copy` or `read-only`** — the in-container `~/.config/late/config.json` is a throwaway copy: the launcher runs the container with `--rm` and `sync_out` copies back only the workspace volume, so a config write is never copied out of the run. The destination therefore moves to the **project layer**, `<workspace>/.late/podman-config.json`, which is inside the mounted workspace, comes home on exit, and is re-resolved by the launcher's precedence chain on the next run.
+- **The scope is stated in the message, always.** Naming the layer is the point: a project save says *"this workspace only"* so nobody reads it as a global change.
+
+```text
+saved to project config — this workspace only: /home/you/repos/app/.late/podman-config.json
+saved to user config: /home/you/.config/late/config.json
+```
+
+- **Under an explicit override** (`late-podman --config FILE` or `$LATE_PODMAN_CONFIG`) the write still lands in the project layer, and the message gains a second sentence: the override ignores project- and user-level config, so this change will not affect the run that is already using it. That is correct *and* durable, not a defect — the precedence chain puts `--config`/`$LATE_PODMAN_CONFIG` above `<workspace>/.late/podman-config.json`, and `configenv` computes `projectLeads := launcherRun && project.Exists && !override`, so the project file is simply not consulted while an override is in force. The edit is worth keeping for the runs that do **not** pass the override.
+- **When nowhere durable exists** — no writable project layer — the save is refused and the status line says so, while the change stays applied for this session. A setting that silently evaporates with the container is worse than a stated refusal: it leaves no way to learn of the loss short of noticing the setting reverted.
+- **Before the first save to a non-default path in a session**, the destination is probed for top-level keys the `Config` struct does not declare — the writer is a whole-struct rewrite and does not preserve them — and the report names them (`note: this write does not preserve the unrecognized top-level key(s): …`). The warning fires at most once per path per session, and the default user-layer path is exempt, so host saves are unchanged. See [the footgun below](#unknown-top-level-keys-are-dropped-when-anything-saves).
+- **The project file lives in your repository.** If it is not ignored, add it to `.git/info/exclude` (`echo '.late/podman-config.json' >> .git/info/exclude`) — the same hint `sync` prints via its git guard.
+- **This route takes no backup — no `<file>.bak` — and that is deliberate.** The four routes that share the write contract above all back the file up first; a settings save does not. Runtime toggles are high-frequency and best-effort, and a backup per toggle would litter the working tree. It is also the behaviour this route replaced: `SaveConfig` never took a backup on the user layer, so nothing regressed. And in the `container-copy` case the destination is a file in your repository, where a sibling `.bak` would double the ignore burden described above — the reason no backup was added. The discovery problem the backup would have solved is covered by the two things that do happen: the destination path is always named in the message, and the unknown-key probe above warns before the write.
+
+One consequence is intended rather than incidental: on subsequent runs a project config outranks a host `~/.config/late/podman-config.json`, because of the precedence order above. The first in-container save can therefore change which config is in force later, which is why the path is always named — it is never silent.
 
 ---
 
@@ -265,7 +287,7 @@ It shares their write contract rather than restating it, because all four go thr
 
 - **Whole-document rewrite.** `SaveConfigTo` marshals the `Config` struct and replaces the file; it does not edit it in place.
 - **Atomic, and `0600`.** A temp file is created with mode `0600`, written, `fsync`'ed, and renamed over the destination — the bytes are never half-there.
-- **A `config.json.bak` is taken first.** The backup is made before any byte of the rewrite lands, and a backup that cannot be made **aborts the save**: a write that could not protect the previous file does not get to replace it. A fresh install has no previous file, so it prints no backup line rather than an empty backup.
+- **A `config.json.bak` is taken first.** The backup is made before any byte of the rewrite lands, and a backup that cannot be made **aborts the save**: a write that could not protect the previous file does not get to replace it. A fresh install has no previous file, so it prints no backup line rather than an empty backup. This covers the four routes listed above — the [TUI settings save](#what-each-state-means-for-a-tui-settings-save) takes no backup at all.
 - **Durability is asked of the destination.** A `read-only` mount and a `container-copy` are both refused with `notDurableRefusal`'s own sentence — the one `sync` prints — because a write that succeeds and is discarded on exit is the failure no later run can warn you about.
 - **A Degraded config is refused.** If `late` could not use the file on disk and is holding its own defaults, saving would clobber a hand-edited `config.json` with defaults, so it refuses and says to fix or remove the offending file.
 - **Unknown top-level keys are dropped, and that is said out loud.** A whole-document rewrite drops every key `late` does not declare (see the footgun below); the save measures them *before* the rename — the rename is what deletes the evidence — and prints `warning: saving drops keys late does not know: …`, or the `unknown-key check was unavailable` line when the probe could not run, never an empty list.
