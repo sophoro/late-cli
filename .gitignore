@@ -25,6 +25,7 @@ pr_review_report.md
 .late/
 .plans/
 .hermes/
+.audit/
 *.local.json
 .devcontainer/*.local.json
 
