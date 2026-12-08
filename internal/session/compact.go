@@ -465,6 +465,26 @@ type CompactionReport struct {
 	// found that the cache-write invalidation cost outweighed expected savings
 	// below window pressure, so history and store were left untouched.
 	DeclinedByCacheEconomics bool
+	// EvictedTurns is how many oldest turns the emergency fallback archived on
+	// this run. CompactContext itself leaves it zero — the fallback lives with
+	// the caller, in cmd/late's runSessionHistoryCompaction — and that caller
+	// ADDS the eviction count into MessagesCompacted, so once the fold happens
+	// this field is the only place the split survives. It has to: "4 turns
+	// archived" and "12 segments elided" are different promises (archiving
+	// removes whole turns the walk deliberately kept, and it is lossy), and a
+	// surface that only sees the combined number cannot tell a reader which of
+	// the two their history just went through.
+	EvictedTurns int
+	// ArchiveID is the store id the archived material went in under — the
+	// `expand id=` a human or the model uses to get it back (the
+	// oversized-tool archive id when the truncation pass ran last, as that is
+	// the id covering the most recent loss). Empty when nothing was archived.
+	// It exists for the same reason as EvictedTurns: the same caller computes
+	// it as a local and then drops it, so nothing downstream could ever say
+	// "archived, and here is how to retrieve it" — the eviction marker in
+	// history carries the id for a turn archive, but no report did, and a
+	// report is what a live transcript line is built from.
+	ArchiveID string
 }
 
 // CompactContext compacts the session history in place (unless

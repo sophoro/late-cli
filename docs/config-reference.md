@@ -239,6 +239,7 @@ context-usage level that fires the auto-trigger.
 | `jev-autocompact` | boolean | `false` | — | Run the full-history compaction (`/jev-compact-context` flow) automatically when context usage crosses `jev-autocompact-percent`. |
 | `jev-autocompact-percent` | number | `99` | — | Context-usage percentage that fires the auto-trigger; 1-100 valid, `0` = default, anything else warns and falls back. Each `models[]` entry can override it for the agents routed to that model (see the `models` entries schema below). |
 | `compaction-handoff-percent` | number | `80` | — | Context-usage percentage (`50–90`, `0` = default `80`) at which pre-flight compaction triggers and, if a subagent still cannot fit below it, initiates a no-tools handoff summarization turn before cleanly exiting to the orchestrator. Editable live in `/compaction`. |
+| `compaction-min-freed-percent` | number | `12` | — | Smallest share of the context window (`1–50`, `0` = default `12`) a compaction pass must reclaim for another pass or a retried request to be worth its prompt-cache break. Below it the executor stops compacting: a subagent hands off at `compaction-handoff-percent` instead of running the aggressive stage, and the root stops issuing doomed requests (the TUI keeps `jev-autocompact` disarmed) rather than paying another re-prefill. `1` restores "any savings earns a retry". |
 
 ### Legacy entries
 

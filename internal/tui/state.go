@@ -212,6 +212,63 @@ type AppState struct {
 	// ToggledTools holds the tool calls whose expansion differs from the
 	// global ShowToolOutput setting; a click on a call's row flips its entry.
 	ToggledTools map[string]bool
+
+	// CompactionNotices holds the transcript lines for the compactions that
+	// have no marker in history — every mechanism except the lossy eviction
+	// EvictOldestTurns already records (see the eviction-marker branch of the
+	// transcript's "user" renderer). It is the EPHEMERAL half of "every
+	// compaction shows up in the transcript": written only on the Update
+	// goroutine, read by the render worker as immutable strings, never
+	// persisted, and NEVER written into session.History — a history write
+	// invalidates the frozen prompt-cache prefix (the very cost a compaction is
+	// judged against) and taxes every later request with the marker's tokens.
+	//
+	// The last 6 survive; older ones drop off the front. The window is small on
+	// purpose: a notice answers "what just happened to my context", and a line
+	// about a pass from an hour ago — with numbers the following turns already
+	// made stale — is noise rather than an answer.
+	CompactionNotices []CompactionNoticeEntry
+}
+
+// maxCompactionNotices is how many compaction lines one agent's transcript
+// remembers. Six is "the last few things that happened to my context", which is
+// the question the line answers; older passes have already reshaped every number
+// below them, and a transcript that kept reporting them would advertise stale
+// savings as if they were still on the table.
+const maxCompactionNotices = 6
+
+// appendCompactionNotice stores one notice with its instant and drops the oldest
+// beyond the cap. It belongs on the Update goroutine only: the transcript reads
+// the slice when it builds entries, and this is the single place that writes it.
+//
+// The trim COPIES ([:0:0]) rather than reslicing in place, so the array a render
+// worker may still be walking is never rewritten — the notices cross into the
+// worker as already-built strings, and keeping the old backing store immutable is
+// what lets that stay true without a lock.
+func appendCompactionNotice(s *AppState, notice common.CompactionNotice, at string) {
+	s.CompactionNotices = append(s.CompactionNotices, CompactionNoticeEntry{CompactionNotice: notice, At: at})
+	if over := len(s.CompactionNotices) - maxCompactionNotices; over > 0 {
+		s.CompactionNotices = append(s.CompactionNotices[:0:0], s.CompactionNotices[over:]...)
+	}
+	// The entry list grew, so the rows must be rebuilt. The row cache is keyed on
+	// entry content, so every existing row is reused; only the notice's rows are
+	// new work.
+	s.Transcript.dirty = true
+}
+
+// CompactionNoticeEntry is one compaction notice plus the instant it happened.
+//
+// The instant is not in common.CompactionNotice — deliberately: the notice is
+// the executor's report of a PASS, and the executor has no business deciding
+// when the view should file it. But the transcript places a notice BY TIME among
+// the messages (see insertNoticesInOrder), and "when" arrives on
+// CompactionNoticeMsg.At, so it is kept beside the value instead of stuffed into
+// it. The notice itself is embedded rather than named, so every field reads
+// through unchanged (n.Kind, n.TokensSaved) and one slice — not two in lockstep
+// that can drift apart — holds the pair.
+type CompactionNoticeEntry struct {
+	common.CompactionNotice
+	At string // RFC3339, the same shape a history message's timestamp uses; "" = unknown
 }
 
 // CompactionRunner runs one full-history context-compaction pass on the
@@ -772,6 +829,30 @@ type DiagnosticMsg struct {
 // files under their own mutexes), it renders m.Compaction verbatim. State the
 // TUI cannot afford to compute is state someone has to hand it.
 type CompactionStatusMsg struct{ Facts CompactionFacts }
+
+// CompactionNoticeMsg announces one completed compaction pass so it can be
+// drawn in the transcript. cmd/late is its sole producer: the executor's
+// context guard reports every pass it mediates (pre-flight, reactive, handoff
+// truncation, root and subagent alike) through one hook, and main.go forwards
+// it here next to the footer's CompactionStatusMsg — so the transient bar and
+// the durable transcript describe the same run instead of one of them.
+//
+// As with CompactionStatusMsg the direction is deliberate: the view never
+// reaches into the executor (it may not even import it) and never computes
+// whether a compaction happened; it renders the notice verbatim, words it with
+// compactionNoticeText, and files it at the moment `At` names. The notice is a
+// UI signal, not a record: it is never persisted and never written into
+// session history, which is why a producer that must be visible FOREVER (the
+// lossy eviction) writes its marker into history instead, and this message
+// carries the passes that have no such marker.
+type CompactionNoticeMsg struct {
+	Notice common.CompactionNotice
+	// At is the pass's instant in RFC3339 — the same shape history messages
+	// stamp with — and it is what places the line among the messages rather
+	// than pinned under all of them. Empty means "unknown", which renders at
+	// the bottom.
+	At string
+}
 
 // FindOrchestrator recursively searches for an orchestrator by ID.
 func (m *Model) FindOrchestrator(id string) common.Orchestrator {

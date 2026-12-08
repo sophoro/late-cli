@@ -560,15 +560,27 @@ func RunLoop(
 			// history write, and a finish_reason=length exhaustion never
 			// reached the commit below), so history is intact and the
 			// retry is a clean re-request over the shrunken conversation.
-			// Only a run that ACTUALLY freed something earns the retry —
-			// a shadow report or a failed walk cannot shrink the request.
-			// No backoff: nothing about the failure is transient.
+			//
+			// Only a run that freed ENOUGH earns the retry (see
+			// freedEnoughForWindow): a shadow report or a failed walk cannot
+			// shrink the request at all, and a pass that freed only a sliver
+			// of the window cannot pay for the prompt-cache break it just
+			// caused — the `continue` below IS that re-prefill, the next
+			// request being sent with a rewritten prefix at cache-write
+			// prices. So a marginal pass ends the ladder here instead of
+			// buying another doomed round: a subagent escalates to its
+			// graceful handoff (a summary is less lossy than evicting more of
+			// a context that just proved it has nothing loose), and the root —
+			// which has no handoff target — stops spending and says which
+			// fraction it refused to chase. No backoff: nothing about the
+			// failure is transient.
 			if isContextExceeded(err) {
+				cs := sess.Client().ContextSize()
 				if contextRounds < maxContextCompactionRounds {
 					contextRounds++
 					outcome := runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: true})
 					estTurnTokens = 0
-					if outcome.freedSomething() {
+					if outcome.freedEnoughForWindow(cs) {
 						if onRetry != nil {
 							onRetry(common.RetryEvent{
 								ID:          common.GetOrchestratorID(ctx),
@@ -580,14 +592,25 @@ func RunLoop(
 						}
 						continue
 					}
+					// One escalated line, and only where the FLOOR is what stopped
+					// the ladder: the pass ran, completed, and freed something that
+					// still did not buy back its own cache break. A failed or
+					// report-only pass frees nothing and is already reported as
+					// such by its own notice — a line claiming "freed N of W, below
+					// the floor" for a pass that freed nothing would be quoting a
+					// number the pass never produced.
+					if outcome.err == nil && !outcome.report.ShadowOnly && outcome.freedSomething() {
+						notifyEscalatedCompaction(ctx, sess, outcome, cs)
+					}
 					if sess.IsSubagent() {
-						cs := sess.Client().ContextSize()
 						return performSubagentHandoff(ctx, sess, onStreamChunk, cs, inputBudgetFor(cs)), nil
+					}
+					if outcome.freedSomething() {
+						return "", contextExceededFreedTooLittle(err, outcome, cs)
 					}
 					return "", contextExceededGuidance(err, outcome)
 				}
 				if sess.IsSubagent() {
-					cs := sess.Client().ContextSize()
 					return performSubagentHandoff(ctx, sess, onStreamChunk, cs, inputBudgetFor(cs)), nil
 				}
 			}
@@ -790,13 +813,43 @@ func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, c
 		return "", false, nil
 	}
 
-	// Stage 1: standard pre-flight compaction.
-	if getContextCompactor() != nil {
-		runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: false})
+	// Stage 1: standard pre-flight compaction. Its outcome is remembered so
+	// Stage 2 can be judged: a pass that never ran (no compactor installed) is
+	// pre-seeded with ErrCompactionUnavailable and is therefore never judged
+	// marginal — there is nothing to conclude from a pass that did not happen.
+	compactor := getContextCompactor()
+	stageOne := contextCompactionOutcome{err: ErrCompactionUnavailable}
+	if compactor != nil {
+		stageOne = runContextCompaction(ctx, ContextCompactionRequest{Session: sess, Emergency: false})
 	}
 
 	// Stage 2: aggressive emergency compaction targeting below handoffPct.
-	if sess.CalibratedEstimatedTokens() >= softLimit && getContextCompactor() != nil {
+	//
+	// A SUBAGENT skips Stage 2 once Stage 1 COMPLETED and freed less than
+	// compaction-min-freed-percent of the window. Stage 2 is the expensive
+	// lever — cache-guard bypass, frozen-prefix re-walk, emergency eviction —
+	// and eviction is strictly MORE lossy than the Stage 3A summary waiting
+	// below it: archiving the oldest turns of a context that just proved it has
+	// nothing loose pays a second re-prefill to lose real work. So the subagent
+	// goes straight to the graceful handoff, which is the escalation target.
+	//
+	// The ROOT keeps Stage 2 unconditionally: it has no handoff target, so
+	// removing its last lever would convert turns that were merely tight into a
+	// *client.ContextExceededError — trading a recoverable turn for a hard
+	// failure to save one request.
+	//
+	// An ERRORED Stage 1 also keeps Stage 2 (for both): a failed walk proved
+	// nothing about how loose the context is, and Stage 2 carries
+	// BypassTripwire/RewalkFrozen/emergency eviction — levers Stage 1 never
+	// reached. Only a pass that ran to completion and still freed too little
+	// counts as evidence.
+	//
+	// The skip is decided ONCE, into a name, and the transcript notice is emitted
+	// from that same predicate rather than re-derived: a line claiming the ladder
+	// stopped for the floor reason when the code skipped it for some other reason
+	// would be worse than no line, so there is exactly one expression to read.
+	stageTwoSkipped := compactor != nil && sess.IsSubagent() && stageOne.ranButFreedTooLittle(ctxSize)
+	if sess.CalibratedEstimatedTokens() >= softLimit && compactor != nil && !stageTwoSkipped {
 		targetPct := min(handoffPct-15, 65)
 		if targetPct < 35 {
 			targetPct = 35
@@ -806,6 +859,14 @@ func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, c
 			Emergency:     true,
 			TargetPercent: targetPct,
 		})
+	}
+	if stageTwoSkipped && sess.CalibratedEstimatedTokens() >= softLimit {
+		// One escalated line: the pass already reported itself through
+		// runContextCompaction, and this says what the decision was — Stage 2 did
+		// not run, and the remainder goes to Stage 3A's handoff below. stageTwoSkipped
+		// already requires sess.IsSubagent(), so this site is the handoff branch by
+		// construction and notifyEscalatedCompaction reports HandedOff: true.
+		notifyEscalatedCompaction(ctx, sess, stageOne, ctxSize)
 	}
 
 	// Stage 3A: subagents gracefully summarize progress via a single no-tools
@@ -839,6 +900,18 @@ func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, c
 }
 
 func performSubagentHandoff(ctx context.Context, sess *session.Session, onStreamChunk func(common.StreamResult), ctxSize, inputBudget int) string {
+	// One handoff per session. This function is reachable from the pre-flight
+	// ladder AND from two reactive branches, and it is not idempotent: a second
+	// entry would fire a SECOND no-tools StartStreamNoTools — another full
+	// re-prefill, paid for by the very context that is already gone. The check
+	// is deliberately AHEAD of the defer below so a repeat entry neither
+	// re-marks nor re-notifies: the TUI's handoff counter counts handoffs, not
+	// attempts to make one. The already-produced summary is rebuilt from local
+	// history, which is exactly what the first entry committed on success.
+	if sess.ContextHandedOff() {
+		return buildLocalHandoffDigest(sess)
+	}
+
 	defer func() {
 		sess.MarkContextHandedOff()
 		notifySubagentHandoff(common.GetOrchestratorID(ctx))

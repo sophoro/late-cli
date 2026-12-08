@@ -98,6 +98,19 @@ type liveCompaction struct {
 	gate           compaction.GateConfig
 	retrieval      bool
 	handoffPercent int
+	// minFreedPercent is the effective compaction-min-freed-percent floor: the
+	// smallest percentage of the model's context window a guard-mediated
+	// compaction pass must reclaim before another pass — or a retried request —
+	// is worth the prompt-cache break that pass already caused.
+	//
+	// It sits HERE, beside handoffPercent, and deliberately OUTSIDE
+	// liveCompactionState/snapshot(): it is not applied state a history walk or
+	// an admission pass reads, so copying it into every snapshot would clone a
+	// value nobody consumes. It reaches the executor the same way handoffPercent
+	// does — through a process-global provider closure that calls
+	// minFreedPercentValue() on each lookup, which is also why it is guarded by
+	// mu rather than by the snapshot discipline above.
+	minFreedPercent int
 
 	pipeline *compaction.Pipeline // nil ⇒ no live apply (see draft/commit)
 	store    *compaction.Store
@@ -252,15 +265,17 @@ func newLiveCompaction(cfg *appconfig.Config, environment configenv.Environment,
 	r.mode = mode
 	r.threshold = threshold
 	hp, _ := appconfig.ResolveCompactionHandoffPercent(cfg)
+	mp, _ := appconfig.ResolveCompactionMinFreedPercent(cfg)
 	return &liveCompaction{
-		mode:           r.mode,
-		threshold:      r.threshold,
-		gate:           compactionGateFrom(r),
-		retrieval:      r.retrieval,
-		handoffPercent: hp,
-		knobs:          r,
-		env:            environment,
-		appConfig:      cfg,
+		mode:            r.mode,
+		threshold:       r.threshold,
+		gate:            compactionGateFrom(r),
+		retrieval:       r.retrieval,
+		handoffPercent:  hp,
+		minFreedPercent: mp,
+		knobs:           r,
+		env:             environment,
+		appConfig:       cfg,
 	}
 }
 
@@ -429,6 +444,32 @@ func (l *liveCompaction) setHandoffPercent(v int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.handoffPercent = v
+}
+
+// minFreedPercentValue returns the live minimum-freed floor (1..50, default 12):
+// the smallest percentage of the model's context window a compaction pass must
+// reclaim for another pass or a retried request to be worth its cache break.
+// Nil-safe — an unwired process answers with the default, which is the floor
+// the executor would mirror anyway.
+//
+// There is deliberately no setMinFreedPercent beside this, unlike the
+// handoffPercentValue/setHandoffPercent pair above: the floor is resolved once
+// at startup into the holder and read from then on through the provider closure
+// main installs on the executor, and the /compaction editor has no row for this
+// key (the knob is config-only, like compaction-cache-guard), so nothing could
+// ever commit through a setter. An unwired knob is not a symmetric API; a
+// future live row adds the setter TOGETHER with the row that calls it.
+func (l *liveCompaction) minFreedPercentValue() int {
+	if l == nil {
+		return appconfig.DefaultCompactionMinFreedPercent
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.minFreedPercent >= appconfig.MinCompactionMinFreedPercent &&
+		l.minFreedPercent <= appconfig.MaxCompactionMinFreedPercent {
+		return l.minFreedPercent
+	}
+	return appconfig.DefaultCompactionMinFreedPercent
 }
 
 // wired reports whether there is a pipeline to re-apply settings to. It is the
@@ -720,6 +761,8 @@ func compactionKnobWarnings(cfg *appconfig.Config) []string {
 	_, warning = appconfig.ResolveCompactionProtectedFloor(cfg)
 	add(warning)
 	_, warning = appconfig.ResolveCompactionHandoffPercent(cfg)
+	add(warning)
+	_, warning = appconfig.ResolveCompactionMinFreedPercent(cfg)
 	add(warning)
 	return warnings
 }

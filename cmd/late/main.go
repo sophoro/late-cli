@@ -1406,6 +1406,14 @@ func main() {
 	// before every goroutine that can read it (the TUI loop, the bootstrap
 	// goroutine, the startup probe), exactly like diagSink's.
 	var compactionPush func(tui.CompactionFacts)
+	// compactionNoticePush is the same indirection for the transcript notices: the
+	// executor's compaction hook is installed long before tea.NewProgram exists (it
+	// must be in place before SetContextCompactor, so no pass can be missed), so it
+	// reads this variable when a pass fires rather than capturing a p that does not
+	// exist yet. nil until p does — hence the guard in the hook below, which is what
+	// keeps a run with no attached program (or a pass during bootstrap) from
+	// panicking on a nil program.
+	var compactionNoticePush func(common.CompactionNotice)
 	// compactionFactsMu guards the facts value alone. Runs finish on executor
 	// or TUI goroutines, the pipeline's status sink fires on whichever
 	// goroutine tripped it, and the shadow tick has its own, so the value
@@ -1437,8 +1445,30 @@ func main() {
 	// message — which is after this assignment, and after tea.NewProgram below.
 	live.setPush(pushCompaction)
 	executor.SetHandoffPercentProvider(live.handoffPercentValue)
+	// Same route for the minimum-freed floor: the guard asks the holder per
+	// pass, so no second copy of the config value exists anywhere to drift.
+	executor.SetMinFreedPercentProvider(live.minFreedPercentValue)
 	executor.SetSubagentHandoffHook(func(_ string) {
 		pushCompaction(func(f *tui.CompactionFacts) { f.Handoffs++ })
+	})
+	// Every compaction the guard mediates also gets a line in the transcript, in
+	// its own colour (internal/tui renders common.CompactionNotice verbatim — the
+	// view never computes anything, and never imports the executor). Installed
+	// HERE, before SetContextCompactor below, so there is no window in which a pass
+	// can run with no reporter attached; the executor emits from inside
+	// runContextCompaction, so pre-flight, reactive, the root's Stage 3B and every
+	// subagent all report exactly once, with no call site to remember.
+	//
+	// It sends rather than pushes-through-pushCompaction: the footer's counters and
+	// the transcript's line are different state on different cadences (one is a
+	// since-launch tally, the other an append), and the notice must not be subject
+	// to the facts mutex — p.Send is the same unbuffered hand-off the facts push
+	// makes, and holding a lock across it is the self-deadlock pushCompaction's
+	// contract exists to avoid.
+	executor.SetCompactionNoticeHook(func(n common.CompactionNotice) {
+		if compactionNoticePush != nil {
+			compactionNoticePush(n)
+		}
 	})
 
 	// History compaction for /jev-compact-context + the auto-trigger: the
@@ -1740,6 +1770,16 @@ func main() {
 	// message channel is unbuffered and blocks until p.Run() starts draining it.
 	compactionPush = func(f tui.CompactionFacts) {
 		p.Send(tui.CompactionStatusMsg{Facts: f})
+	}
+	// Same indirection, same publish point, for the transcript notices: assigned
+	// before p.Run(), so the goroutines that can fire the hook (the TUI loop, a
+	// subagent's RunLoop) only ever read a non-nil closure. The instant is stamped
+	// HERE rather than in the executor — the executor reports the pass, the view
+	// decides where to file it — and it is the same RFC3339 shape a history message's
+	// timestamp carries, which is what lets the transcript interleave the line with
+	// the messages around it instead of pinning it under all of them.
+	compactionNoticePush = func(n common.CompactionNotice) {
+		p.Send(tui.CompactionNoticeMsg{Notice: n, At: time.Now().Format(time.RFC3339)})
 	}
 	if compactionPipeline != nil {
 		compactionPipeline.SetWarningSink(diag)
@@ -2642,6 +2682,17 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 			err = errors.Join(err, session.ErrBudgetExceeded)
 		}
 	}
+	// Both fallback locals are final at this brace, so this is where they reach
+	// the report. The consumer is the TUI's transcript compaction notice: it is
+	// the only surface that has to be able to say "4 turns archived (expand
+	// id=…)", and the eviction branch above ADDS its count into
+	// MessagesCompacted, so once that fold has happened the split — and the
+	// archive id the archived material went in under — is unrecoverable from the
+	// report. Both branches are covered here (turn eviction and the
+	// oversized-result truncation, whose archive id overwrites the first), and a
+	// run that never reaches either reports the honest zeros.
+	report.EvictedTurns = evictedCount
+	report.ArchiveID = archiveID
 	if !p.shadow {
 		// The walk mutated (or partially mutated — a mid-walk scorer
 		// failure leaves consistent pointers and stored originals)

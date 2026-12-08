@@ -149,6 +149,21 @@ const (
 	MaxCompactionHandoffPercent     = 90
 )
 
+// DefaultCompactionMinFreedPercent is the share of the model's context window
+// (as a percentage) that one compaction pass must reclaim for another pass —
+// or a retried request — to be worth paying for. A pass that mutates history
+// breaks the frozen prompt-cache prefix, so the NEXT request is a full,
+// cache-write-priced re-prefill; below this floor the re-prefill the pass
+// caused can never be paid back out of what it saved, and another pass or
+// retry pays it again for the same marginal gain. 1 restores "any savings
+// earns a retry"; 15 escalates sooner. Applied when config.json does not set
+// compaction-min-freed-percent (or sets an invalid value).
+const (
+	DefaultCompactionMinFreedPercent = 12
+	MinCompactionMinFreedPercent     = 1
+	MaxCompactionMinFreedPercent     = 50
+)
+
 // DefaultCompactionMaxElidePercent is the elide-fraction tripwire: when the
 // compaction scorer wants to elide more than this percentage of a tool
 // output's tokens, it is distrusted and nothing is elided (reference:
@@ -297,6 +312,18 @@ type Config struct {
 	// still cannot fit below it, runs a no-tools handoff summarization turn and
 	// exits cleanly. 0 (unset) means DefaultCompactionHandoffPercent.
 	CompactionHandoffPercent int `json:"compaction-handoff-percent,omitempty"`
+
+	// CompactionMinFreedPercent is the smallest share of the context window
+	// (1..50, default 12) one compaction pass must reclaim for another pass or
+	// a retried request to be worth its prompt-cache break. It is the
+	// after-the-fact mirror of CompactionCacheGuard: that guard refuses a pass
+	// BEFORE it mutates history, this rule refuses to pay for the pass AFTER
+	// the fact, once a completed pass has proved it freed too little to buy
+	// back the re-prefill its own cache break charges. 0 (unset) means
+	// DefaultCompactionMinFreedPercent; values outside 1..50 are invalid and
+	// resolve back to the default with a warning (see
+	// ResolveCompactionMinFreedPercent).
+	CompactionMinFreedPercent int `json:"compaction-min-freed-percent,omitempty"`
 
 	// CompactionMaxElidePercent is the compaction gate's elide-fraction
 	// tripwire as a percentage: when the scorer wants to elide more than
@@ -827,6 +854,26 @@ func ResolveCompactionHandoffPercent(cfg *Config) (int, string) {
 	return DefaultCompactionHandoffPercent,
 		fmt.Sprintf("compaction-handoff-percent %d is out of range (%d..%d); using default %d",
 			cfg.CompactionHandoffPercent, MinCompactionHandoffPercent, MaxCompactionHandoffPercent, DefaultCompactionHandoffPercent)
+}
+
+// ResolveCompactionMinFreedPercent returns the effective minimum-freed floor:
+// the smallest percentage of the model's context window one compaction pass
+// must reclaim for another pass or a retried request to be worth the
+// prompt-cache break it causes. 0 (unset) means
+// DefaultCompactionMinFreedPercent (12), values in 1..50 are honored as-is,
+// and anything else falls back to DefaultCompactionMinFreedPercent with a
+// warning.
+func ResolveCompactionMinFreedPercent(cfg *Config) (int, string) {
+	if cfg == nil || cfg.CompactionMinFreedPercent == 0 {
+		return DefaultCompactionMinFreedPercent, ""
+	}
+	if cfg.CompactionMinFreedPercent >= MinCompactionMinFreedPercent &&
+		cfg.CompactionMinFreedPercent <= MaxCompactionMinFreedPercent {
+		return cfg.CompactionMinFreedPercent, ""
+	}
+	return DefaultCompactionMinFreedPercent,
+		fmt.Sprintf("compaction-min-freed-percent %d is out of range (%d..%d); using default %d",
+			cfg.CompactionMinFreedPercent, MinCompactionMinFreedPercent, MaxCompactionMinFreedPercent, DefaultCompactionMinFreedPercent)
 }
 
 // ResolveCompactionScoreThreshold resolves the elision score threshold: the

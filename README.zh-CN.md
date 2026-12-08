@@ -231,13 +231,13 @@ export OPENAI_MODEL="model-name"
 
 * **Git Worktree 支持：** 可在多个分支上同时运行彼此独立的并行智能体实例，且不会发生上下文串扰。
 
-* **常驻的页脚状态：** 状态栏常驻显示一个 `jev` 状态标签（`compacting…`、`jev ⚠ no backend`、`jev ⚠ fail-open`、`jev ⚠ disarmed`、`shadow·N↩M`、`jev −Nk·M`、`jev ▸P%`、`jev on`），信息栏（状态栏下方由 `/infobar` 切换的第二行）附带对应的详情段，因此实际生效的上下文压缩模式、auth-poison 导致的 fail-open 状态、自动触发器的待命水位、累计节省的 token 与 shadow 决策计数都不再随 toast 一同消失。页脚只渲染推送来的快照，绝不读取 `compaction-shadow.jsonl` 或记录存储（详见[页脚中的压缩状态](./docs/jev-compaction.md#compaction-status-in-the-footer)）。
+* **常驻的页脚状态：** 状态栏常驻显示一个 `jev` 状态标签（`compacting…`、`jev ⚠ no backend`、`jev ⚠ fail-open`、`jev ⚠ disarmed`、`shadow·N↩M`、`jev −Nk·M`、`jev ▸P%`、`jev on`），信息栏（状态栏下方由 `/infobar` 切换的第二行）附带对应的详情段，因此实际生效的上下文压缩模式、auth-poison 导致的 fail-open 状态、自动触发器的待命水位、累计节省的 token 与 shadow 决策计数都不再随 toast 一同消失。每一次完成的压缩也会在聊天对话区单独打印一行，使用专属的颜色——`⤓` 表示一次压缩，`⇢` 表示“停止继续压缩”这个决定——并写清所用的机制（无损 elision、已归档的轮次以及能把它们取回来的 `expand id=`、超大结果归档、仅报告、被拒绝或失败）、取回了多少 token，并在窗口已知时给出前后总量以及占窗口的比例；这一行是从历史记录或每个智能体的临时状态里画出来的，绝不会被写进任何一处，因此它不是一份持久日志。页脚只渲染推送来的快照，绝不读取 `compaction-shadow.jsonl` 或记录存储（详见[页脚中的压缩状态](./docs/jev-compaction.md#compaction-status-in-the-footer)）。
 
 * **配置来源与写入安全（`late config`）：** 这一次运行究竟以哪个配置文件为准、写入能不能保住、应该去编辑哪个文件。`late config where|path|layers|show|diff|sync|list-models|add-model|remove-model|edit` 会给出所在层级（user 或 project）、持久性（`durable`、`read-only`，或 `late-podman` 容器退出即失效的 `container-copy`）以及应当打开哪个文件；`sync`、`add-model` 与 `remove-model` 默认只做预览，加上 `--apply` 才真正写入，并且写入前先备份；`list-models` 回答某个端点提供哪些模型（`GET /v1/models`），不碰任何文件。不带子命令运行 `late config` 会打开交互菜单。任何子命令都不会顺手写文件——唯一可能被新建出来的 `config.json`，只来自一次明确的 `add-model --apply`（详见 [docs/config-management.md](./docs/config-management.md)）。
 
 * **上下文压缩配置自动化：** `late -compaction-assess` 读取 shadow 日志与已解析的后端，给出建议值与理由，并列出真正写入时会应用的那份计划；`-compaction-setup-apply` 会在备份目标文件之后写入这份计划——当目标无法持久保存时直接拒绝写入；`-compaction-setup` 则在交互菜单里完成同样的“评估 → 确认 → 写入”流程。`-compaction-setup-project-config` 把写入指向 workspace 层，也就是容器运行结束后唯一还能保留下来的目标。
 
-* **上下文压缩实时编辑器（`/compaction`）：** 针对 `compaction-*` / `jev-autocompact*` 各键的交互式编辑器，改动会应用到**正在运行的会话**——编排器以及每一个子智能体，它们共用同一组进程级压缩 hook——无需重启，也不会清空上下文。`y` 保存并应用；`a` 只应用到本次会话，不写入任何文件。每一行都以字面的 `config.json` 键名标注，并带有 `live`、`save` 或 `restart` 标签，因此需要重启才能生效的旋钮会在你按下之前先说清楚：scorer 后端（`compaction-backend`）以及 shadow 日志与记录存储的路径在进程生命周期内保持不变（详见[运行中的会话里编辑压缩设置](./docs/jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)）。
+* **上下文压缩实时编辑器（`/compaction`）：** 针对**可热应用**的那些 `compaction-*` / `jev-autocompact*` 键的交互式编辑器——也就是运行中的会话还能真正响应的那些——改动会应用到**正在运行的会话**：编排器以及每一个子智能体，它们共用同一组进程级压缩 hook——无需重启，也不会清空上下文。`y` 保存并应用；`a` 只应用到本次会话，不写入任何文件。每一行都以字面的 `config.json` 键名标注，并带有 `live`、`save` 或 `restart` 标签，因此需要重启才能生效的旋钮会在你按下之前先说清楚。在启动时一次性解析的那些旋钮没有可编辑的行：scorer 后端（`compaction-backend`）以只读的 `restart` 行呈现，shadow 日志与记录存储的路径在进程生命周期内保持不变；缓存经济一族——`compaction-cache-guard`、它的 `compaction-cache-price-input` / `compaction-cache-price-read` / `compaction-cache-price-write` 三个价格、`compaction-pressure-percent`，以及 `compaction-min-freed-percent`——根本没有对应的行，因为它们都在启动时解析、经由 provider 读取；要看它们的取值请用 `late config show <键名>`（详见[运行中的会话里编辑压缩设置](./docs/jev-compaction.md#editing-compaction-settings-in-a-running-session-compaction)）。
 
 ---
 

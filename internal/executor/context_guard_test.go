@@ -618,7 +618,13 @@ func TestSubagentGracefulHandoffNoToolsAndHook(t *testing.T) {
 		fmt.Fprint(w, "data: [DONE]\n")
 	})
 
-	compactor := &countingCompactor{free: false}
+	// Step 7.2 fixture repair: the fake must report savings ABOVE the
+	// min-freed floor (12% of the 1000-token window = 120 tokens; the fake
+	// reports 500) so this test still drives the FULL ladder. With a
+	// nothing-freed fake, a subagent's Stage 1 now correctly escalates
+	// straight to the handoff and Stage 2 never runs — which is the new rule,
+	// tested in context_min_freed_test.go, not what this test pins.
+	compactor := &countingCompactor{free: true}
 	installCompactor(t, compactor.compact)
 	installHandoffProvider(t, func() int { return 60 }) // custom TUI-configured threshold
 	var hookCalls atomic.Int64

@@ -95,6 +95,68 @@ func historyGenFor(orch common.Orchestrator) (uint64, bool) {
 	return 0, false
 }
 
+// compactionNoticeTarget resolves which AppState a notice belongs to WITHOUT
+// creating one. A notice can arrive for an agent that has just finished and been
+// removed from the tree (the hook fires on the executor's goroutine, the tree is
+// torn down on the Update goroutine — the ordering is nobody's promise), and
+// GetAgentState would hand that dead id a fresh state map entry that nothing
+// ever cleans: the same reason FindOrchestrator (state.go) walks the tree with a
+// non-creating lookup. Not found means the transcript it would have annotated no
+// longer exists, so the notice has nowhere to go and is dropped.
+func (m *Model) compactionNoticeTarget(agentID string) (*AppState, bool) {
+	if agentID == "" {
+		if m.Root == nil {
+			return nil, false
+		}
+		agentID = m.Root.ID()
+	}
+	s, ok := m.AgentStates[agentID]
+	return s, ok && s != nil
+}
+
+// compactionNoticeFromReport builds the transcript notice for a run the TUI
+// itself dispatched — the manual /jev-compact-context command, the auto-trigger
+// and the 413 payload-recovery pass, all of which rewrite the ROOT session.
+//
+// The Kind is read off the report, not inferred from the status text: the four
+// outcomes differ in what they did to history, and a line that said "compacted"
+// for a report-only shadow pass or a guard decline would claim the user's context
+// just lost something it did not. window is the model's declared context window,
+// the denominator the rule uses; 0 (unknown) drops the percentage clause.
+func (m *Model) compactionNoticeFromReport(report session.CompactionReport, err error, window, minFreedPct int) common.CompactionNotice {
+	notice := common.CompactionNotice{
+		Kind:              common.CompactionNoticeElide,
+		TokensSaved:       report.TokensSaved,
+		TokensBefore:      report.TokensBefore,
+		TokensAfter:       report.TokensAfter,
+		ContextWindow:     window,
+		SegmentsElided:    report.SegmentsElided,
+		MessagesCompacted: report.MessagesCompacted,
+		EvictedTurns:      report.EvictedTurns,
+		ArchiveID:         report.ArchiveID,
+		MinFreedPercent:   minFreedPct,
+		// HandedOff is written out rather than left to the zero value: every run
+		// this producer describes is the ROOT session's (the /jev-compact-context
+		// command, the auto-trigger and the 413 recovery pass all rewrite root), and
+		// the root has no handoff target — it stops and asks the user to start a new
+		// session or delegate. The escalated line's ending reads this field, so a
+		// future producer that is NOT the root must not inherit "no handoff" from an
+		// omitted field.
+		HandedOff: false,
+	}
+	switch {
+	case err != nil:
+		notice.Kind = common.CompactionNoticeFailed
+	case report.ShadowOnly:
+		notice.Kind = common.CompactionNoticeShadow
+	case report.DeclinedByCacheEconomics:
+		notice.Kind = common.CompactionNoticeDeclined
+	case report.EvictedTurns > 0:
+		notice.Kind = common.CompactionNoticeEvict
+	}
+	return notice
+}
+
 func buildRewindEntries(history []client.ChatMessage) []RewindEntry {
 	var entries []RewindEntry
 	for idx, msg := range history {
@@ -615,6 +677,29 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		m = m.finishSubmit(msg.target, msg.input)
 		return m, nil
 	}
+	if msg, ok := msg.(CompactionNoticeMsg); ok {
+		// A compaction finished somewhere the executor runs it, and the agent it
+		// happened TO gets the line. The routing key is the orchestrator id
+		// cmd/late's hook put in from common.GetOrchestratorID(ctx) — the same
+		// route common.RetryEvent takes further down — so a subagent's pass lands
+		// on the subagent's transcript by construction, with no tree walk, and an
+		// empty id means the pass was nobody's subagent's: it is the root's.
+		//
+		// The notice is appended to STATE, never to session history: writing the
+		// line into history would rewrite the frozen prompt-cache prefix — the
+		// very cost the pass was judged against — and charge every later request
+		// for its tokens (D9). This is the transcript's copy of a fact the run
+		// already reported, not a new record.
+		if s, ok := m.compactionNoticeTarget(msg.Notice.AgentID); ok {
+			at := msg.At
+			if at == "" {
+				at = time.Now().Format(time.RFC3339)
+			}
+			appendCompactionNotice(s, msg.Notice, at)
+			m.updateViewport()
+		}
+		return m, nil
+	}
 	if msg, ok := msg.(historyTokensUpdatedMsg); ok {
 		if msg.epoch == 0 || msg.epoch == m.compactionEpoch {
 			if s, exists := m.AgentStates[msg.agentID]; exists {
@@ -658,6 +743,38 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		// The status lands on whichever agent the user is looking at; the
 		// compaction itself always targets the root session.
 		s := m.GetAgentState(m.Focused.ID())
+		// Was this completed, actually-mutating pass too small to be worth
+		// its own cache break? A pass that rewrites history invalidates the
+		// frozen prefix, so the NEXT request is a full re-prefill; if the pass
+		// did not reclaim a meaningful share of the window, another pass (or a
+		// retried request) charges that re-prefill again for the same marginal
+		// gain. The floor is compaction-min-freed-percent, and it is a share of
+		// the model's WINDOW, not of the shrinking usage: "what share of the
+		// window did this pass reclaim" is the question. The percentage is read
+		// through the resolver on every result rather than plumbed into a Model
+		// field, so a config change takes effect without a second wiring path.
+		// Shadow reports and guard declines rewrote nothing, so they broke no
+		// cache and are not judged; neither is a failed run. With no known
+		// window there is no fraction to compute, so the rule stays inert
+		// exactly like the auto-compact trigger's own dark-trigger discipline.
+		minFreedPct := config.DefaultCompactionMinFreedPercent
+		if m.AppConfig != nil {
+			minFreedPct, _ = config.ResolveCompactionMinFreedPercent(m.AppConfig)
+		}
+		window := 0
+		if m.Root != nil {
+			window = m.Root.MaxTokens()
+		}
+		freedTooLittle := window > 0 && msg.err == nil && !msg.report.ShadowOnly &&
+			!msg.report.DeclinedByCacheEconomics && msg.report.TokensSaved*100 < window*minFreedPct
+		// The same run also gets its line in the transcript, on the ROOT's state —
+		// where the context actually changed — whatever tab the user is looking at
+		// (the status text above deliberately goes to the FOCUSED state; this does
+		// not, because "your context just got smaller" belongs to the session that
+		// shrank, and the auto-trigger watches root too, D8).
+		if root, ok := m.compactionNoticeTarget(""); ok {
+			appendCompactionNotice(root, m.compactionNoticeFromReport(msg.report, msg.err, window, minFreedPct), time.Now().Format(time.RFC3339))
+		}
 		switch {
 		case errors.Is(msg.err, context.Canceled):
 			s.StatusText = "compaction cancelled"
@@ -670,6 +787,31 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			s.StatusText = fmt.Sprintf("shadow report: would save ~%d tokens, %d segments elided (scored %d/%d messages; enable compaction-mode to apply)",
 				msg.report.TokensSaved, msg.report.SegmentsElided,
 				msg.report.MessagesScored, msg.report.MessagesScanned)
+		case freedTooLittle:
+			// The history rewrite above already broke the prompt cache, and
+			// this little room does not pay that re-prefill back — so the line
+			// says the numbers, says WHY nothing further ran, and gives the way
+			// out. Saying only "compacted" here would advertise a win the next
+			// request has to pay for.
+			s.StatusText = fmt.Sprintf("compacted: saved ~%d of %d tokens (below the %d%% floor) — another pass would break the prompt cache again for too little room, so auto-compaction stays off until usage drops; /new or delegate the remainder",
+				msg.report.TokensSaved, window, minFreedPct)
+			// Keep the trigger disarmed. The status above lands on the focused
+			// agent, but maybeJevAutoCompact watches the ROOT state, so the
+			// disarm has to land there or the next usage update re-fires this
+			// same unprofitable pass. (m.Root is non-nil here: freedTooLittle
+			// requires a known window.)
+			if rs, ok := m.AgentStates[m.Root.ID()]; ok {
+				rs.AutocompactDisarmed = true
+			}
+			// The transcript says the same thing, and says what the bar cannot:
+			// the decision. Two lines for this run is right — the pass, then the
+			// refusal to pay for another one — and the ⇢ glyph keeps the second
+			// from being read as just another compaction.
+			if root, ok := m.compactionNoticeTarget(""); ok {
+				escalated := m.compactionNoticeFromReport(msg.report, msg.err, window, minFreedPct)
+				escalated.Kind = common.CompactionNoticeEscalated
+				appendCompactionNotice(root, escalated, time.Now().Format(time.RFC3339))
+			}
 		default:
 			// The suffix is honesty, not decoration: the count above is
 			// recomputed locally while steady state tracks provider usage.

@@ -125,6 +125,28 @@ var (
 			Foreground(subtextColor).
 			Italic(true)
 
+	// Compaction notices: the one colour every compaction is told in, wherever
+	// it comes from (a marker already in history, or a transient notice). Built
+	// like attachmentStyle — a quiet italic aside — but in the steel-ice accent
+	// and bolded, so it reads as a system fact about the context rather than
+	// dimmed metadata or a warning box. Derived from secondaryColor rather than
+	// a new hex: the palette has no fourth semantic colour (primary is amber,
+	// accentEmerald is success, accentCoral is error), and a compaction is none
+	// of those — it is the same ice the context bar and the compaction chip are
+	// drawn in.
+	compactionNoticeStyle = lipgloss.NewStyle().
+				Foreground(secondaryColor).
+				Bold(true).
+				Italic(true)
+
+	// The two glyphs a compaction line opens with. They split on the one thing a
+	// reader has to distinguish at a glance: ⤓ marks a pass that TOUCHED the
+	// context (or reported on touching it), ⇢ marks the decision made AFTER a
+	// pass — compacting stopped and the remainder went elsewhere. Confusing the
+	// two would hide an escalation inside the same symbol as a routine elision.
+	compactionGlyphPass = "⤓"
+	compactionGlyphStop = "⇢"
+
 	// Optional message timestamps (HH:MM:SS): quiet footers, never italic.
 	userStampStyle = lipgloss.NewStyle().
 			Foreground(subtextColor).

@@ -937,6 +937,13 @@ func configResolveValue(cfg *appconfig.Config, key string) (value string, warnin
 	case "compaction-handoff-percent":
 		v, w := appconfig.ResolveCompactionHandoffPercent(cfg)
 		return strconv.Itoa(v), w, true
+	case "compaction-min-freed-percent":
+		// Resolvable but deliberately NOT in configResolvedKeys: the key has no
+		// /compaction editor row either (config-only, like
+		// compaction-cache-guard), so it answers a named `show <key>` request
+		// without joining the printed sweep.
+		v, w := appconfig.ResolveCompactionMinFreedPercent(cfg)
+		return strconv.Itoa(v), w, true
 	case "compaction-cache-guard":
 		econ, w := appconfig.ResolveCompactionCacheEconomics(cfg)
 		return strconv.FormatBool(econ != nil), w, true

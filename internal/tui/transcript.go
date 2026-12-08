@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"late/internal/client"
 	"late/internal/common"
+	"late/internal/session"
 	"path/filepath"
 	"strings"
 	"time"
@@ -474,6 +475,18 @@ func (m *Model) renderTranscriptCmd() tea.Cmd {
 		}
 		entries = append(entries, entry)
 	}
+	// Every compaction that left no marker in history gets a line of its own,
+	// FILED WHERE IT HAPPENED rather than stacked under the transcript (see
+	// insertNoticesInOrder for why appending is the wrong shape). The wording is
+	// computed here, on the Update goroutine, because it reads
+	// m.formatTokenCount — the footer's own helper — so the line and the context
+	// bar cannot disagree about what the same number means. With no history there
+	// is nothing to interleave with, and the welcome card owns the surface.
+	if len(entries) > 0 {
+		if notices := m.compactionNoticeViews(s.CompactionNotices); len(notices) > 0 {
+			entries = insertNoticesInOrder(entries, notices)
+		}
+	}
 	if (s.State == StateStreaming || s.State == StateThinking) && !s.StreamingState.Completed {
 		active := s.StreamingState
 		if active.Content != "" || active.ReasoningContent != "" || len(active.ToolCalls) > 0 {
@@ -582,6 +595,21 @@ func (m *Model) renderTranscriptCmd() tea.Cmd {
 						parts = append(parts, "\n"+strings.Join(lines, "\n")+"\n")
 						break
 					}
+					// The eviction marker a lossy pass ALREADY wrote into history
+					// (EvictOldestTurns inserts it as a user message). It is
+					// addressed to the model but it reads for a human — the counts,
+					// the tokens, the `expand id=` that gets the turns back — so it
+					// is re-drawn, never rewritten and never re-worded: the bytes in
+					// history are the durable record of what was lost, and this is
+					// the only surface that shows them. A prompt card here would put
+					// words in the user's mouth (they never typed it), and writing a
+					// prettier marker into history instead would break the frozen
+					// prompt-cache prefix — the very cost the pass is judged against
+					// — and tax every later request with its tokens.
+					if strings.HasPrefix(text, session.EvictionMarkerPrefix) {
+						parts = append(parts, "\n"+renderCompactionNotice(compactionGlyphPass+" "+text, width)+"\n")
+						break
+					}
 					if strings.TrimSpace(text) != "" || len(entry.labels) > 0 {
 						// Prompt cards use the full transcript width, with a tighter
 						// outer gap than assistant output. The right inset remains the
@@ -663,6 +691,13 @@ func (m *Model) renderTranscriptCmd() tea.Cmd {
 				case "thinking":
 					// Reserve the same header and gutter rows used by streamed reasoning.
 					parts = append(parts, activityHeader, reasoningStyle.Render(""))
+				case "compaction":
+					// A completed compaction pass, in the transcript, in the one
+					// colour every compaction is told in. No box: a box means
+					// warning or error, and this is neither — it is a system fact
+					// about the context, and boxing it would compete with the
+					// cards the user is actually being asked about.
+					parts = append(parts, "\n"+renderCompactionNotice(entry.content, width)+"\n")
 				}
 				if len(parts) == 0 && len(rows) == 0 {
 					continue
@@ -716,6 +751,206 @@ func (m *Model) renderTranscriptCmd() tea.Cmd {
 			}
 		}
 		return result
+	}
+}
+
+// renderCompactionNotice draws one compaction line: the glyph on the first row,
+// the text word-wrapped to the transcript width, every row in the notice style.
+// NO BOX — a box in this transcript means warning or error, and a completed pass
+// is neither; it is a system fact about the context.
+//
+// The text arrives ALREADY worded (compactionNoticeText builds it, and the
+// eviction-marker branch passes history's own bytes) and already carries its
+// glyph. Wrapping is ansi.Wordwrap rather than Markdown for the same reason the
+// ↳ notice rows above use it: a notice is one line of plain fact, and running
+// history's marker through a Markdown renderer would let an `id=` that happens to
+// bracket-wrap turn into markup. Rows go through transcriptRowRenderer.normalize
+// like every other entry, so the padded tail carries the app background — that is
+// what keeps the holistic VTE-leak guard clean rather than leaking italic into
+// the next surface.
+func renderCompactionNotice(text string, width int) string {
+	lines := strings.Split(ansi.Wordwrap(text, max(1, width-6), ""), "\n")
+	for i, l := range lines {
+		prefix := "    " // continuation rows align under the glyph's text, not under it
+		if i == 0 {
+			prefix = "  "
+		}
+		lines[i] = compactionNoticeStyle.Render(prefix + l)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// compactionNoticeView is one notice reduced to exactly what the transcript
+// needs: the instant it happened and the line that says so.
+type compactionNoticeView struct {
+	at    time.Time // zero when the notice carries no instant
+	stamp string    // that instant in the shape a history message's timestamp uses
+	text  string
+}
+
+// compactionNoticeViews words every notice stored on the agent, newest wording
+// unchanged and in arrival order. It runs on the Update goroutine (before the
+// render worker starts) because the wording reads m.formatTokenCount — one
+// number source for the bar and the transcript.
+func (m *Model) compactionNoticeViews(notices []CompactionNoticeEntry) []compactionNoticeView {
+	if len(notices) == 0 {
+		return nil
+	}
+	views := make([]compactionNoticeView, 0, len(notices))
+	for _, entry := range notices {
+		if entry.Kind == "" {
+			continue
+		}
+		stamp := entry.At
+		at, _ := time.Parse(time.RFC3339, stamp) // zero time = "no idea"; goes at the bottom
+		views = append(views, compactionNoticeView{at: at, stamp: stamp, text: m.compactionNoticeText(entry.CompactionNotice)})
+	}
+	return views
+}
+
+// insertNoticesInOrder files each notice AFTER the last entry whose own recorded
+// time is at or before the notice's, i.e. exactly where it happened relative to
+// the conversation. An unparseable time on EITHER side sends the notice to the
+// end: a legacy session whose messages carry no timestamps genuinely has no
+// comparable order, and "sometime, and here it is last" is the honest rendering
+// of that.
+//
+// WHY NOT JUST APPEND (D12): these notices outlive the moment they describe.
+// Pinned below every entry, one line would sit under all future messages for the
+// rest of the session — a report about a pass at 14:03 claiming to be the last
+// thing that happened at 16:00. Ordering is safe because the row cache is keyed
+// on entry CONTENT, never on position (see the key built in renderTranscriptCmd),
+// and rows/blocks/toolRows are recomputed sequentially per render; a notice owns
+// index -1, exactly like the ephemeral entries the approval and error paths
+// already insert, so double-click copy and the tool-badge row map are unaffected.
+func insertNoticesInOrder(entries []transcriptEntry, notices []compactionNoticeView) []transcriptEntry {
+	for _, n := range notices {
+		// The notice's own instant rides along as the entry's timestamp: it is the
+		// only honest stamp there (the row reports when the PASS ran, not when it
+		// was drawn), and it lets the NEXT notice anchor on it — without it two
+		// notices newer than all history would each land after the last message
+		// and arrive in reverse.
+		entry := transcriptEntry{index: -1, role: "compaction", content: n.text, timestamp: n.stamp}
+		pos := len(entries) // the honest default: the bottom
+		if !n.at.IsZero() {
+			first, lastBefore := -1, -1
+			for i, e := range entries {
+				ts, err := time.Parse(time.RFC3339, e.timestamp)
+				if err != nil {
+					continue // an undated entry can be neither boundary
+				}
+				if first < 0 {
+					first = i
+				}
+				if !ts.After(n.at) {
+					lastBefore = i
+				}
+			}
+			// lastBefore wins: that is the entry the pass followed. With none, the
+			// notice predates every dated entry, so it sits above them — appending
+			// would be the same lie as always, just bigger. An entry with no time
+			// at all is no boundary either way, which is why `first` skips past it.
+			switch {
+			case lastBefore >= 0:
+				pos = lastBefore + 1
+			case first >= 0:
+				pos = first
+			}
+		}
+		entries = append(entries, transcriptEntry{})
+		copy(entries[pos+1:], entries[pos:])
+		entries[pos] = entry
+	}
+	return entries
+}
+
+// compactionNoticeText words one notice — one line, always naming the mechanism,
+// the tokens, and what expand can restore. It lives in the TUI (not in common)
+// because wording is presentation: producers report facts. Token counts go
+// through m.formatTokenCount, the SAME helper the footer's context bar uses
+// (D14), so the transcript and the bar can never disagree about what 8128 tokens
+// is called.
+//
+// Every clause is conditional on the producer having actually reported it: no
+// window ⇒ no percentage, no archive id ⇒ no `expand id=`, no archived turns ⇒
+// no archived clause. A line that invented either would be worse than a shorter
+// one — the reader acts on it.
+func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
+	switch n.Kind {
+	case common.CompactionNoticeShadow:
+		// Report-only mode rewrote NOTHING, so the line is about what a run
+		// WOULD have done and must not read as one that did.
+		return fmt.Sprintf("%s compaction report-only · would save ~%s tokens · nothing rewritten (compaction-mode: shadow)",
+			compactionGlyphPass, m.formatTokenCount(n.TokensSaved))
+	case common.CompactionNoticeDeclined:
+		return compactionGlyphPass + " compaction declined · cache break-even guard · nothing rewritten"
+	case common.CompactionNoticeFailed:
+		return fmt.Sprintf("%s compaction failed · %s", compactionGlyphPass, m.compactionFailureReason(n))
+	case common.CompactionNoticeEscalated:
+		// The ending is n.HandedOff, NOT "AgentID != \"\"". The root has an
+		// orchestrator id too (common.MainAgentID) and the reactive escalation fires
+		// for root and subagent alike, so routing data cannot tell the two apart —
+		// and it must not be "fixed" by blanking AgentID, which the TUI routes on.
+		// Both wordings keep the freed count, the window and the percent floor: the
+		// reader needs the number that was refused, not just the verdict.
+		target := "request not retried"
+		if n.HandedOff {
+			target = "remainder handed off to the orchestrator"
+		}
+		if n.ContextWindow <= 0 {
+			return fmt.Sprintf("%s compaction stopped · freed %s tokens · below the %d%% floor, so the pass would not pay for the cache it broke · %s",
+				compactionGlyphStop, m.formatTokenCount(n.TokensSaved), n.MinFreedPercent, target)
+		}
+		return fmt.Sprintf("%s compaction stopped · freed %s of %s (<%d%% floor, the pass would not pay for the cache it broke) · %s",
+			compactionGlyphStop, m.formatTokenCount(n.TokensSaved), m.formatTokenCount(n.ContextWindow), n.MinFreedPercent, target)
+	}
+
+	// The mutating mechanisms: one shape, three mechanisms.
+	recovered := fmt.Sprintf("· −%s tokens", m.formatTokenCount(n.TokensSaved))
+	if n.ContextWindow > 0 {
+		pct := float64(n.TokensSaved) * 100 / float64(n.ContextWindow)
+		recovered = fmt.Sprintf("· −%s tokens (%s → %s · %.1f%% of %s window)",
+			m.formatTokenCount(n.TokensSaved), m.formatTokenCount(n.TokensBefore), m.formatTokenCount(n.TokensAfter), pct, m.formatTokenCount(n.ContextWindow))
+	}
+	archived := ""
+	if n.EvictedTurns > 0 {
+		if n.ArchiveID != "" {
+			archived = fmt.Sprintf(" + %d turns archived (expand id=%s)", n.EvictedTurns, n.ArchiveID)
+		} else {
+			archived = fmt.Sprintf(" + %d turns archived", n.EvictedTurns)
+		}
+	}
+	switch n.Kind {
+	case common.CompactionNoticeTruncate:
+		if n.ArchiveID != "" {
+			return fmt.Sprintf("%s context compacted · oversized tool results archived (expand id=%s) %s",
+				compactionGlyphPass, n.ArchiveID, recovered)
+		}
+		return fmt.Sprintf("%s context compacted · oversized tool results archived %s", compactionGlyphPass, recovered)
+	case common.CompactionNoticeEvict:
+		if n.ArchiveID != "" {
+			return fmt.Sprintf("%s context compacted · emergency eviction · %d turns archived (expand id=%s) %s",
+				compactionGlyphPass, n.EvictedTurns, n.ArchiveID, recovered)
+		}
+		return fmt.Sprintf("%s context compacted · emergency eviction · %d turns archived %s",
+			compactionGlyphPass, n.EvictedTurns, recovered)
+	default: // CompactionNoticeElide — the lossless mechanism.
+		return fmt.Sprintf("%s context compacted · lossless elision · %d segments → store (expand to restore)%s %s",
+			compactionGlyphPass, n.SegmentsElided, archived, recovered)
+	}
+}
+
+// compactionFailureReason names the failure the way the notice can support: it
+// carries no error value (the executor's diagnostics own the detail), so the
+// transcript says WHICH lever stopped working and, honestly, what state history
+// is in as a result.
+func (m *Model) compactionFailureReason(n common.CompactionNotice) string {
+	switch {
+	case n.SegmentsElided > 0 || n.MessagesCompacted > 0:
+		return fmt.Sprintf("the walk stopped partway (%d segments relocated, %d messages rewritten) · nothing further was recovered",
+			n.SegmentsElided, n.MessagesCompacted)
+	default:
+		return "nothing was relocated · history left as it is"
 	}
 }
 
