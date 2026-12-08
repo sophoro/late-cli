@@ -397,8 +397,47 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	// Global Key Handling (Ctrl+C, Ctrl+D)
 	if msg, ok := msg.(tea.KeyMsg); ok {
 		if msg.String() == "ctrl+c" {
+			// Ctrl+C is the key a user reaches for to STOP, and the key they
+			// fat-finger while typing. The stop stays immediate; the leave is
+			// what gets a second press. The in-flight compaction is cancelled
+			// on the FIRST press (INV-GO-01 — TestAdversarial_PB02 delivers a
+			// lone Ctrl+C and asserts the cancel, never a quit), and only the
+			// second press inside quitArmWindow ends the session. A cancelled
+			// compaction leaves the conversation atomically unchanged, so what
+			// an accidental press costs is seconds of scoring, not the session.
+			// The cancel runs BEFORE the arm test so a run that started between
+			// the two presses is still cancelled by the press that quits.
+			// Unlike Ctrl+D there is no draft guard: Ctrl+C has no meaning for
+			// the textarea, so typing-then-fat-fingering is precisely the case
+			// to catch. KeyRelease is dropped above (kitty-protocol releases
+			// carry the same String()), so one physical press cannot arm twice.
+			// `late config`'s menu deliberately keeps its one-press Ctrl+C:
+			// there it is the only escape from an in-flight write. This handler
+			// is the TUI session, which holds a conversation instead.
+			now := time.Now().UnixMilli()
+			cancelled := m.CompactionRunning
 			m.cancelCompaction()
-			return m, tea.Quit
+			if now < m.QuitArmedUntil {
+				return m, tea.Quit
+			}
+			m.QuitArmedUntil = now + quitArmWindowMS
+			m.ToastMessage = "Press Ctrl+C again to exit"
+			// Warning colour, where Ctrl+D's arm is emerald: Ctrl+D only arms
+			// when there is nothing to lose (empty input, non-chat), Ctrl+C
+			// arms with a draft in the box, so it says the same sentence in the
+			// colour that means this one can cost you something.
+			m.ToastWarning = true
+			m.ToastExpireTime = now + quitArmWindowMS
+			if cancelled {
+				// Same words Esc uses for the same event (interruptFocusedAgent);
+				// the exit hint stays the toast rather than a second sentence,
+				// which the bar would ellipsis away.
+				m.GetAgentState(m.Focused.ID()).StatusText = "compaction cancelled"
+			}
+			m.updateViewport()
+			return m, tea.Tick(quitArmWindow, func(t time.Time) tea.Msg {
+				return clearToastMsg{}
+			})
 		}
 		if msg.String() == "ctrl+d" {
 			if m.Mode == ViewChat && m.Input.Value() != "" {
@@ -409,12 +448,12 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 					m.cancelCompaction()
 					return m, tea.Quit
 				}
-				m.QuitArmedUntil = now + 2000
+				m.QuitArmedUntil = now + quitArmWindowMS
 				m.ToastMessage = "Press Ctrl+D again to exit"
 				m.ToastWarning = false
-				m.ToastExpireTime = now + 2000
+				m.ToastExpireTime = now + quitArmWindowMS
 				m.updateViewport()
-				return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
+				return m, tea.Tick(quitArmWindow, func(t time.Time) tea.Msg {
 					return clearToastMsg{}
 				})
 			}
@@ -3437,10 +3476,13 @@ const compactionEditNotWired = "Compaction settings cannot be changed in this se
 // footer says so); every other key still works, because navigating while a save
 // finishes is not a second save.
 //
-// The one key it does NOT answer is ctrl+d: the global handler in updateInternal
-// arms-then-quits for every non-chat mode (which is what ctrl_d_test pins), and
-// it runs before this. Ctrl+C quits globally too; the case below restates that
-// so this screen's contract holds on its own terms.
+// The two keys it does NOT answer are ctrl+d and ctrl+c: both exit keys are
+// owned by the global handler in updateInternal, which arms-then-quits (see
+// ctrl_d_test.go and ctrl_c_test.go) and runs before this. The handler is above
+// every other key path precisely so an exit key means the same thing on every
+// screen, so this view answers neither — and it must not restate them, since a
+// local quit case here would bypass the global handler's cancel-compaction step
+// the moment anyone reordered the two.
 //
 // While CEditTyping, only esc and enter are the editor's: the shared m.Input
 // textarea IS the value entry (this app has no second textinput — the precedent
@@ -3501,9 +3543,6 @@ func (m Model) updateCompactionEditor(msg tea.Msg, focusedState *AppState) (Mode
 	descended := m.CEditRowCursor != compactionEditRowList
 
 	switch key.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-
 	case "esc", "q":
 		return m.closeCompactionEditor(focusedState)
 

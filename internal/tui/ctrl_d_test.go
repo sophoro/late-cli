@@ -177,15 +177,42 @@ func TestCtrlD_EmptyInput_StreamingAgent(t *testing.T) {
 	}
 }
 
-func TestCtrlC_QuitsImmediately(t *testing.T) {
+// TestCtrlC_DoublePressQuits is the Ctrl+C counterpart of
+// TestCtrlD_EmptyInput_DoublePressQuits, and the premise is the one that matters:
+// there is a DRAFT in the box. Ctrl+C has no textarea meaning, so the typing
+// case is exactly the case the two-press gesture exists to catch (it deliberately
+// has no draft guard — see TestCtrlC_DraftPresent_ArmsWithoutTouchingInput).
+// The wider ctrl_c_test.go covers the modes, the window, the cross-key arm and
+// the compaction cancel; this case pins the gesture's contract in the file that
+// used to pin "Ctrl+C quits immediately".
+func TestCtrlC_DoublePressQuits(t *testing.T) {
 	m, _ := newViewportBenchmarkModel(nil)
 	m.Input.SetValue("not empty draft")
 
+	// First press: arm exit and show the warning toast — no quit.
+	before := time.Now().UnixMilli()
 	updated, cmd := m.Update(ctrlCKeyMsg())
+	model := updated.(Model)
+
+	if hasQuitMsg(cmd) {
+		t.Fatal("expected first Ctrl+C not to quit")
+	}
+	if model.QuitArmedUntil < before+1900 || model.QuitArmedUntil > before+2500 {
+		t.Fatalf("QuitArmedUntil = %d, want ~2000ms after %d", model.QuitArmedUntil, before)
+	}
+	if model.ToastMessage != "Press Ctrl+C again to exit" {
+		t.Fatalf("ToastMessage = %q, want %q", model.ToastMessage, "Press Ctrl+C again to exit")
+	}
+	if !model.ToastWarning {
+		t.Fatal("ToastWarning = false, want true: Ctrl+C arms with a draft in the box, so it wears the risk colour")
+	}
+
+	// Second press within window: quit
+	updated, cmd = model.Update(ctrlCKeyMsg())
 	_ = updated.(Model)
 
 	if !hasQuitMsg(cmd) {
-		t.Fatal("expected Ctrl+C to quit immediately")
+		t.Fatal("expected second Ctrl+C within window to return tea.Quit")
 	}
 }
 

@@ -279,6 +279,18 @@ type CompactionNoticeEntry struct {
 // Model.Compactor means compaction is unavailable.
 type CompactionRunner func(ctx context.Context) (session.CompactionReport, error)
 
+// quitArmWindow is how long an exit keypress stays armed for its second
+// press. Ctrl+C and Ctrl+D share it deliberately: the arm records that the
+// user expressed an INTENT to exit, not which key carried it, and two exit
+// keys inside the window are no accident. Sharing one constant is also what
+// keeps the two gestures from drifting into different windows — and 2s is the
+// value ctrl_d_test pins (the arm must land within [before+1900, before+2500]).
+const quitArmWindow = 2 * time.Second
+
+// quitArmWindowMS is quitArmWindow in the UnixMilli units QuitArmedUntil and
+// its comparisons are kept in.
+const quitArmWindowMS = int64(quitArmWindow / time.Millisecond)
+
 type Model struct {
 	cachedScreen   tea.View
 	screenReady    bool
@@ -384,6 +396,9 @@ type Model struct {
 	ToastMessage    string
 	ToastExpireTime int64
 	ToastWarning    bool
+	// QuitArmedUntil is the UnixMilli deadline the NEXT exit keypress quits
+	// before — 0 means disarmed. One field serves Ctrl+C and Ctrl+D: see
+	// quitArmWindow for why the intent, not the key, is what is recorded.
 	QuitArmedUntil  int64
 	BootstrapStatus string
 

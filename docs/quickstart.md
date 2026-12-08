@@ -154,7 +154,10 @@ The essentials:
 | `/rewind`           | Rewind to an earlier point in the conversation       |
 | `/themes`           | Change the TUI theme                                 |
 | `/compose`          | Draft a longer instruction in your `$EDITOR`         |
-| `Ctrl+D` / `Ctrl+C` | Quit                                                 |
+| `Ctrl+C`            | Quit — press twice within ~2 seconds                 |
+| `Ctrl+D`            | Quit — press twice; with a draft, deletes forward    |
+
+The first press only arms the exit and shows `Press Ctrl+C again to exit`; on `Ctrl+C` it also stops an in-flight compaction, which leaves the conversation unchanged. `Ctrl+C` arms in every view, even with a draft in the box — only `Ctrl+D` stands down for a draft.
 
 Type `/` at any time to open the command picker (`Tab` fills in the highlighted command so you can add arguments, `Enter` runs it), and `@` anywhere in your prompt to pick a project file by name (fuzzy, `Tab`/`Enter` to insert; files ignored by `.gitignore`/`.llmignore` are not offered).
 
