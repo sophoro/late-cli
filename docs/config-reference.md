@@ -287,8 +287,16 @@ endpoint serves needs no entry to be *listed*, but routing to it needs one —
 `model` second, so a name with no entry resolves to nothing and the role
 silently falls back to the global endpoint. Selecting such a model in `/model`,
 or running `late config add-model`, creates the entry — and because the ids
-come from a remote server, each one is sanitized (control characters and
-quotes dropped, capped at 96 characters) before it is displayed or written.
+come from a remote server, each one is sanitized first: control characters,
+ANSI escape sequences and the quote/backslash set are dropped, and the result
+is capped at 96 characters. Whitespace is KEPT — a run of it collapses to one
+space and the ends are trimmed, so an advertised name keeps its spaces
+(`Qwen3.8 Flash Next` stays `Qwen3.8 Flash Next`), because that exact string
+is what goes back on the wire in the request's `model` field. An entry written
+by an earlier build that stripped spaces keeps its mangled name (e.g.
+`Qwen3.8FlashNext`) until the model is re-selected once in `/model`, which
+writes the correct spaced name and re-points `agent_models`; late never
+rewrites a config's model names on its own.
 
 **The `id` a created entry gets.** When the name is free, the entry is written
 with **no `id`**, so it is referenced by its `model` name — the same shape a

@@ -744,3 +744,36 @@ func TestWithLlamaTelemetryKeepsCallerValues(t *testing.T) {
 		t.Error("the caller's map must not be modified")
 	}
 }
+
+// TestChatCompletionStream_SendsSpacedModelNameVerbatim is the other half of
+// the gufo regression: a name an endpoint advertises must reach the wire
+// unchanged. sanitizeModelID used to delete the spaces, so every request
+// carried a model that no provider serves. The picker writes the discovered
+// name into config.json, the binary copies it into Config.Model, and
+// client.go fills req.Model from it — this pins that last leg, i.e. that
+// nothing between config and JSON re-cleans a legitimate name.
+func TestChatCompletionStream_SendsSpacedModelNameVerbatim(t *testing.T) {
+	var body string
+	srv := llamaStreamServer(t, false, &body, `{"choices":[{"index":0,"delta":{"content":"hi"}}]}`)
+	defer srv.Close()
+
+	const name = "Qwen3.8 Flash Next"
+	c := NewClient(Config{BaseURL: srv.URL, Model: name})
+	if _, err := collectStream(t, context.Background(), c, ChatCompletionRequest{
+		Messages: []ChatMessage{{Role: "user", Content: TextContent("hi")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert on the DECODED value, not a substring: the invariant is about the
+	// string that arrives at the provider, whatever JSON quoting did to it.
+	var sent struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(body), &sent); err != nil {
+		t.Fatalf("decode request body %q: %v", body, err)
+	}
+	if sent.Model != name {
+		t.Errorf("request model = %q, want %q", sent.Model, name)
+	}
+}

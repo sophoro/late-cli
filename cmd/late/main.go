@@ -1325,8 +1325,9 @@ func main() {
 		for _, card := range cards {
 			// card.ID is already sanitized inside the client (D4): the ids are
 			// rendered in the TUI AND become a models[] entry when selected, so
-			// the filter has to have run before this point, which is why no
-			// re-cleaning happens here.
+			// the client's filter (unsafe characters dropped, whitespace
+			// collapsed to single spaces) has to have run before this point,
+			// which is why no re-cleaning happens here.
 			if card.ID != "" {
 				ids = append(ids, card.ID)
 			}

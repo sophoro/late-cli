@@ -1023,3 +1023,249 @@ func TestModelPickerRefetchAllowedWhileAgentActive(t *testing.T) {
 		t.Fatalf("mode = %v, want the picker to stay open after a refused write", busy.Mode)
 	}
 }
+
+// ── Spaced endpoint names (the gufo regression) ────────────────────────────────
+//
+// An endpoint's "id" is whatever the provider calls its model, and gufo really does
+// advertise "Qwen3.8 Flash Next". internal/client is the ONE place allowed to clean
+// that string, and until recently its sanitizer deleted every whitespace character,
+// so the picker offered — and Enter saved — "Qwen3.8FlashNext", a name no server
+// answers to. The picker's side of the contract is therefore to be a CONDUIT: the
+// bytes the endpoint returned are the bytes that reach the merged list, the cursor,
+// the row, and config.json. Every assertion below fails the moment anything
+// re-cleans on the way — which is exactly what a future "normalise the display name"
+// change would do, and the failure mode is a model that 404s on first use.
+func TestModelPickerPreservesSpacedEndpointModelName(t *testing.T) {
+	const spaced = "Qwen3.8 Flash Next"
+	// The mangled form the old sanitizer produced. It is also a real id on other
+	// servers, which is why it appears as a peer rather than only as a bug.
+	const hyphenated = "Qwen3.8FlashNext"
+
+	t.Run("discovery keeps the advertised name verbatim", func(t *testing.T) {
+		isolateConfigHome(t)
+		cfg := &config.Config{
+			OpenAIBaseURL: "https://a.test/v1",
+			Models:        []config.ModelSetting{{URL: "https://a.test/v1", Model: "cfg-a"}},
+		}
+		stub := &stubEndpointModels{ids: []string{spaced}}
+		model := NewModel(&mockOrchestrator{}, nil, cfg)
+		model.ListEndpointModels = stub.fetch
+
+		updated, cmd := openModelPicker(t, model)
+		updated = runModelListCmd(t, updated, cmd)
+
+		// The gufo regression itself: a re-clean would list "Qwen3.8FlashNext",
+		// a name the endpoint does not serve, and the user would be sent to a
+		// model that 404s the moment they ask it anything.
+		if got, want := strings.Join(updated.ModelPickerDiscovered, ","), spaced; got != want {
+			t.Fatalf("discovered = %q, want %q byte for byte, spaces included", got, want)
+		}
+		merged := false
+		for _, ref := range updated.ModelPickerModels {
+			if ref == spaced {
+				merged = true
+			}
+		}
+		if !merged {
+			t.Fatalf("merged list = %v, want it to carry %q exactly", updated.ModelPickerModels, spaced)
+		}
+	})
+
+	t.Run("a spaced name and its hyphenated twin stay distinct", func(t *testing.T) {
+		isolateConfigHome(t)
+		cfg := &config.Config{
+			OpenAIBaseURL: "https://a.test/v1",
+			Models:        []config.ModelSetting{{URL: "https://a.test/v1", Model: "cfg-a"}},
+		}
+		stub := &stubEndpointModels{ids: []string{spaced, hyphenated}}
+		model := NewModel(&mockOrchestrator{}, nil, cfg)
+		model.ListEndpointModels = stub.fetch
+
+		updated, cmd := openModelPicker(t, model)
+		updated = runModelListCmd(t, updated, cmd)
+
+		// Dedupe is EXACT-match by design: these are two different models on two
+		// different servers (one provider spells it with spaces, another ships the
+		// hyphenated form), and collapsing them onto one candidate would route the
+		// user to whichever endpoint happened to answer first.
+		if len(updated.ModelPickerDiscovered) != 2 {
+			t.Fatalf("discovered = %v, want both spellings kept as separate candidates", updated.ModelPickerDiscovered)
+		}
+		for _, want := range []string{spaced, hyphenated} {
+			found := false
+			for _, ref := range updated.ModelPickerModels {
+				if ref == want {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("merged list = %v, want it to hold %q as its own candidate", updated.ModelPickerModels, want)
+			}
+		}
+	})
+
+	t.Run("the cursor re-anchors onto the spaced routing", func(t *testing.T) {
+		isolateConfigHome(t)
+		cfg := &config.Config{
+			// The routing already names the spaced model, so opening the picker has
+			// to put the cursor on it rather than on the head of the list.
+			Models:      []config.ModelSetting{{URL: "https://a.test/v1", Model: spaced}},
+			AgentModels: map[string]string{"orchestrator": spaced},
+		}
+		stub := &stubEndpointModels{ids: []string{spaced, "other-live"}}
+		model := NewModel(&mockOrchestrator{}, nil, cfg)
+		model.ListEndpointModels = stub.fetch
+
+		updated, cmd := openModelPicker(t, model)
+		updated = runModelListCmd(t, updated, cmd)
+
+		// The anchor is an exact string compare on BOTH sides, so it only lands
+		// because the configured reference and the advertised id kept the same
+		// spaces. Mangle either side and the cursor silently opens on "default" —
+		// and Enter saves whatever the cursor says.
+		idx := updated.ModelPickerAgentSelections["orchestrator"]
+		if idx < 0 || idx >= len(updated.ModelPickerModels) {
+			t.Fatalf("orchestrator selection %d is off the list %v", idx, updated.ModelPickerModels)
+		}
+		if got := updated.ModelPickerModels[idx]; got != spaced {
+			t.Fatalf("the cursor opened on %q, want %q (the routing is in the list and must be found by name)", got, spaced)
+		}
+	})
+
+	t.Run("Enter writes the spaced name to models[] and agent_models in one save", func(t *testing.T) {
+		isolateWritableConfigHome(t)
+		cfg := &config.Config{
+			Models:      []config.ModelSetting{{URL: "https://a.test/v1", Key: "secret", Model: "cfg-a"}},
+			AgentModels: map[string]string{"orchestrator": "cfg-a"},
+		}
+		stub := &stubEndpointModels{ids: []string{spaced}}
+		model := NewModel(&mockOrchestrator{}, nil, cfg)
+		model.ListEndpointModels = stub.fetch
+
+		updated, cmd := openModelPicker(t, model)
+		updated = runModelListCmd(t, updated, cmd)
+
+		spacedIdx := -1
+		for idx, ref := range updated.ModelPickerModels {
+			if ref == spaced {
+				spacedIdx = idx
+			}
+		}
+		if spacedIdx < 0 {
+			t.Fatalf("%q missing from %v", spaced, updated.ModelPickerModels)
+		}
+		updated.ModelPickerAgentSelections["orchestrator"] = spacedIdx
+
+		updated.ApplyOrchestratorModel = func(config.ModelSetting) tea.Cmd { return nil }
+		saved, _ := updated.updateChat(mockKey{code: '\r', text: "enter"})
+
+		body, err := os.ReadFile(filepath.Join(mustLateConfigDir(t), "config.json"))
+		if err != nil {
+			t.Fatalf("reading the saved config: %v", err)
+		}
+		var onDisk config.Config
+		if err := json.Unmarshal(body, &onDisk); err != nil {
+			t.Fatalf("decoding the saved config: %v", err)
+		}
+		// Both halves carry the SAME string, so one cleaned side would leave a
+		// routing that resolves to nothing (ok == false) and fall back to the
+		// global endpoint in silence.
+		if got := onDisk.AgentModels["orchestrator"]; got != spaced {
+			t.Fatalf("agent_models[orchestrator] = %q, want %q", got, spaced)
+		}
+		created, ok := config.ModelForRef(&onDisk, spaced)
+		if !ok {
+			t.Fatalf("no models[] entry answers %q: %+v", spaced, onDisk.Models)
+		}
+		if created.URL != "https://a.test/v1" || created.Key != "secret" {
+			t.Fatalf("created entry inherited the wrong endpoint: %+v", created)
+		}
+		if created.ID != "" {
+			t.Fatalf("created entry should carry no id when the name is free, got %q", created.ID)
+		}
+		// The FILE bytes, not just the decoded struct: a writer that re-normalised
+		// on the way out could still round-trip through Unmarshal.
+		if !strings.Contains(string(body), `"model": "Qwen3.8 Flash Next"`) {
+			t.Fatalf("the saved file has no spaced models[].model entry: %s", body)
+		}
+		if strings.Contains(string(body), hyphenated) {
+			t.Fatalf("the saved file carries the mangled form of the name: %s", body)
+		}
+		// The live config resolves the routing afterwards, which is what the info
+		// bar and the next request read.
+		if setting, ok := saved.AppConfig.GetModelForAgent("orchestrator"); !ok || setting.Model != spaced {
+			t.Fatalf("GetModelForAgent(orchestrator) = %+v, %v", setting, ok)
+		}
+		if saved.ModelName != spaced {
+			t.Fatalf("ModelName = %q, want %q", saved.ModelName, spaced)
+		}
+		if !strings.Contains(saved.ToastMessage, "agent models updated") ||
+			!strings.Contains(saved.ToastMessage, spaced) ||
+			!strings.Contains(saved.ToastMessage, "saved to user config") {
+			t.Fatalf("toast = %q", saved.ToastMessage)
+		}
+	})
+
+	t.Run("render truncates a spaced name instead of splitting it", func(t *testing.T) {
+		isolateConfigHome(t)
+		cfg := &config.Config{
+			OpenAIBaseURL: "https://a.test/v1",
+			Models:        []config.ModelSetting{{URL: "https://a.test/v1", Model: "cfg-a"}},
+		}
+		stub := &stubEndpointModels{ids: []string{spaced}}
+		model := NewModel(&mockOrchestrator{}, nil, cfg)
+		model.ListEndpointModels = stub.fetch
+
+		updated, cmd := openModelPicker(t, model)
+		updated = runModelListCmd(t, updated, cmd)
+
+		spacedIdx := -1
+		for idx, ref := range updated.ModelPickerModels {
+			if ref == spaced {
+				spacedIdx = idx
+			}
+		}
+		if spacedIdx < 0 {
+			t.Fatalf("%q missing from %v", spaced, updated.ModelPickerModels)
+		}
+		// Route an agent the cursor is NOT on: a row the user is not focused on
+		// prints one label sized by m.Width (modelPickerClip), which is the clip
+		// under test. The focused row's chips have their own constant budget, so
+		// they could not clip an 18-column name at any width.
+		updated.ModelPickerAgentSelections["orchestrator"] = spacedIdx
+		updated.ModelPickerAgentIndex = 1
+
+		// A row is never re-wrapped: the viewport paints one line per agent and
+		// the terminal wraps whatever runs past its width, which would push the
+		// status line and the footer off the screen. So a name that does not fit
+		// is CLIPPED, and the spaces inside it must survive that clip rather than
+		// become the break the row splits on.
+		wide := updated
+		wide.SetSize(200, 40)
+		wideText := renderModelPicker(t, wide)
+		if !strings.Contains(wideText, spaced) {
+			t.Fatalf("a roomy terminal did not print the advertised name:\n%s", wideText)
+		}
+
+		// 36 columns leaves the label 11 of them (36 less the 22-column agent
+		// column and the row's padding), which cuts mid-name — enough to prove the
+		// row kept its head, short enough to prove the tail was cut rather than
+		// wrapped. Below ~32 the candidate area is off the screen entirely, and
+		// above 42 the whole name fits, so the assertion would stop meaning
+		// anything.
+		narrow := updated
+		narrow.SetSize(36, 40)
+		text := renderModelPicker(t, narrow)
+		if !strings.Contains(text, "Qwen3.8") {
+			t.Fatalf("the narrow row dropped the candidate instead of clipping it:\n%s", text)
+		}
+		if strings.Contains(text, "Flash Next") {
+			t.Fatalf("the narrow row re-wrapped the name onto a second line:\n%s", text)
+		}
+		// The clip costs COLUMNS, never a line: same row count at both widths, or
+		// a long name pushes the footer and the status line off the screen.
+		if got, want := len(strings.Split(text, "\n")), len(strings.Split(wideText, "\n")); got != want {
+			t.Fatalf("the narrow render used %d lines where the wide one used %d:\n%s", got, want, text)
+		}
+	})
+}

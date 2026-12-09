@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"late/internal/client"
 	appconfig "late/internal/config"
 )
 
@@ -1078,5 +1079,170 @@ func TestConfigVerbListAdvertisesTheModelVerbs(t *testing.T) {
 		if !strings.Contains(result.stderr, want) {
 			t.Errorf("the unknown-verb list must advertise %q:\n%s", want, result.stderr)
 		}
+	}
+}
+
+// TestConfigListModelsPrintsSpacedIDVerbatim pins the CLI half of the sanitizer
+// fix: ids from /v1/models used to have ALL whitespace deleted, so
+// "Qwen3.8 Flash Next" reached the terminal as "Qwen3.8FlashNext". The spaced
+// name must be printed exactly as advertised, and it must not be conflated with
+// the hyphenated sibling that differs from it only in separators.
+func TestConfigListModelsPrintsSpacedIDVerbatim(t *testing.T) {
+	root, _ := configSandbox(t)
+	const spaced = "Qwen3.8 Flash Next"
+	const hyphenated = "qwen3-8-flash-next"
+	ep := modelsEndpointServing(t, spaced, hyphenated)
+
+	all := runConfigOK(t, "list-models", "--url", ep.server.URL)
+	// The row prefix is asserted the way TestConfigListModelsHumanRowsAndFilter
+	// asserts its rows: the number column is one rune wide plus tabwriter's
+	// padding of two, which is independent of the id column's width — so "1  " is
+	// the one spacing this test states without guessing at alignment. Everything
+	// to the right of the id is left to the substring and one-id-per-line checks.
+	for _, want := range []string{"1  " + spaced, "2  " + hyphenated} {
+		if !strings.Contains(all.stdout, want) {
+			t.Errorf("the numbered rows must carry the ids verbatim, missing %q:\n%s", want, all.stdout)
+		}
+	}
+	if strings.Contains(all.stdout, "Qwen3.8FlashNext") {
+		t.Errorf("the whitespace-stripped spelling is back:\n%s", all.stdout)
+	}
+	// Two ids, two lines. If they were ever folded into one row, or one leaked
+	// into the other's line, the endpoint's two models would read as one — and
+	// `--pick 1` would name the wrong model.
+	var spacedRows, hyphenatedRows int
+	for _, line := range strings.Split(all.stdout, "\n") {
+		if strings.Contains(line, spaced) {
+			spacedRows++
+			if strings.Contains(line, hyphenated) {
+				t.Errorf("the two ids share a line, so they are not two rows:\n%s", all.stdout)
+			}
+		}
+		if strings.Contains(line, hyphenated) {
+			hyphenatedRows++
+		}
+	}
+	if spacedRows != 1 || hyphenatedRows != 1 {
+		t.Errorf("the spaced and hyphenated ids must occupy exactly one row each, got %d/%d:\n%s", spacedRows, hyphenatedRows, all.stdout)
+	}
+	if !strings.Contains(all.stdout, "models: 2 of 2 shown") {
+		t.Errorf("both models must be counted:\n%s", all.stdout)
+	}
+
+	payload := decodeListModelsJSON(t, runConfigOK(t, "list-models", "--url", ep.server.URL, "--json").stdout)
+	models := listModelsArray(t, payload)
+	if len(models) != 2 {
+		t.Fatalf("--json must carry both ids: %#v", models)
+	}
+	if models[0]["id"] != spaced {
+		t.Errorf("models[0].id = %v, want %q exactly, spaces included", models[0]["id"], spaced)
+	}
+	if models[1]["id"] != hyphenated {
+		t.Errorf("models[1].id = %v, want %q", models[1]["id"], hyphenated)
+	}
+	assertNoConfigWritten(t, root)
+}
+
+// TestConfigAddModelSpacedNameIsNotWarnedAsUnknown is the false-unknown case: a
+// name the endpoint DOES advertise used to be reported as absent, because the
+// comparison ran on whitespace-stripped ids. The two halves below are one rule
+// stated twice — the advertised spaced name is accepted, and a name that really
+// is not advertised still warns — so nobody "fixes" the first half by folding
+// spaces or case inside containsModelID.
+func TestConfigAddModelSpacedNameIsNotWarnedAsUnknown(t *testing.T) {
+	const spaced = "Qwen3.8 Flash Next"
+
+	t.Run("the advertised spaced name is accepted", func(t *testing.T) {
+		_, loaded := configSandbox(t)
+		ep := modelsEndpointServing(t, spaced)
+
+		result := runConfigOK(t, "add-model", "--url", ep.server.URL, "--model", spaced, "--apply")
+		if strings.Contains(result.combined(), "was not in") {
+			t.Errorf("a name the endpoint advertises must not be reported as unknown:\n%s", result.combined())
+		}
+		cfg := writtenConfig(t, loaded)
+		if _, ok := entryFor(cfg, spaced); !ok {
+			t.Fatalf("the spaced name must be stored verbatim: %+v", cfg.Models)
+		}
+	})
+
+	// The negative control. "Qwen3.9 Flash Next" differs from the advertised id
+	// by ONE character and shares its space, so an implementation that ignored
+	// whitespace (or case) would call it known and print nothing. It must warn by
+	// name, and still write — which is also what
+	// TestConfigAddModelUnknownNameStillWarns pins for a separator-free name; that
+	// test is the same rule, unchanged.
+	t.Run("a name one character off still warns", func(t *testing.T) {
+		_, loaded := configSandbox(t)
+		ep := modelsEndpointServing(t, spaced)
+
+		result := runConfigOK(t, "add-model", "--url", ep.server.URL, "--model", "Qwen3.9 Flash Next", "--apply")
+		if !strings.Contains(result.combined(), `"Qwen3.9 Flash Next" was not in the 1 model(s)`) {
+			t.Errorf("the near-miss must be named in a warning — folding spaces or case would silence it:\n%s", result.combined())
+		}
+		if _, ok := entryFor(writtenConfig(t, loaded), "Qwen3.9 Flash Next"); !ok {
+			t.Errorf("the warning must not block the write")
+		}
+	})
+}
+
+// TestFilterModelCardsMatchesSpacedNeedle is the --filter half: the needle is a
+// lowercased substring of the ID, so now that spaced ids survive the sanitizer a
+// user typing the spaced phrase has to get the spaced card. Case-folding stays,
+// separator-folding must not: "flash next" is not "flash-next".
+func TestFilterModelCardsMatchesSpacedNeedle(t *testing.T) {
+	cards := []client.ModelCard{
+		{ID: "qwen3-8-flash-next", OwnedBy: "gufo"},
+		{ID: "Qwen3.8 Flash Next", OwnedBy: "gufo"},
+	}
+
+	for _, tc := range []struct {
+		needle string
+		want   string
+	}{
+		{"flash next", "Qwen3.8 Flash Next"}, // the spaced phrase finds the spaced id
+		{"FLASH NEXT", "Qwen3.8 Flash Next"}, // still case-insensitive on the id
+		{"flash-next", "qwen3-8-flash-next"}, // and still exact about the separators
+		{"QWEN3-8-FLASH-NEXT", "qwen3-8-flash-next"},
+	} {
+		kept := filterModelCards(cards, tc.needle)
+		if len(kept) != 1 || kept[0].ID != tc.want {
+			t.Errorf("filterModelCards(%q) = %+v, want exactly the one card %q", tc.needle, kept, tc.want)
+		}
+	}
+
+	// A needle both ids share keeps BOTH: --filter is a substring match, and
+	// nothing here may have become an exact-or-normalized comparison.
+	if kept := filterModelCards(cards, "qwen3"); len(kept) != 2 {
+		t.Errorf("a shared substring must keep both cards, got %+v", kept)
+	}
+	// owned_by is not searched, so a match cannot arrive from the publisher.
+	if kept := filterModelCards(cards, "gufo"); len(kept) != 0 {
+		t.Errorf("--filter must match the id only, got %+v", kept)
+	}
+}
+
+// TestConfigAddModelInteractivePickKeepsSpacedID is the picker's half of the fix:
+// promptForModel hands back cards[N-1].ID verbatim, and the entry must store the
+// spaced name it showed — not a stripped variant, and not the hyphenated sibling
+// that shares its letters. The run stays in the user layer and passes no --key,
+// so confirmProjectSecret never competes with the pick for the one stdin read.
+func TestConfigAddModelInteractivePickKeepsSpacedID(t *testing.T) {
+	_, loaded := configSandbox(t)
+	forceInteractiveTerminal(t, true)
+	setModelStdin(t, "2\n")
+	ep := modelsEndpointServing(t, "qwen3-8-flash-next", "Qwen3.8 Flash Next")
+
+	result := runConfigOK(t, "add-model", "--url", ep.server.URL, "--discover", "--apply")
+
+	if !strings.Contains(result.stdout, "pick a model [1-2]") {
+		t.Errorf("the picker must list the endpoint's two models and ask once:\n%s", result.stdout)
+	}
+	if strings.Contains(result.combined(), "was not in") {
+		t.Errorf("a picked id is by definition advertised; it must not warn:\n%s", result.combined())
+	}
+	cfg := writtenConfig(t, loaded)
+	if len(cfg.Models) != 1 || cfg.Models[0].Model != "Qwen3.8 Flash Next" {
+		t.Fatalf("pick 2 must store the 2nd advertised id verbatim: %+v", cfg.Models)
 	}
 }

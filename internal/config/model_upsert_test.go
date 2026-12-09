@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -530,5 +531,199 @@ func TestModelForRef(t *testing.T) {
 			t.Errorf("ModelForRef(%q) = %#v, %v but GetModelForAgent(%q) = %#v, %v",
 				ref, got, ok, role, routed, routedOK)
 		}
+	}
+}
+
+// TestUpsertModel_SpacedNameRoundTrip pins the config layer's half of the
+// endpoint-name fix. The client sanitizer used to DELETE WHITESPACE from every
+// discovered id, so gufo's "Qwen3.8 Flash Next" landed here as
+// "Qwen3.8FlashNext" and named a model no provider serves. The sanitizer is
+// fixed; this test exists because the config layer could have broken the same
+// promise on its own — ModelSetting.Model is an ordinary string with no
+// normalization anywhere (config.go:47), Reference() hands it back verbatim
+// (config.go:87-92), and the model-name pass of GetModelForAgent matches it
+// with plain == — so a spaced name is legal end to end and must never be
+// trimmed, folded, or stripped on the way through an upsert.
+func TestUpsertModel_SpacedNameRoundTrip(t *testing.T) {
+	const model = "Qwen3.8 Flash Next"
+	setting := ModelSetting{URL: "http://127.0.0.1:8080/v1", Key: "gufo-key", Model: model}
+
+	cfg := &Config{}
+	before := mustMarshalConfig(t, cfg)
+
+	staged, got := UpsertModel(cfg, setting)
+
+	if after := mustMarshalConfig(t, cfg); after != before {
+		t.Fatalf("input config mutated:\n before: %s\n after:  %s", before, after)
+	}
+	if len(staged.Models) != 1 {
+		t.Fatalf("len(Models) = %d, want exactly 1: %#v", len(staged.Models), staged.Models)
+	}
+	if got.ID != "" {
+		t.Errorf("new entry ID = %q, want empty: a free name needs no id, spaces and all", got.ID)
+	}
+	// Byte-for-byte: a single collapsed or dropped space is a different model
+	// to the provider, and every assertion below would still pass on a
+	// name that merely LOOKS the same once printed.
+	if got.Reference() != model {
+		t.Errorf("Reference() = %q (%d bytes), want %q (%d bytes)",
+			got.Reference(), len(got.Reference()), model, len(model))
+	}
+	if got.Model != model || got.URL != setting.URL || got.Key != setting.Key {
+		t.Errorf("new entry = %#v, want the caller's spaced model, url and key", got)
+	}
+	if resolved, ok := ModelForRef(staged, model); !ok || resolved != got {
+		t.Fatalf("ModelForRef(%q) = %#v, %v; want the entry just staged", model, resolved, ok)
+	}
+
+	// A re-add of the same endpoint updates in place (rule 1). This is the
+	// branch a whitespace-mangling bug would break loudest: with the stored
+	// model rewritten, sameEndpointEntry would miss it and every /model
+	// re-pick would append another entry for the same provider.
+	reloaded := staged.Clone()
+	guard := mustMarshalConfig(t, reloaded)
+
+	staged, again := UpsertModel(reloaded, setting)
+
+	if after := mustMarshalConfig(t, reloaded); after != guard {
+		t.Fatalf("input config mutated:\n before: %s\n after:  %s", guard, after)
+	}
+	if len(staged.Models) != 1 {
+		t.Fatalf("len(Models) = %d, want 1: a spaced name must match its own entry, not append a second: %#v",
+			len(staged.Models), staged.Models)
+	}
+	if staged.Models[0] != again || again.Reference() != model {
+		t.Fatalf("re-add landed on %#v at Models[0] = %#v; want the same spaced entry in place", again, staged.Models[0])
+	}
+
+	// Routing is the payoff, and it needs a real config rather than a
+	// resolver call: GetModelForAgent returns nil unless cfg, AgentModels AND
+	// Models are all non-nil (config.go:1270-1272), so the spaced reference is
+	// only useful once it survives into agent_models too.
+	staged.AgentModels = map[string]string{"orchestrator": model}
+	if routed, ok := staged.GetModelForAgent("orchestrator"); !ok || routed != again {
+		t.Fatalf(`GetModelForAgent("orchestrator") = %#v, %v; want the spaced entry`, routed, ok)
+	}
+}
+
+// TestUpsertModel_SpacedNameCollisionAllocatesSuffixedID runs the same
+// collision policy as TestUpsertModel_DifferentURLAllocatesSuffixedID onto a
+// spaced name, because that policy builds an ID out of the name itself:
+// freeModelID appends "-2" to the raw Reference(), so the id it allocates
+// CONTAINS A SPACE. That is unusual — ids elsewhere in config.json look like
+// slugs — but it is entirely legal JSON (a JSON string is any Unicode
+// sequence, spaces carry no structure) and fully resolvable, since
+// ModelForRef/GetModelForAgent compare ids with == like any other value. The
+// point of pinning the literal is that the allocator must NOT quietly
+// whitespace-mangle the id to make it look conventional: a "Qwen3.8FlashNext-2"
+// would be a reference the user cannot read off their provider's model list.
+func TestUpsertModel_SpacedNameCollisionAllocatesSuffixedID(t *testing.T) {
+	const model = "Qwen3.8 Flash Next"
+	const suffixed = "Qwen3.8 Flash Next-2"
+	const providerA = "http://127.0.0.1:8080/v1"
+	const providerB = "http://127.0.0.1:8081/v1"
+
+	cfg := &Config{Models: []ModelSetting{{URL: providerA, Key: "ka", Model: model}}}
+	before := mustMarshalConfig(t, cfg)
+
+	staged, got := UpsertModel(cfg, ModelSetting{URL: providerB, Key: "kb", Model: model})
+
+	if after := mustMarshalConfig(t, cfg); after != before {
+		t.Fatalf("input config mutated:\n before: %s\n after:  %s", before, after)
+	}
+	if got.ID != suffixed {
+		t.Fatalf("allocated id = %q, want %q (entry %#v)", got.ID, suffixed, got)
+	}
+	if got.Reference() != suffixed {
+		t.Fatalf("Reference() = %q, want the spaced id %q", got.Reference(), suffixed)
+	}
+	if len(staged.Models) != 2 {
+		t.Fatalf("len(Models) = %d, want 2: %#v", len(staged.Models), staged.Models)
+	}
+
+	// BOTH entries stay resolvable, by different doors: the newcomer by its
+	// suffixed id, the incumbent by its bare spaced name. This is the whole
+	// reason rule 2 exists — were the newcomer left with ID == "" both would
+	// answer "Qwen3.8 Flash Next" and agent_models would silently pick
+	// whichever entry came first.
+	for ref, wantURL := range map[string]string{model: providerA, suffixed: providerB} {
+		resolved, ok := ModelForRef(staged, ref)
+		if !ok || resolved.URL != wantURL {
+			t.Fatalf("ModelForRef(%q) = %#v, %v; want the entry on %s", ref, resolved, ok, wantURL)
+		}
+		if resolved.Reference() != ref {
+			t.Fatalf("ModelForRef(%q) returned the entry answering %q", ref, resolved.Reference())
+		}
+	}
+
+	// And through the agent door, where the two spellings route two roles to
+	// two different providers.
+	staged.AgentModels = map[string]string{"orchestrator": model, "coder": suffixed}
+	for role, wantURL := range map[string]string{"orchestrator": providerA, "coder": providerB} {
+		if routed, ok := staged.GetModelForAgent(role); !ok || routed.URL != wantURL {
+			t.Fatalf("GetModelForAgent(%q) = %#v, %v; want the entry on %s", role, routed, ok, wantURL)
+		}
+	}
+}
+
+// TestSaveConfig_KeepsSpacedModelValueByteIdentical is the half staging cannot
+// show: an upsert can preserve a spaced name in memory and the WRITER can
+// still lose it, and a spaced value is exactly what a sanitizer-with-a-bug or
+// a hand-rolled writer is tempted to trim. So this goes through the real path
+// — SaveConfig's MarshalIndent onto disk — and asserts against the FILE BYTES,
+// not against a decoded Config: decoding cannot tell "Qwen3.8 Flash Next" from
+// a value that was stripped and re-added, and only the raw text proves the
+// user's provider-reported name is what a second reader of config.json sees.
+// The strict models[] walk is asserted alongside it because that walk gates
+// LoadConfig (config.go:591): if it rejected a spaced VALUE, every config
+// carrying one would become Degraded and refuse to save at all.
+func TestSaveConfig_KeepsSpacedModelValueByteIdentical(t *testing.T) {
+	const model = "Qwen3.8 Flash Next"
+	setUserConfigEnv(t, t.TempDir())
+
+	staged, created := UpsertModel(&Config{}, ModelSetting{URL: "http://127.0.0.1:8080/v1", Key: "gufo-key", Model: model})
+	if created.Reference() != model {
+		t.Fatalf("staged %#v, want reference %q before the writer is even reached", created, model)
+	}
+
+	path := lateConfigPath(t)
+	rawFirst, first := savedRawConfig(t, staged)
+
+	// MarshalIndent renders "key": value, so the needle below is the exact
+	// byte sequence the file holds — an assertion on the value, not on a
+	// substring that would also match "Qwen3.8 Flash Next-2".
+	if want := `"model": "Qwen3.8 Flash Next"`; !strings.Contains(string(first), want) {
+		t.Fatalf("the saved file does not hold %s:\n%s", want, first)
+	}
+	if stripped := `"Qwen3.8FlashNext"`; strings.Contains(string(first), stripped) {
+		t.Fatalf("the writer produced the whitespace-stripped name %s:\n%s", stripped, first)
+	}
+
+	// The walk is key-only (models_entry_keys.go:186-197 validates key names
+	// and skips every value), so a spaced value is none of its business.
+	if err := ValidateModelsEntryKeysAt(path); err != nil {
+		t.Fatalf("ValidateModelsEntryKeysAt(%s) = %v; the strict models[] walk must not reject a spaced VALUE:\n%s",
+			path, err, first)
+	}
+	if _, err := parseForModelsWalk(t, path, string(first)); err != nil {
+		t.Fatalf("the typed decode plus walk rejected the saved spaced entry (%v):\n%s", err, first)
+	}
+
+	// Load -> save must be a fixed point for the spaced value: LoadConfig
+	// materialises defaults (enabled_tools and friends), so the surrounding
+	// document legitimately differs; models[] must not move by one byte.
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	if len(loaded.Models) != 1 || loaded.Models[0] != created {
+		t.Fatalf("loaded models[] = %#v, want exactly %#v", loaded.Models, created)
+	}
+	rawAfter, second := savedRawConfig(t, loaded)
+	if string(rawFirst["models"]) != string(rawAfter["models"]) {
+		t.Fatalf("a load->save cycle rewrote models[]:\n before: %s\n after:  %s", rawFirst["models"], rawAfter["models"])
+	}
+	if want := `"model": "Qwen3.8 Flash Next"`; !strings.Contains(string(second), want) {
+		t.Fatalf("the re-saved file lost %s:\n%s", want, second)
 	}
 }

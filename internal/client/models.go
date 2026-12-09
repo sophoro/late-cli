@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -39,7 +40,11 @@ const (
 
 	// maxModelIDRunes caps one advertised id. The string is remote, and it is
 	// both printed and written to config.json, so an arbitrary length is a
-	// layout hazard even after the alphabet filter below.
+	// layout hazard even after sanitizeModelID has dropped what a name can
+	// never mean. The cap is applied AFTER whitespace collapsing and counts the
+	// collapsed space as a rune, and it can never leave a trailing space: a
+	// pending separator is only written when at least one printable rune still
+	// fits after it (see sanitizeModelID).
 	maxModelIDRunes = 96
 )
 
@@ -48,8 +53,9 @@ const (
 // it deliberately carries no key material.
 type ModelCard struct {
 	// ID is the name to send in a completion request. It always comes out of
-	// sanitizeModelID: non-empty, no control characters, at most
-	// maxModelIDRunes runes.
+	// sanitizeModelID: non-empty, no control characters, single-spaced (runs of
+	// whitespace collapsed to one space, never leading or trailing), and at
+	// most maxModelIDRunes runes.
 	ID string `json:"id"`
 	// Object is the provider's resource label, normally "model".
 	Object string `json:"object"`
@@ -245,44 +251,86 @@ func ModelsURLs(baseURL string) []string {
 var ansiEscapeSeq = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\\\_]")
 
 // sanitizeModelID reduces a remote-supplied model id to something safe to
-// render in a terminal and to persist in config.json: ANSI escape sequences and
-// anything outside [A-Za-z0-9._:/+~-] is dropped (control characters,
-// whitespace, quotes and backslashes all fail that filter by construction), and
-// the result is capped at maxModelIDRunes runes. "" means "no usable id".
+// render in a terminal and to persist in config.json:
 //
-// The alphabet keeps '/' and ':' because real ids need them
-// ("openai/gpt-4o:latest"); it excludes anything a terminal or a JSON writer
-// could reinterpret.
+//   - ANSI escape sequences are dropped whole (ansiEscapeSeq);
+//   - control characters and format characters — bidi overrides, zero-width
+//     joiners, everything unicode.IsPrint excludes — are dropped;
+//   - the four escape-sensitive characters — double quote, single quote,
+//     backtick and backslash — are dropped, as the old alphabet did;
+//   - any RUN of whitespace (unicode.IsSpace) collapses to exactly ONE U+0020,
+//     and the ends are trimmed, so the result never starts, ends or doubles up
+//     on a space;
+//   - everything else — spaces included, plus parentheses, commas, '=', '@',
+//     CJK, accents — is preserved verbatim.
+//
+// "" means "no usable id"; the caller drops such an entry (see cards).
+//
+// Invariants, all true BY CONSTRUCTION rather than by a trailing TrimSpace: at
+// most maxModelIDRunes runes; never empty-but-whitespace; never a leading,
+// trailing or doubled space; never a control character; and idempotent —
+// sanitizeModelID(sanitizeModelID(x)) == sanitizeModelID(x).
+//
+// Exactness is the point: a real name like "Qwen3.8 Flash Next" survives
+// byte-for-byte, because that exact string is what has to go back on the wire
+// as the "model" field of every request to the endpoint that serves it. The
+// filter must never invent a name the endpoint does not advertise.
 func sanitizeModelID(id string) string {
 	id = ansiEscapeSeq.ReplaceAllString(id, "")
 
 	var b strings.Builder
 	b.Grow(len(id))
 	kept := 0
+	// pendingSpace marks a whitespace run seen so far. It is emitted lazily,
+	// only when a printable rune follows, which is what trims the ends: a
+	// leading run has nothing kept before it, and a trailing run is never
+	// flushed.
+	pendingSpace := false
 	for _, r := range id {
 		if kept == maxModelIDRunes {
 			break
 		}
+		if unicode.IsSpace(r) {
+			// Space-like runes are handled here and never written as
+			// themselves, so isModelIDRune refuses them too.
+			if kept > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
 		if !isModelIDRune(r) {
 			continue
 		}
+		// r is printable and kept < maxModelIDRunes, so r itself still fits:
+		// writing the separator now can never produce a trailing space, not
+		// even when the cap lands mid-name.
+		if pendingSpace && kept+1 < maxModelIDRunes {
+			b.WriteRune(' ')
+			kept++
+		}
+		pendingSpace = false
 		b.WriteRune(r)
 		kept++
 	}
 	return b.String()
 }
 
-// isModelIDRune reports whether r survives the sanitizeModelID filter.
+// isModelIDRune reports whether r survives the sanitizeModelID filter on its
+// own. Whitespace is NOT handled here: the caller collapses runs of it into
+// one space, so a rune that is space-like must not also be written as itself.
+// Everything printable survives — model names are the endpoint's to choose,
+// and gufo-style servers name models with spaces ("Qwen3.8 Flash Next"):
+// deleting them produced a name no provider recognizes, which the picker then
+// wrote straight into config.json. What is refused is what a name can never
+// MEAN: control characters, bidi/zero-width format characters (excluded by
+// unicode.IsPrint), and the quote/backslash set the old alphabet already
+// dropped.
 func isModelIDRune(r rune) bool {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		return true
-	}
 	switch r {
-	case '.', '_', ':', '/', '+', '~', '-':
-		return true
+	case '"', '\'', '`', '\\':
+		return false
 	}
-	return false
+	return unicode.IsPrint(r) && !unicode.IsSpace(r)
 }
 
 // errNoModelsAdvertised is reported when an endpoint answered successfully but

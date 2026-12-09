@@ -269,6 +269,42 @@ func TestListModels_LlamaCppMetaNCtx(t *testing.T) {
 	}
 }
 
+func TestListModels_KeepsSpacedIDsVerbatim(t *testing.T) {
+	// Wire-level gufo regression: a real endpoint advertises "Qwen3.8 Flash
+	// Next" (docs/plans/jev-gateway-local-scorer.md) and that EXACT string is
+	// what has to go back on the wire as the request "model" field. The old
+	// alphabet filter handed the picker "Qwen3.8FlashNext", which gufo
+	// rejects — and which the picker then persisted into config.json.
+	ms := newModelsServer(t, http.StatusOK, `{"object":"list","data":[`+
+		`{"id":"Qwen3.8 Flash Next","object":"model","owned_by":"gufo"},`+
+		`{"id":"qwen3-8-flash-next"}`+
+		`]}`)
+
+	c := NewClient(Config{BaseURL: ms.server.URL})
+	cards, err := c.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cards) != 2 {
+		t.Fatalf("got %d cards, want 2: %+v", len(cards), cards)
+	}
+	if cards[0].ID != "Qwen3.8 Flash Next" {
+		t.Errorf("cards[0].ID = %q, want %q verbatim (spaces included)", cards[0].ID, "Qwen3.8 Flash Next")
+	}
+	if cards[0].OwnedBy != "gufo" {
+		t.Errorf("cards[0].OwnedBy = %q, want %q", cards[0].OwnedBy, "gufo")
+	}
+	// The two ids must stay DISTINCT: they are different models on different
+	// servers, and a sanitizer that stripped spaces would render both as the
+	// same-looking name and break the picker's exact-equality dedupe.
+	if cards[1].ID != "qwen3-8-flash-next" {
+		t.Errorf("cards[1].ID = %q, want %q", cards[1].ID, "qwen3-8-flash-next")
+	}
+	if cards[0].ID == cards[1].ID {
+		t.Errorf("both entries collapsed to the same id %q", cards[0].ID)
+	}
+}
+
 // rewriteTransport sends a request built for another host to the httptest
 // server, so a test can keep cfg.BaseURL on openrouter.ai (which is what
 // applyHeaders keys on) without touching the network.
@@ -549,11 +585,13 @@ func TestSanitizeModelID(t *testing.T) {
 		want string
 	}{
 		{
-			// The whole escape goes, not just the ESC byte: filtering the
-			// alphabet alone would keep the "31m" parameters.
-			name: "newline and ANSI color stripped",
+			// The whole escape goes, not just the ESC byte: the "31m"
+			// parameters are dropped WITH the escape by ansiEscapeSeq.
+			// Filtering a character alphabet alone would keep them and glue
+			// a visible "31m" onto the id.
+			name: "newline becomes one space, the ANSI sequence vanishes whole",
 			in:   "gpt-4\n\033[31mX",
-			want: "gpt-4X",
+			want: "gpt-4 X",
 		},
 		{
 			name: "openrouter ids keep slash and colon",
@@ -567,11 +605,13 @@ func TestSanitizeModelID(t *testing.T) {
 			want: "",
 		},
 		{
-			// '-' is in the alphabet, so it survives next to the survivors:
-			// the filter never collapses separators.
-			name: "quotes, backslashes and spaces dropped",
+			// Only the escape-sensitive characters go. The comma and the
+			// space are kept: the filter refuses what a name can never
+			// MEAN, it does not restyle one, and "gpt-4, model" is exactly
+			// the string the endpoint would have to accept back.
+			name: "quotes and backslash dropped, the comma and the space kept",
 			in:   `gpt-"4"\, model`,
-			want: "gpt-4model",
+			want: "gpt-4, model",
 		},
 		{
 			name: "the full id alphabet survives",
@@ -579,17 +619,96 @@ func TestSanitizeModelID(t *testing.T) {
 			want: "Ai0._:/+~-z",
 		},
 		{
-			// ':' is in the alphabet, so a JSON-ish id keeps it: the filter is
-			// about what a terminal or config writer could reinterpret, not
-			// about looking like a name.
-			name: "shell metacharacters dropped",
+			// Deliberate policy: only what a name cannot mean is dropped.
+			// ';', '$', '{', '}' and ':' stay because the value is DATA,
+			// never a shell word — this was checked: the id goes into a
+			// JSON request body and into config.json, and nothing in the
+			// repo passes a model name through a shell (exec.Command is
+			// called with argv slices, see cmd/late/config_edit.go:136).
+			// The backticks DO go, along with the quotes and the backslash.
+			name: "only what a name cannot mean is dropped; metacharacters stay because the name is data, never a shell word",
 			in:   "model;rm -rf $HOME`x`{\"k\":1}",
-			want: "modelrm-rfHOMExk:1",
+			want: "model;rm -rf $HOMEx{k:1}",
 		},
 		{
-			name: "non-ASCII dropped, which leaves the hyphens behind",
+			// The old filter produced "rf--4" — a name no endpoint serves,
+			// which the picker then wrote into config.json. Non-ASCII model
+			// names are real (Qwen/GLM/DeepSeek variants ship CJK ids).
+			name: "non-ASCII names survive — endpoints advertise them",
 			in:   "réf-模型-4",
-			want: "rf--4",
+			want: "réf-模型-4",
+		},
+		{
+			// THE GUFO REGRESSION. This exact string is advertised by the
+			// endpoint and is echoed back as the "model" field of every
+			// request to it, so it must survive byte-for-byte: deleting the
+			// spaces invented a name no provider recognizes.
+			name: "a spaced advertised id survives byte-for-byte",
+			in:   "Qwen3.8 Flash Next",
+			want: "Qwen3.8 Flash Next",
+		},
+		{
+			name: "the ends are trimmed",
+			in:   "  padded model  ",
+			want: "padded model",
+		},
+		{
+			// Any run of whitespace becomes exactly one U+0020, whatever it
+			// was made of.
+			name: "a whitespace run collapses to one space",
+			in:   "tab\there\nnext",
+			want: "tab here next",
+		},
+		{
+			// NBSP is space-like (unicode.IsSpace), so it normalizes to a
+			// plain space instead of reaching the terminal as a mystery gap.
+			name: "NBSP normalizes to one ASCII space",
+			in:   "a\u00a0b",
+			want: "a b",
+		},
+		{
+			// A zero-width joiner is a FORMAT character, not a space: it is
+			// dropped, and it must not leave a space behind.
+			name: "zero-width joiner dropped, not spaced",
+			in:   "a\u200bb",
+			want: "ab",
+		},
+		{
+			// Bidi override (U+202E): dropped, or a right-to-left terminal
+			// would render the rest of the line reversed.
+			name: "bidi override dropped",
+			in:   "a\u202eb",
+			want: "ab",
+		},
+		{
+			// Whitespace-only means no usable id, and cards() drops the
+			// entry rather than rendering an unselectable picker row.
+			name: "whitespace-only is no id at all",
+			in:   "   ",
+			want: "",
+		},
+		{
+			name: "whitespace-only, mixed kinds",
+			in:   "\t\n ",
+			want: "",
+		},
+		{
+			name: "parentheses are part of the name",
+			in:   "Meta Llama 3.1 8B Instruct (abliterated)",
+			want: "Meta Llama 3.1 8B Instruct (abliterated)",
+		},
+		{name: "a CJK name with a space survives", in: "通义千问 Plus", want: "通义千问 Plus"},
+		{
+			// Nothing regressed for the old alphabet: everything it used to
+			// let through still passes.
+			name: "the old alphabet's survivors stay survivors",
+			in:   "gpt-4o:latest",
+			want: "gpt-4o:latest",
+		},
+		{
+			name: "openrouter namespaced ids keep slash and colon",
+			in:   "openai/gpt-4o",
+			want: "openai/gpt-4o",
 		},
 	}
 
@@ -613,11 +732,57 @@ func TestSanitizeModelID(t *testing.T) {
 	})
 
 	t.Run("the cap counts runes, not bytes", func(t *testing.T) {
-		// Multi-byte runes are dropped by the alphabet filter, so a cap that
-		// counted bytes would silently allow 96 bytes == fewer runes.
+		// 96 é is 192 bytes. The filter used to DELETE multi-byte runes, so
+		// this case only ever proved the alphabet; now that they survive it
+		// proves the cap is measured in runes — a byte cap would emit half a
+		// name (and could split a rune).
 		in := strings.Repeat("é", 200) + "abc"
-		if got := sanitizeModelID(in); got != "abc" {
-			t.Errorf("sanitizeModelID(%q) = %q, want %q", in, got, "abc")
+		want := strings.Repeat("é", maxModelIDRunes)
+		got := sanitizeModelID(in)
+		if got != want {
+			t.Errorf("sanitizeModelID(%q) = %q, want %q", in, got, want)
+		}
+		if len([]rune(got)) != maxModelIDRunes {
+			t.Errorf("capped id is %d runes, want %d", len([]rune(got)), maxModelIDRunes)
+		}
+	})
+
+	t.Run("the cap cannot leave a trailing space", func(t *testing.T) {
+		// Truncation now lands mid-name because names have spaces. A pending
+		// separator is only written when a printable rune still fits after it
+		// (kept+1 < maxModelIDRunes), so the id never ends on a space — not
+		// even when the cap falls right on one.
+		got := sanitizeModelID("a " + strings.Repeat("b", 120))
+		if len([]rune(got)) != maxModelIDRunes {
+			t.Errorf("len(runes) = %d, want %d for %q", len([]rune(got)), maxModelIDRunes, got)
+		}
+		if strings.HasSuffix(got, " ") {
+			t.Errorf("capped id %q ends with a space", got)
+		}
+	})
+
+	t.Run("the cap on the exact boundary cannot leave a trailing space", func(t *testing.T) {
+		// The boundary the kept+1 guard exists for: 95 kept runes + a space
+		// would be rune 96, i.e. a name whose last character is whitespace.
+		// The separator is skipped and "x" takes slot 96 instead.
+		got := sanitizeModelID(strings.Repeat("a", 95) + "  x")
+		if len([]rune(got)) != maxModelIDRunes {
+			t.Errorf("len(runes) = %d, want %d for %q", len([]rune(got)), maxModelIDRunes, got)
+		}
+		if strings.HasSuffix(got, " ") {
+			t.Errorf("capped id %q ends with a space", got)
+		}
+	})
+
+	t.Run("sanitizing twice changes nothing", func(t *testing.T) {
+		// The picker dedupes and agent_models / models[].model match on EXACT
+		// equality, so a non-idempotent filter would let one model show up as
+		// two candidates that no config lookup can tell apart.
+		for _, tc := range tests {
+			once := sanitizeModelID(tc.in)
+			if twice := sanitizeModelID(once); twice != once {
+				t.Errorf("sanitizeModelID(%q) = %q, but sanitizing again gives %q", tc.in, once, twice)
+			}
 		}
 	})
 }
