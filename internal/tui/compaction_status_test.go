@@ -262,3 +262,62 @@ func TestCompactionStatusMsgStoresFactsVerbatim(t *testing.T) {
 		t.Errorf("facts leaked across overwrite: %+v", after.Compaction)
 	}
 }
+
+// Byte sizes are not token counts, so they do not wear formatTokenCount's
+// formatting: binary units, one decimal, a trimmed ".0" on exact multiples, and no
+// thousands separators (a comma-grouped figure reads back as a token count).
+func TestHumanBytes(t *testing.T) {
+	cases := []struct {
+		in   int
+		want string
+	}{
+		{-5, "0 B"}, // a negative payload cannot exist; it must not print "-5 B"
+		{0, "0 B"},
+		{512, "512 B"},
+		{1023, "1023 B"},
+		{1024, "1 KB"},
+		{2048, "2 KB"},      // not "2.0 KB"
+		{12_345, "12.1 KB"}, // not "12,345 B" — no thousands separators
+		{1_048_576, "1 MB"},
+		{12_345_678, "11.8 MB"},
+	}
+	for _, tc := range cases {
+		if got := humanBytes(tc.in); got != tc.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// The bar says how many originals the store holds; `retained` is how big they
+// are — what `expand` can actually hand back. It is conditional on a real byte
+// total, because "retained 0 B" under a non-empty store is a contradiction, and
+// the record count alone is the honest figure when the size is unknown.
+func TestCompactionBarRetainedBytesOnlyWhenKnown(t *testing.T) {
+	m := newCompactionBarModel(t)
+	m.Width = 175
+
+	m.Compaction = CompactionFacts{
+		Mode:       config.CompactionModeEnabled,
+		StoreSize:  8,
+		StoreBytes: 2048,
+	}
+	withBytes := plainCompactionBar(m)
+	if !strings.Contains(withBytes, "store 8") {
+		t.Errorf("the record count must still render: %q", withBytes)
+	}
+	if !strings.Contains(withBytes, "retained 2 KB") {
+		t.Errorf("StoreBytes > 0 must render the retained size: %q", withBytes)
+	}
+
+	m.Compaction = CompactionFacts{
+		Mode:      config.CompactionModeEnabled,
+		StoreSize: 8,
+	}
+	without := plainCompactionBar(m)
+	if !strings.Contains(without, "store 8") {
+		t.Errorf("the record count must render without a byte total: %q", without)
+	}
+	if strings.Contains(without, "retained") {
+		t.Errorf("StoreBytes == 0 must render no retained clause: %q", without)
+	}
+}

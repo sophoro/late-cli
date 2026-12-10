@@ -154,6 +154,15 @@ type RunSummary struct {
 	FrozenPrefix int    `json:"frozen_prefix,omitempty"`
 	Evicted      int    `json:"evicted,omitempty"`
 	ArchiveID    string `json:"archive_id,omitempty"`
+	// Provenance of what the pass removed (see common.CompactionNotice): the
+	// token total alone cannot say how much was reasoning versus relocated
+	// write arguments, which is the difference between an undoable pass and a
+	// lossy one. Applied runs report real numbers; a shadow run reports the
+	// would-be numbers like every other field here.
+	ReasoningStripped int `json:"reasoning_stripped,omitempty"`
+	ReasoningBytes    int `json:"reasoning_bytes,omitempty"`
+	WriteArgsElided   int `json:"write_args_elided,omitempty"`
+	WriteArgsBytes    int `json:"write_args_bytes,omitempty"`
 }
 
 // ReplayReport summarizes what WOULD have been elided at a score threshold.

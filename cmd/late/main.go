@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -29,6 +30,8 @@ import (
 	"late/internal/mcp"
 	"late/internal/pathutil"
 	"late/internal/plugin"
+	"late/internal/projectmem"
+	"late/internal/recovery"
 	"late/internal/session"
 	"late/internal/tool"
 	"late/internal/tui"
@@ -130,6 +133,10 @@ func main() {
 	enableImagesReq := flag.Bool("enable-images", false, "Force-enable image attachments even if the backend does not advertise vision support.")
 	continueReq := flag.Bool("continue", false, "Resume the most recently updated session, regardless of which project directory it was started in.")
 	continueProjectReq := flag.Bool("continue-project", false, "Resume the most recently updated session for the current project (git repo root of the working directory, or the working directory outside a repo); mutually exclusive with -continue.")
+	// -recover is the recovery counterpart of -continue/-continue-project: it
+	// resumes from the crash journal instead of from a history file alone.
+	recoverReq := flag.Bool("recover", false, "Resume with crash recovery: pick a journaled session, synthesise a tool result for every tool call it committed but never answered, and restore its todo list. The journal itself is never modified. See 'late recover'.")
+	projectMemoryReq := flag.Bool("project-memory", true, "Enable project-level memory: inject .late/NOTES.md and recent learnings into the main and subagent prompts and register the project_memory tool. Disable with -project-memory=false; env LATE_PROJECT_MEMORY=off disables it too.")
 	showCWDReq := flag.Bool("show-cwd", true, "Show the git branch / working directory in the status bar.")
 	themeReq := flag.String("theme", "", "Plugin theme id ('plugin:name' or bare name); env: LATE_THEME.")
 	promptReq := flag.String("prompt", "", "Start the agent immediately with this prompt.")
@@ -277,11 +284,54 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Project memory is decided once here so every later site sees one answer
+	// instead of re-reading the environment. An empty root means "off", and every
+	// injection site skips itself on that test.
+	projectMemoryEnabled := *projectMemoryReq && projectmem.Enabled(os.Getenv("LATE_PROJECT_MEMORY"))
+	var pmRootForRun string
+	if r, ok := resolveProjectMemoryRoot(projectMemoryEnabled); ok {
+		pmRootForRun = r
+	}
+
 	var loadedHistoryPath string
+	// recoverSessionID is the journal we are recovering from; empty when
+	// resuming normally.
+	var recoverSessionID string
 	var resumedSessionTitle string
 	var loadedSessionMeta *session.SessionMeta
 
+	if flag.NArg() > 0 && flag.Arg(0) == "recover" {
+		os.Exit(handleRecoverCommand(flag.Args()[1:], os.Stdout, os.Stderr))
+	}
+	if flag.NArg() > 0 && flag.Arg(0) == "project" {
+		os.Exit(handleProjectCommand(flag.Args()[1:], os.Stdout, os.Stderr))
+	}
+
 	switch {
+	case *recoverReq:
+		// -recover beats -continue: the journal knows more about a crashed run
+		// than "most recently updated" does.
+		entries, err := recovery.List()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "recover: %v\n", err)
+			os.Exit(1)
+		}
+		if len(entries) == 0 {
+			fmt.Fprintln(os.Stderr, "recover: no crash journals found; run 'late recover list' to inspect, or plain 'late -continue' to resume normally.")
+			os.Exit(1)
+		}
+		chosen := entries[0]
+		if len(entries) > 1 {
+			fmt.Fprintf(os.Stderr, "recover: using the most recent journal %s (%d older; 'late recover list' shows them all)\n", chosen.SessionID, len(entries)-1)
+		}
+		if hp, ok := recovery.HistoryPathFor(chosen.SessionID); ok {
+			loadedHistoryPath = hp
+			recoverSessionID = chosen.SessionID
+		} else {
+			// A journal written before history_path existed, or one whose start
+			// record was lost: fall back to the normal picker rather than guess.
+			fmt.Fprintln(os.Stderr, "recover: that journal does not record its history file; resuming from the latest session history instead.")
+		}
 	case *continueReq:
 		// --continue: resume the most recently updated session overall,
 		// regardless of the project directory it was started in.
@@ -345,6 +395,15 @@ func main() {
 	// start.
 	if flag.NArg() > 0 && flag.Arg(0) == "config" {
 		os.Exit(handleConfigCommand(flag.Args()[1:], os.Stdout, os.Stderr))
+	}
+
+	// `late expand` reads the compaction archive directly, so — exactly like
+	// `late config` above — it dispatches BEFORE LoadConfig: LoadConfig
+	// CREATES a default config.json when one is missing, and a command that
+	// only wants its archived bytes must never materialise one (nor require
+	// a backend, a key, or a session).
+	if flag.NArg() > 0 && flag.Arg(0) == "expand" {
+		os.Exit(handleExpandCommand(flag.Args()[1:], os.Stdout, os.Stderr))
 	}
 
 	// Load App configuration. A load error means the run proceeds with
@@ -428,6 +487,14 @@ func main() {
 	if *gemmaThinkingReq {
 		systemPrompt = "<|think|>" + systemPrompt
 	}
+	if pmRootForRun != "" {
+		// Appended, never spliced into the built-in body, so -system-prompt and
+		// -system-prompt-file replace the built-in prompt without silently
+		// disabling project memory.
+		if block := projectmem.RenderBlock(pmRootForRun, projectmem.NotesBudget); block != "" {
+			systemPrompt += "\n\n" + block
+		}
+	}
 
 	if !*enableBashReq {
 		systemPrompt = common.ReplacePlaceholders(systemPrompt,
@@ -478,6 +545,31 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load history %s (%v); starting with an empty history (the previous bytes were backed up alongside it if they could be read)\n", historyPath, err)
 		history = []client.ChatMessage{}
 		historyRecoveredEmpty = true
+	}
+	// recoveredTodos carries the journaled todo snapshot from the history-loading
+	// phase to the registry phase: the journal is read before the tool registry
+	// exists (main.go builds it after RegisterTools), so the snapshot has to
+	// outlive the block that produced it. Nil unless -recover found a todos record.
+	var recoveredTodos []recovery.TodoState
+	if recoverSessionID != "" {
+		// A run died with tool calls committed to history but no results for
+		// them, and backends reject such a history (HTTP 400) — which is exactly
+		// why a crashed session cannot be resumed with plain -continue.
+		// Synthesise the missing results from the journal so it is sendable.
+		if records, rerr := recovery.Read(recoverSessionID); rerr != nil {
+			fmt.Fprintf(os.Stderr, "recover: could not read journal %s (%v); continuing unrepaired\n", recoverSessionID, rerr)
+		} else {
+			report := recovery.Analyze(records)
+			var repairedN int
+			history, repairedN = recovery.Repair(history, report)
+			fmt.Fprintf(os.Stderr, "recover: session %s: synthesised %d tool result(s); %d turn(s) had been committed\n", recoverSessionID, repairedN, report.TurnsCommitted)
+			// The todo list lives only in the registry's shared slice, so
+			// restoring it has to wait for the registry; keep the snapshot.
+			recoveredTodos = report.Todos
+			if repairedN > 0 || len(report.Todos) > 0 {
+				history = append(history, client.ChatMessage{Role: "user", Content: client.TextContent(recoverySummary(report, repairedN))})
+			}
+		}
 	}
 	// Initialize MCP client
 	mcpClient := mcp.NewClient()
@@ -734,8 +826,35 @@ func main() {
 	} else {
 		sess.SetSubagentMetadata(0, &saveSubagentHistories)
 	}
+	// The crash journal is what makes a dead run recoverable: with no sink every
+	// executor hook is a no-op, so this install IS the feature. A journal failure
+	// costs recoverability and nothing else, so it warns and never aborts a run.
+	recoveryCheckpoint := recovery.NewCheckpointer(mustOpenRecoveryJournal(effectiveSessionID))
+	sess.SetRecoverySink(recoveryCheckpoint)
+	recoveryCheckpoint.RunStarted(effectiveSessionID, cwd, historyPath, len(history))
+	// A journal must also say how the run ENDED, otherwise every session looks
+	// crashed and 'late recover list' cries wolf. exitCode makes the last exit
+	// path a return so these defers actually run: os.Exit elsewhere in main all
+	// happen before a journal exists (subcommand and diagnostic paths), so they
+	// have nothing to report.
+	exitCode := 0
+	defer func() { os.Exit(exitCode) }()
+	// Registered BEFORE finishRecoveryRun so that, with defers running LIFO, this
+	// one runs AFTER it: the journal's final seq is only knowable once the
+	// terminal record has been appended. Reordering these two lines would write a
+	// seq that is one record short and make every status read look like a crash.
+	defer saveProjectMemoryState(pmRootForRun, effectiveSessionID, recoveryCheckpoint)
+	defer finishRecoveryRun(recoveryCheckpoint, sess, &exitCode)
+	stopSignalWatch := watchTermination(recoveryCheckpoint, &exitCode)
+	defer stopSignalWatch()
 	executor.RegisterTools(sess.Registry, mainTools, "Orchestrator")
 	executor.RegisterExternalTools(sess.Registry, enabledExternalTools)
+	if pmRootForRun != "" {
+		sess.Registry.Register(tool.ProjectMemoryTool{Root: pmRootForRun})
+	}
+	if recoverSessionID != "" {
+		restoreRecoveredTodos(sess.Registry, recoveredTodos)
+	}
 
 	// Register MCP tools into the session registry.
 	// MCP tool names are now namespaced as "{server}__{tool}" (sanitized —
@@ -1270,6 +1389,8 @@ func main() {
 	})
 
 	rootAgent := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess, nil, 0)
+	// "" here is the documented OFF switch for the subagent prompt injection.
+	agent.SetProjectMemoryRoot(pmRootForRun)
 
 	model := tui.NewModel(rootAgent, renderer, appConfig)
 	model.SetActiveThemeStyles(themeBytes)
@@ -1553,6 +1674,16 @@ func main() {
 		// startup race is closed by construction, not by synchronization.
 		model.CompactionApplies = compactionMode == appconfig.CompactionModeEnabled
 	}
+
+	// The TUI's expand view reads the SAME *compaction.Store handle the expand
+	// tool was registered against above, so hit/expand counters stay on one
+	// handle: a second OpenStore here would render a listing whose counters
+	// disagree with the tool's, and would let the two copies overwrite each
+	// other on persist. Placement is after the block above because that block
+	// is where compactionStore becomes FINAL (the real store, or the shadow-mode
+	// fallback NewStore()); a nil handle is fine and is exactly what the TUI
+	// renders as an honest empty listing, not as an error.
+	model.ExpandStore = compactionStore
 
 	// Seed the footer facts from values that are FINAL at this point — above
 	// all compactionMode (including any enabled->shadow fallback), the store
@@ -1911,7 +2042,25 @@ func main() {
 	}
 
 	if *enableSubagentsReq {
-		runner := func(ctx context.Context, goal string, ctxFiles []string, agentType string) (string, error) {
+		runner := func(ctx context.Context, goal string, ctxFiles []string, agentType string) (result string, runErr error) {
+			var childID string
+			// recovery: pairs with the subagent_started record written in
+			// internal/agent/agent.go, matched by child ID. Deferred so the durable
+			// record survives every exit path, including a panicking child, which
+			// currently leaves no trace at all. childID stays empty when construction
+			// failed — that run never emitted a start, and a Finish with an empty ID
+			// would fabricate an orphan.
+			defer func() {
+				if rec := recover(); rec != nil {
+					if childID != "" {
+						sess.RecoverySink().SubagentFinished(childID, agentType, "", fmt.Errorf("panic: %v", rec))
+					}
+					panic(rec) // re-panic unwrapped: preserve existing behaviour exactly
+				}
+				if childID != "" {
+					sess.RecoverySink().SubagentFinished(childID, agentType, result, runErr)
+				}
+			}()
 			var currentSubagentClient *client.Client
 			if appConfig != nil {
 				if setting, ok := appConfig.GetModelForAgent(agentType); ok {
@@ -1943,6 +2092,10 @@ func main() {
 			if err != nil {
 				return "", err
 			}
+			// The child ID is minted inside NewSubagentOrchestrator and is only
+			// learnable afterwards, so the deferred recovery record can only be
+			// attributed from here on.
+			childID = child.ID()
 			child.SetMiddlewares(buildMiddlewares(pluginManager, p, child.Registry()))
 
 			// Retrieval read side (Step 17): children get the same per-turn
@@ -1995,7 +2148,10 @@ func main() {
 
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Unspecified error: %v", err)
-		os.Exit(1)
+		// Returned, not os.Exit'd, so the recovery defers above record the
+		// outcome; an error exit is not a clean finish, so the journal says so.
+		exitCode = 1
+		return
 	}
 }
 
@@ -2390,7 +2546,9 @@ func toExecutorCompactionReport(r session.CompactionReport) executor.CompactionR
 // lie the chip exists to prevent. StoreSize is read from the live store
 // instead of accumulated: the store is the truth about what is retrievable —
 // content-addressed puts collapse duplicates, and its records outlive /new,
-// which resets history but not the store. FrozenPrefix only ever moves on an
+// which resets history but not the store. `StoreBytes` is read alongside
+// `StoreSize` for the same reason — it describes what is retrievable now, not
+// what a run spent. FrozenPrefix only ever moves on an
 // applied run (a shadow walk advances no high-water mark), so it is
 // overwritten, not added.
 func recordCompactionRun(report session.CompactionReport, err error, store *compaction.Store, updateFrozenPrefix bool, push func(mut func(*tui.CompactionFacts))) {
@@ -2404,6 +2562,7 @@ func recordCompactionRun(report session.CompactionReport, err error, store *comp
 			f.SegmentsElided += report.SegmentsElided
 			if store != nil {
 				f.StoreSize = store.Len()
+				f.StoreBytes = store.Bytes()
 			}
 			if updateFrozenPrefix {
 				f.FrozenPrefix = report.FrozenPrefix
@@ -2480,6 +2639,7 @@ func seedCompactionFacts(mode, resolvedBackendName string, threshold float64, st
 	}
 	if store != nil {
 		f.StoreSize = store.Len()
+		f.StoreBytes = store.Bytes()
 	}
 	applyPipelineStatus(&f, pipeline.Status(), threshold)
 	return f
@@ -2726,18 +2886,22 @@ func runSessionHistoryCompaction(ctx context.Context, sess *session.Session, sco
 			}
 		}
 		run := compaction.RunSummary{
-			Shadow:       p.shadow,
-			Scanned:      report.MessagesScanned,
-			Scored:       report.MessagesScored,
-			Elided:       report.SegmentsElided,
-			TokensBefore: report.TokensBefore,
-			TokensAfter:  report.TokensAfter,
-			TokensSaved:  report.TokensSaved,
-			Trigger:      trigger,
-			DurationMS:   time.Since(started).Milliseconds(),
-			FrozenPrefix: sess.CompactionHighWater(),
-			Evicted:      evictedCount,
-			ArchiveID:    archiveID,
+			Shadow:            p.shadow,
+			Scanned:           report.MessagesScanned,
+			Scored:            report.MessagesScored,
+			Elided:            report.SegmentsElided,
+			TokensBefore:      report.TokensBefore,
+			TokensAfter:       report.TokensAfter,
+			TokensSaved:       report.TokensSaved,
+			Trigger:           trigger,
+			DurationMS:        time.Since(started).Milliseconds(),
+			FrozenPrefix:      sess.CompactionHighWater(),
+			Evicted:           evictedCount,
+			ArchiveID:         archiveID,
+			ReasoningStripped: report.ReasoningStripped,
+			ReasoningBytes:    report.ReasoningBytes,
+			WriteArgsElided:   report.WriteArgsElided,
+			WriteArgsBytes:    report.WriteArgsBytes,
 		}
 		if err != nil {
 			run.Err = err.Error()
@@ -3671,4 +3835,191 @@ func finalBootstrapStatus(summary string, warn bool, configLoadWarning string, l
 		RefreshView: true,
 		NextToast:   nextToast,
 	}
+}
+
+// resolveProjectMemoryRoot decides where this run's shared project memory
+// lives. ok=false means the feature is off, so every call site skips its
+// injection rather than half-enabling it. When on, projectmem.Root walks up
+// from the working directory and falls back to that directory itself, so
+// there is no "on but nowhere to write" state.
+func resolveProjectMemoryRoot(enabled bool) (string, bool) {
+	if !enabled {
+		return "", false
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", false
+	}
+	return projectmem.Root(cwd), true
+}
+
+// mustOpenRecoveryJournal opens the crash journal for a session, returning
+// nil on failure: NewCheckpointer(nil) yields a nil checkpointer whose every
+// method is a no-op, which is precisely the degradation a journal problem
+// should cause — recoverability, and nothing else.
+func mustOpenRecoveryJournal(sessionID string) *recovery.Journal {
+	j, err := recovery.Open(sessionID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: crash journal unavailable (%v); this run cannot be recovered\n", err)
+		return nil
+	}
+	return j
+}
+
+// recoverySummary renders the run-level picture a repaired session is still
+// missing. Each synthesised tool result already says "interrupted by a crash"
+// at the point of loss; this adds what else matters: which tool was running
+// and what the todo list was. Phrased as fact rather than instruction,
+// because a partially-applied edit is not safe to replay blindly.
+func recoverySummary(report recovery.Report, repaired int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[recovery] The previous run of this session ended abnormally and was repaired before resuming: %d committed tool call(s) had no result and are marked interrupted. ", repaired)
+	if report.LastToolName != "" {
+		fmt.Fprintf(&b, "Last tool: %s. ", report.LastToolName)
+	}
+	if report.InterruptReason != "" {
+		fmt.Fprintf(&b, "Interrupted: %s. ", report.InterruptReason)
+	}
+	b.WriteString("Side effects of interrupted tools may or may not have happened, so re-verify instead of replaying them.")
+	if len(report.Todos) > 0 {
+		b.WriteString(" Todo list as last journalled:\n")
+		for _, t := range report.Todos {
+			box := "[ ]"
+			if t.Done {
+				box = "[x]"
+			}
+			fmt.Fprintf(&b, "  %s %s\n", box, t.Text)
+		}
+	}
+	return b.String()
+}
+
+// restoreRecoveredTodos puts the journaled todo snapshot back into the live todo
+// list, which is the promise -recover makes in its own flag text and in
+// `late recover`'s help. It runs after executor.RegisterTools because the list
+// lives in the shared slice that the todo tools close over, and that slice does
+// not exist until the registry is built — restoring earlier would have nowhere
+// to write.
+//
+// The lookup targets "create_todos" rather than "list_todos" on purpose:
+// create_todos owns the write side (LoadTodos), and both list_todos and the TUI
+// progress panel read the very same *[]Todo, so one write makes the restored
+// plan visible everywhere at once. The tool is registered as a value whose
+// receivers are values over shared pointers, so the copy Get returns still
+// writes through to the shared slice.
+func restoreRecoveredTodos(reg *tool.Registry, todos []recovery.TodoState) {
+	// A run without -recover, or one whose journal had no todo snapshot, has
+	// nothing to restore; say nothing rather than claim a restore of zero items.
+	if reg == nil || len(todos) == 0 {
+		return
+	}
+	// Get reports a missing tool as a nil Tool rather than a false bool, so the
+	// lookup and the presence test are one step here.
+	t := reg.Get("create_todos")
+	if t == nil {
+		// The todo tools can be switched off via the enabled-tools map, and the
+		// journal does not know that. Losing the restore is survivable; losing
+		// the fact that it was lost is not — hence one loud line. One line,
+		// because multi-line warnings read as errors in a piped session.
+		fmt.Fprintln(os.Stderr, "recover: todo list not restored: the create_todos tool is not registered")
+		return
+	}
+	create, ok := t.(tool.CreateTodosTool)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "recover: todo list not restored: create_todos is a %T, not the todo tool this run expects\n", t)
+		return
+	}
+	items := make([]tool.Todo, len(todos))
+	for i, td := range todos {
+		items[i] = tool.Todo{Text: td.Text, Done: td.Done}
+	}
+	create.LoadTodos(items)
+	fmt.Fprintf(os.Stderr, "recover: restored %d todo(s) into the live todo list ('list_todos', TUI panel)\n", len(items))
+}
+
+// saveProjectMemoryState records, in the project's own .late/state.json, which
+// session wrote last and how far the crash journal had advanced by the time
+// this run finished. It is what makes `late project status` able to answer
+// "did anything here die?" without re-reading every journal in the data dir.
+//
+// The seq is only meaningful once the journal's TERMINAL record exists
+// (run_finished / interrupted / crashed), which is why the caller registers this
+// as a defer that runs after finishRecoveryRun rather than calling it inline.
+//
+// InjectedLearnings is deliberately left at zero: nothing in this run counts how
+// many learnings it injected, and inventing a number by re-reading the file
+// would report "what is on disk now" as if it were "what went into the prompt".
+// A field that is quietly wrong is worse than one that is visibly unset.
+func saveProjectMemoryState(root, sessionID string, cp *recovery.Checkpointer) {
+	// Project memory off (no resolved root) or an anonymous session: there is no
+	// sidecar to update and no harm in not writing one.
+	if root == "" || sessionID == "" {
+		return
+	}
+	// Read-modify-write so a state.json written by another project tool (or an
+	// older run with a different schema) keeps the fields this run does not own.
+	prev, err := projectmem.LoadState(root)
+	if err != nil {
+		prev = projectmem.State{}
+	}
+	st := projectmem.State{
+		SchemaVersion:  prev.SchemaVersion,
+		ProjectRoot:    prev.ProjectRoot,
+		LastSessionID:  sessionID,
+		LastJournalSeq: cp.LastSeq(),
+		UpdatedAt:      time.Now().UTC(),
+	}
+	if err := projectmem.SaveState(root, st); err != nil {
+		// Project memory must never change what the agent does next, and a run
+		// that cannot write a sidecar has still completed its real work: warn,
+		// one line, and carry on.
+		fmt.Fprintf(os.Stderr, "warning: could not update project memory state: %v\n", err)
+	}
+}
+
+// finishRecoveryRun closes the crash journal with the run's outcome. It runs
+// as main's last act. A panicking run is recorded and then re-panicked:
+// journalling must never swallow a crash or change what the user sees, and
+// the deferred os.Exit registered before this one does not run for a panic
+// anyway (Go prints the trace and dies), which is exactly right.
+func finishRecoveryRun(cp *recovery.Checkpointer, sess *session.Session, exitCode *int) {
+	if v := recover(); v != nil {
+		cp.Crashed(v)
+		panic(v)
+	}
+	if *exitCode == 0 {
+		cp.RunFinished(len(sess.HistorySnapshot()))
+		return
+	}
+	cp.Interrupted(fmt.Sprintf("exited with status %d", *exitCode))
+}
+
+// watchTermination records an inbound SIGINT/SIGTERM in the journal before
+// the process dies, so a Ctrl-C mid-tool-call is distinguishable from a hard
+// kill and from a clean quit. It re-raises the same signal after journalling
+// so the process still dies exactly as the signal kills it; the channel is
+// buffered so a signal arriving during the append cannot be lost, and the
+// goroutine handles exactly one signal and then stops. The re-raise and the
+// signal list are build-tagged (raise_unix.go / raise_other.go) so this file
+// stays free of syscall.
+func watchTermination(cp *recovery.Checkpointer, exitCode *int) func() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, terminationSignals...)
+	go func() {
+		sig, ok := <-ch
+		if !ok {
+			return
+		}
+		cp.Interrupted("signal: " + sig.String())
+		*exitCode = 130
+		signal.Stop(ch)
+		// Re-raise with the default disposition so the exit is the signal's
+		// own, and so nothing about the terminal's state changes.
+		if !raiseSignal(sig) {
+			// No portable re-raise: exit with the conventional 128+signum
+			// status so the shell still sees an interrupt.
+			os.Exit(*exitCode)
+		}
+	}()
+	return func() { signal.Stop(ch); close(ch) }
 }

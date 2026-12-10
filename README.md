@@ -77,6 +77,74 @@ This repository forks upstream [`mlhher/late-cli`](https://github.com/mlhher/lat
 👉 **Start here:** Follow the step-by-step [**JEV Compaction Quick Start**](./docs/jev-compaction.md#part-1-quick-start) to wire a backend, collect shadow scores, switch to `enabled` mode, and calibrate empirical thresholds (or read the full theory and implementation guide in [docs/jev-compaction.md](./docs/jev-compaction.md)).
 
 
+## Getting Elided Output Back (`expand`)
+
+Compaction never throws away what it elides: the run is archived and the transcript keeps one pointer in its place. That pointer line is the human-readable record of what was taken, and the complete clause set a producer may emit is:
+
+```
+[[elided id=r:1a2b3c4d lines=12-40 tokens=310 "first 120 chars of the run"]]
+```
+
+The quoted text at the end is the preview — the first ~120 characters of the run that was removed, escaped so it stays inside the line — and the example above is the older shape, the one transcripts written before `bytes=`/`kind=`/`for=` existed still carry.
+
+* `id=` the archive key every retrieval surface takes; `lines=` where the run sat in the transcript and `tokens=` what it cost.
+* Emitted when known: `bytes=` (exact archived size), `kind=` (what the content was — `text` | `json` | `log` | `stacktrace` | `table` | `code` | `diff`), and `for=` (what the run was an output of, e.g. `test_output`).
+* One writer emits the clauses in a fixed order — `id`, `lines`, `bytes`, `kind`, `for`, `tokens`, then the quoted preview — and `id=`, `tokens=` and the preview are never missing; `lines=`/`bytes=`/`kind=`/`for=` appear only when the eliding path knew them.
+* Pointers written before `bytes=`/`kind=`/`for=` existed carry only `id`/`lines`/`tokens` and the preview, which is why the example above looks sparser than a fresh one — the reader treats the older shape as normal, not as damage.
+
+Three surfaces read the archive back:
+
+* **The `expand` tool (model-facing):** retrieves an archived original by `id`. Each call also appends one `expand` outcome line to the shadow log, so a retrieval that kept failing becomes visible in the audit instead of staying silent.
+* **`/expand` in the TUI:** with no argument it opens a full-screen, read-only listing of the archive — id, size, kind, purpose, stored/purged state, hit/expand counters and a one-line preview; `enter` or `e` writes the archived original to a file, `esc` or `q` returns to the chat. `/expand <id>` restores immediately without opening the listing. With no archive the listing says so rather than showing you an empty header, and a run whose original has since been purged is still listed and labelled `purged` — its `kind`/`for`/`bytes` come from the pointer line, so the transcript keeps saying what was lost.
+* **`late expand` on the CLI:**
+
+```text
+late expand [-list] [-search <q>] [-explain <id>] [-limit N] [-file] [-out <dir>] [<id>]
+```
+
+  * `late expand <id>` restores one archived original. Small ones (≤ 64 KiB) go to stdout byte-exact **with nothing else on stdout**, so `late expand <id> > out.txt` is a faithful restore; the human digest goes to stderr. Larger ones — or any `-file` — are written to a file (`0600`, under `<data dir>/expanded`, or `-out <dir>`) and the path is printed.
+  * `-list` prints the archive **newest first**; `-limit N` chooses how many rows (default 50, ceiling 500) and is applied after ordering, so `-limit` always means "the N newest".
+  * `-search <q>` is a lexical filter over id/summary/purpose/tool/kind. A plain CLI run has no scoring backend, so results come back in lexical order and it says so (`no compaction pipeline — lexical order`); do not read ranking into it.
+  * `-explain <id>` prints the one-line digest only, no body.
+  * Exit codes: `0` on success or when nothing is archived yet (a fresh install legitimately has no archive), `1` for an unknown id or an unreadable store, `2` for bad arguments.
+
+`late expand` dispatches before config loading because it never needs a backend, a key or a session — and must not create a default `config.json` on a machine that has none.
+
+## Surviving a Dead Run (Crash Journals & Project Memory)
+
+Two independent mechanisms keep a killed run from becoming a dead end: a **crash journal** that records what a run actually did, and **project memory** that carries what a project learned across runs.
+
+### Crash Journals (`late recover`, `late -recover`)
+
+Every interactive run appends to a journal at `~/.local/share/late/recovery/<session id>.journal.jsonl`: turn commits, tool results, subagent outcomes, and one terminal record (`run_finished`, `interrupted`, or `crashed`). The journal outlives the session it describes — deleting a session does not delete its journal — and `late recover` never edits a history file or needs an API key.
+
+```text
+late recover                      # one row per journal, newest first (the default)
+late recover list --project       # only journals whose run last ran in THIS repo
+late recover show <session id>    # what the journal can prove about one run
+late recover show <session id> --json
+late recover clear <session id>   # delete that journal
+late recover prune                # delete journals older than the retention window (30 days)
+```
+
+A run killed mid-turn left tool calls committed with no matching results, which most backends reject outright. `late -recover` picks a journaled session, synthesises a result for every unanswered tool call, and restores the todo list the journal recorded — so the resumed run does not re-plan work it had already finished.
+
+`--project` matches the **git repository root** a journal last ran in, so a run started in a subdirectory still counts as this project's. A journal whose records carry no working directory is listed and marked `(not attributable)` instead of being filtered out: a journal you cannot attribute is still evidence, and hiding it would conceal exactly the run you came looking for.
+
+### Project Memory (`<repo>/.late/`, `-project-memory`)
+
+```text
+<repo>/.late/NOTES.md          curated, human-readable notes (injected verbatim, capped per agent)
+<repo>/.late/learnings.jsonl   append-only log of one-line learnings, timestamped, source-tagged
+<repo>/.late/state.json        which session wrote last, and the journal sequence it reached
+```
+
+Notes and the most recent learnings (10 entries within a 2 KiB tail, oldest dropped first) are injected into the orchestrator prompt — and into every subagent prompt at half the notes budget, because a subagent does not need your entire project history to edit one file. The block is introduced to the model as *project knowledge curated by previous runs*. The `project_memory` tool writes to the same two files and has exactly two actions: `note` (append a section to `NOTES.md`) and `learn` (append one dated one-line entry); re-recording identical learning text is skipped. Subagents do not get the tool — they report back to the orchestrator, which owns the write.
+
+Project identity is the **git repository root**, falling back to the working directory when you are not inside a repository, so a bare `git init` in a scratch directory is enough to keep its notes from landing in your home directory's memory. The directory is created `0700` and every file it holds is written `0600`.
+
+> **`.late/` is not gitignored, and that is deliberate.** In an ordinary repository the directory shows up as untracked and lands in your next commit, because project memory is meant to be shared memory: diffed and reviewed like any other source file. Which makes it a supply-chain decision — those bytes go into every prompt that run sends, and every clone inherits them, so review them the way you review a dependency. (Late's own repository is the exception: `.late/` is gitignored there, so dogfooding the CLI does not dirty its `git status`; reach for `git add -f` if you ever do want it committed.) Turn the feature off with `-project-memory=false` or `LATE_PROJECT_MEMORY=off`.
+
 ## The Architectural Bottleneck
 
 **The Problem:** Standard coding agents still let the primary agent directly absorb codebase scans, compiler errors, file reads, failed diffs, and retries into one growing trajectory. As that execution noise accumulates in the KV cache, model reasoning quality degrades severely. You blame the model, but it's an architectural failure.
@@ -125,6 +193,7 @@ The orchestrator’s context grows primarily from what actually matters: your in
 | **Sandboxing** | **Native rootless devcontainers (`late-podman`)** | No equivalent built-in workflow |
 | **Setup Required** | **None (Automatic `llama-server` on `:9931`)** | Requires provider/config setup |
 | **Telemetry** | **None** | Telemetry by default |
+| **Crash Recovery** | **Append-only journal per run, repairable after the fact (`late recover list --project`)** | A killed run leaves a transcript the next request rejects |
 
 <p align="center"><b>If Late makes your model feel smarter, <a href="https://github.com/mlhher/late-cli">give it a ⭐ on GitHub</a></b></p>
 

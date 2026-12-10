@@ -102,6 +102,30 @@ type Record struct {
 	// TaskID names the task a "task"-lifecycle record belongs to; Purge
 	// with that task id evicts it. Additive; empty = no task affinity.
 	TaskID string `json:"task_id,omitempty"`
+	// Bytes is the exact byte size of Text — what the pointer's bytes=
+	// clause carried, kept on the record so the archived size survives even
+	// when the pointer is stripped from a transcript. Additive: legacy lines
+	// have no key, and persistLocked back-fills an unset value from
+	// len(Text) on the marshal copy only, so a record written before this
+	// field existed re-emits exactly the bytes it had before.
+	Bytes int `json:"bytes,omitempty"`
+	// ContentKind is the SEGMENT classification of the archived text —
+	// a SegmentKind string ("text"|"json"|"log"|"stacktrace"|"table"|
+	// "code"|"diff"), the pointer's own kind= vocabulary. It is deliberately
+	// NOT the Kind field: Kind names the RECORD (elided_segment /
+	// tool_output / action), ContentKind names the content, so a
+	// tool_output and the elided runs cut from it can share a ContentKind
+	// while keeping different Kinds. It is not part of classifyRecord's
+	// record-kind vocabulary and never feeds scoring. Additive.
+	ContentKind string `json:"content_kind,omitempty"`
+	// Purpose is what the run was an output of, in the pointer's own
+	// vocabulary — the for= clause (PurposeFor's phrase, e.g.
+	// "test_output" or a stacktrace headline). Like ContentKind it is the
+	// content's label, not the record's, and unlike the pointer it is NOT
+	// suppressed when the profile quarantines the run: the record is
+	// server-side, only the model-facing pointer keeps classification out.
+	// Additive.
+	Purpose string `json:"purpose,omitempty"`
 }
 
 // Record lifetimes (the reference types.Lifecycle). "session" (the default)
@@ -527,6 +551,45 @@ func (s *Store) Len() int {
 	return len(s.records)
 }
 
+// Bytes reports how many bytes of original text the store still holds: the
+// sum of Record.Bytes over every live record, where a zero (legacy) value
+// counts len(Text) — the same fallback persistLocked uses on the way to disk,
+// so the number is the same whether or not the record was written before the
+// field existed. This is the live footprint the TUI quotes ("N KB of originals
+// still expandable"); it is the archived text only, not the JSONL file's size
+// (which also carries pointers, tombstones and re-appended counter lines).
+//
+// "Live" means reachable through s.order — the ordering Records(),
+// FindToolOutputByCallID and Purge walk — not merely present in s.records.
+// Every write keeps the two collections together, but the order is the
+// authority on what a caller can still expand: an id the index holds while the
+// order does not is a record no pointer can reach (a purge tombstone replayed
+// from a file-backed log is the case in point — the record line it names stays
+// in the append-only file, which is replay semantics, not a leak). Summing the
+// map would quote such a record's archived bytes as "still expandable";
+// iterating the order and looking each id up keeps Bytes() agreeing with
+// Purge() whatever the index holds.
+func (s *Store) Bytes() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, id := range s.order {
+		rec, ok := s.records[id]
+		if !ok {
+			continue // records and order move together; defensive only
+		}
+		if rec.Bytes != 0 {
+			total += rec.Bytes
+			continue
+		}
+		total += len(rec.Text)
+	}
+	return total
+}
+
 // Purge evicts records by lifecycle (the reference store.purge): "turn"
 // records created strictly before `turn`, and "task" records belonging to
 // `taskID` (an empty taskID leaves task records alone — a task that cannot
@@ -655,6 +718,16 @@ func (s *Store) upsertLocked(rec Record, lastWriterWins bool) (*Record, bool) {
 func (s *Store) persistLocked(rec Record) error {
 	if s.path == "" {
 		return nil
+	}
+	// Back-fill an unset Bytes from len(Text) on the MARSHAL COPY only: the
+	// in-memory record keeps its zero, which is what tells Bytes() to fall
+	// back to len(Text) (the same fallback a legacy record gets). A writer
+	// that supplied Bytes keeps its value verbatim, and a record whose Text
+	// is empty still has no bytes key at all — so an old line re-appended by
+	// Touch is exactly the bytes it was before this field existed, field
+	// order included (the new fields sit at the end of the struct).
+	if rec.Bytes == 0 {
+		rec.Bytes = len(rec.Text)
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {

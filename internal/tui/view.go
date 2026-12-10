@@ -897,6 +897,11 @@ func (m *Model) updateViewport() {
 		return
 	}
 
+	if m.Mode == ViewExpand {
+		m.renderExpandView()
+		return
+	}
+
 	if m.Mode == ViewCompactionEdit {
 		// The renderer is compaction_edit_view.go's, for the same reason
 		// renderConfigView is config_view.go's: a full-screen surface belongs

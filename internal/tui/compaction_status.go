@@ -28,11 +28,16 @@ type CompactionFacts struct {
 	TokensSaved    int // cumulative, applied runs only (shadow never adds)
 	SegmentsElided int // cumulative, applied runs only
 	StoreSize      int // retrievable originals
-	FrozenPrefix   int // messages frozen out of scoring scope
-	Tripwires      int // cumulative gate vetoes
-	Handoffs       int // cumulative subagent graceful context-budget handoffs
-	LastErr        string
-	LastRun        time.Time
+	// StoreBytes is the exact size of the originals behind those records — what
+	// `expand` can still hand back. Read from the live store, never
+	// accumulated: the store is the truth about retrievability (duplicate
+	// content-addressed puts collapse, records outlive /new).
+	StoreBytes   int
+	FrozenPrefix int // messages frozen out of scoring scope
+	Tripwires    int // cumulative gate vetoes
+	Handoffs     int // cumulative subagent graceful context-budget handoffs
+	LastErr      string
+	LastRun      time.Time
 
 	Decisions       int // shadow decisions appended since launch
 	ElidedDecisions int // of those, ones that would be elided at their recorded floor
@@ -150,11 +155,25 @@ func (m *Model) compactionBarView() string {
 			}
 			if f.StoreSize > 0 {
 				parts = append(parts, dim.Render("store ")+val.Render(fmt.Sprintf("%d", f.StoreSize)))
+				if f.StoreBytes > 0 {
+					parts = append(parts, dim.Render("retained ")+val.Render(humanBytes(f.StoreBytes)))
+				}
 			}
 			if f.Runs > 0 {
 				parts = append(parts, dim.Render("runs ")+val.Render(fmt.Sprintf("%d", f.Runs)))
 			}
 			candidates = append(candidates, barSeg{newInfoBarSegment(strings.Join(parts, dim.Render(" "))), 5})
+		}
+		// The /expand affordance, from a field the notice handler refreshed rather
+		// than from a scan or a store read — compactionBarView is a render path.
+		// Deliberately ONE candidate gated on the hint, never a fallback derived
+		// from the counters: the bar is already at its width budget (the drop loop
+		// sacrifices the right-hand threshold segment before any candidate, so a
+		// second always-on segment costs the user their threshold), and a pointer
+		// nobody can see is an affordance with no target. The hint text already
+		// names /expand, so no extra suffix is needed here.
+		if m.ExpandHint != "" {
+			candidates = append(candidates, barSeg{newInfoBarSegment(dim.Render(m.ExpandHint)), 2})
 		}
 		if f.FrozenPrefix > 0 {
 			candidates = append(candidates, barSeg{
@@ -244,4 +263,29 @@ func (m *Model) compactionBarView() string {
 		row += bg(appBgColor).Render(strings.Repeat(" ", w-rw))
 	}
 	return row
+}
+
+// humanBytes formats a BYTE count for the compaction bar ("512 B", "12.1 KB",
+// "11.8 MB").
+//
+// It is separate from m.formatTokenCount on purpose: that helper is pinned to
+// TOKEN counts — its tests, its suffixes, and every reader of the bar and the
+// transcript read its output as tokens the model was billed. A byte figure
+// wearing its formatting would be a lie about units, so sizes get plain binary
+// units with one decimal and NO thousands separators: a comma-grouped
+// "1,048 KB" would read straight back as a token count.
+func humanBytes(n int) string {
+	if n < 0 {
+		return "0 B" // no such thing as a negative payload; 0 is the honest floor
+	}
+	var num, unit string
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		num, unit = fmt.Sprintf("%.1f", float64(n)/1024), "KB"
+	default:
+		num, unit = fmt.Sprintf("%.1f", float64(n)/(1024*1024)), "MB"
+	}
+	return strings.TrimSuffix(num, ".0") + " " + unit
 }

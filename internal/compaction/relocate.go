@@ -37,13 +37,29 @@ const contentIDPrefix = "r"
 // ("r:<8hex>") and legacy counter ids ("elide-<n>") both fit it.
 const pointerIDCharset = `[A-Za-z0-9:_.-]+`
 
-// pointerPattern is the reference _POINTER_RE, byte for byte: one
-// [[elided …]] pointer with a mandatory id, an optional "lines=a-b" range,
-// a mandatory token count, and a double-quoted summary in which backslash
+// pointerPattern is the reference _POINTER_RE plus the self-description
+// clauses this port adds: one [[elided …]] pointer with a mandatory id, an
+// optional "lines=a-b" range, the optional bytes=/kind=/for= clauses, a
+// mandatory token count, and a double-quoted summary in which backslash
 // escapes are allowed. Used both to parse pointers and (plus the optional
 // trailing newline) to substitute them back during Reconstruct.
+//
+// Clause order is fixed: id, lines, bytes, kind, for, tokens, summary. Only
+// id, " tokens=" and the quoted tail are mandatory — exactly what was
+// mandatory before the new clauses existed, and deliberately so: a pointer
+// written by an older build of late must parse after this change, because
+// those lines are already committed to transcripts, shadow logs and JSONL
+// archives on disk. Making the new clauses optional and appending them in
+// one place (pointer_render.go) is what lets old and new pointers sit in the
+// same message and both be expanded. kind= is the closed SegmentKind
+// vocabulary ([A-Za-z] can never swallow a following clause), and for= is
+// restricted to characters no clause separator or the quoted tail could be
+// mistaken for — the sanitizer in pointer_render.go guarantees it.
 const pointerPattern = `\[\[elided id=(?P<id>` + pointerIDCharset + `)` +
 	`(?: lines=(?P<start>\d+)-(?P<end>\d+))?` +
+	`(?: bytes=(?P<bytes>\d+))?` +
+	`(?: kind=(?P<kind>[A-Za-z]+))?` +
+	`(?: for=(?P<purpose>[^\s"\]]+))?` +
 	` tokens=(?P<tokens>\d+)` +
 	` "(?P<summary>(?:[^"\\]|\\.)*)"\]\]`
 
@@ -69,9 +85,20 @@ func ContentID(text, salt, prefix string) string {
 // range of the elided run in the original output, or nil when unknown; the
 // id names the run's record in the Store (content ids "r:<8hex>", or legacy
 // counter ids "elide-<n>", both parse).
+//
+// Bytes, Kind and Purpose are this port's self-description clauses: how big
+// the removed text was, what kind of content it was (the shared SegmentKind
+// vocabulary — the same word the gate scores against, so a reader can tell a
+// withheld trace from a withheld log without the text in hand), and what it
+// was for. All three are optional in both directions: a pointer parsed from
+// an older transcript yields the zero values, and a Pointer with the zero
+// values renders byte-identically to a pointer from before they existed.
 type Pointer struct {
 	ID      string
 	Lines   *[2]int
+	Bytes   int
+	Kind    SegmentKind
+	Purpose string
 	Tokens  int
 	Summary string
 }
@@ -79,20 +106,47 @@ type Pointer struct {
 // FormatPointer renders one pointer line — the exact format ParsePointer
 // parses back. The summary is escaped (backslashes first, then quotes) so
 // the result is always a single line the regex can recover it from.
+//
+// Clause order is id, lines, bytes, kind, for, tokens, then the quoted
+// summary, and only id, tokens= and the summary are mandatory — exactly as
+// before the self-description clauses existed. That ordering is the whole
+// compatibility argument: a pointer written before bytes=/kind=/for= must
+// still parse after them (transcripts, shadow logs and JSONL archives already
+// on disk carry the old shape, and readers in other packages match it with
+// their own local regexes), and a Pointer whose optional fields are unset
+// renders byte-identically to a pointer from back then.
+//
+// Rendering lives in PointerLine so there is exactly one writer of the line:
+// this function carries the same fields, including the optional ones when a
+// caller set them.
 func FormatPointer(p Pointer) string {
-	lines := ""
-	if p.Lines != nil {
-		lines = fmt.Sprintf(" lines=%d-%d", p.Lines[0], p.Lines[1])
+	info := PointerInfo{
+		ID:          p.ID,
+		Bytes:       p.Bytes,
+		Kind:        p.Kind,
+		Purpose:     p.Purpose,
+		Tokens:      p.Tokens,
+		Description: p.Summary,
 	}
-	summary := strings.ReplaceAll(p.Summary, "\\", "\\\\")
-	summary = strings.ReplaceAll(summary, `"`, `\"`)
-	return fmt.Sprintf(`[[elided id=%s%s tokens=%d "%s"]]`, p.ID, lines, p.Tokens, summary)
+	if p.Lines != nil {
+		info.StartLine, info.EndLine = p.Lines[0], p.Lines[1]
+	}
+	return PointerLine(info)
 }
 
 // ParsePointer parses one pointer line — the inverse of FormatPointer,
 // ported from the reference parse_pointer. The second return is false when
 // line carries no pointer at all. Legacy "elide-<n>" ids parse too (the id
 // charset allows them), and a missing lines part yields a nil Lines.
+//
+// A pointer written before the bytes=/kind=/for= clauses existed parses
+// unchanged: those groups are optional, and an absent group leaves Bytes 0,
+// Kind "" and Purpose "" — the same zero values a caller must test before
+// rendering them, so "unknown" never prints as a misleading 0 or an empty
+// kind. Malformed numbers follow the reference's leniency and yield 0 rather
+// than failing the parse: a pointer the regex accepted is a pointer, and a
+// reader loses one clause rather than the whole stand-in (and, worse, the
+// expand id inside it).
 func ParsePointer(line string) (Pointer, bool) {
 	m := pointerRe.FindStringSubmatch(line)
 	if m == nil {
@@ -102,8 +156,11 @@ func ParsePointer(line string) (Pointer, bool) {
 	p := Pointer{
 		ID:      get("id"),
 		Summary: unescapeSummary(get("summary")),
+		Kind:    SegmentKind(get("kind")),
+		Purpose: get("purpose"),
 	}
 	p.Tokens, _ = strconv.Atoi(get("tokens"))
+	p.Bytes, _ = strconv.Atoi(get("bytes"))
 	if start, end := get("start"), get("end"); start != "" && end != "" {
 		a, _ := strconv.Atoi(start)
 		b, _ := strconv.Atoi(end)
@@ -219,6 +276,17 @@ type ElidedRun struct {
 	Segments int
 	// Summary is Summarise(Text, SummaryMaxChars) — the pointer's preview.
 	Summary string
+	// Bytes is len(Text) — the size of what was removed, measured here so
+	// no reader has to re-derive it from a store hit it may not have.
+	Bytes int
+	// Kind is RunKind of the run's segment kinds ("" when no segment
+	// carried one), and Purpose is PurposeFor(that kind, Text). Together
+	// with Bytes they are what a pointer says about content it no longer
+	// shows: how much, what type, what for. Carried on the run rather than
+	// computed per surface so tool-output and history compaction cannot
+	// classify the same run two different ways.
+	Kind    SegmentKind
+	Purpose string
 	// SegmentIDs lists the contributing segment ids in run order (the
 	// outcomes ledger's attribution).
 	SegmentIDs []string
@@ -232,7 +300,9 @@ type ElidedRun struct {
 // (ContentID of the run text): the tool-output path salts with the tool
 // name, the history walk salts with "" (per-surface content addressing).
 // The pointer's lines come from the run's first and last segment line span
-// in the original text.
+// in the original text, and it self-describes: the run's byte size, its
+// most specific segment kind, and what that kind was doing, so a pointer
+// alone tells a reader how much was taken and of what.
 func BuildElidedRun(run []Segment, salt string) ElidedRun {
 	var text strings.Builder
 	segIDs := make([]string, 0, len(run))
@@ -242,16 +312,23 @@ func BuildElidedRun(run []Segment, salt string) ElidedRun {
 	}
 	runText := text.String()
 	tokens := 0
-	for _, seg := range run {
+	kinds := make([]SegmentKind, len(run))
+	for i, seg := range run {
 		tokens += seg.Tokens
+		kinds[i] = seg.Kind
 	}
 	summary := Summarise(runText, SummaryMaxChars)
 	id := ContentID(runText, salt, contentIDPrefix)
-	pointer := FormatPointer(Pointer{
-		ID:      id,
-		Lines:   &[2]int{run[0].LineStart, run[len(run)-1].LineEnd},
-		Tokens:  tokens,
-		Summary: summary,
+	kind := RunKind(kinds)
+	pointer := PointerLine(PointerInfo{
+		ID:          id,
+		StartLine:   run[0].LineStart,
+		EndLine:     run[len(run)-1].LineEnd,
+		Bytes:       len(runText),
+		Kind:        kind,
+		Purpose:     PurposeFor(kind, runText),
+		Tokens:      tokens,
+		Description: summary,
 	})
 	return ElidedRun{
 		ID:         id,
@@ -259,6 +336,9 @@ func BuildElidedRun(run []Segment, salt string) ElidedRun {
 		Tokens:     tokens,
 		Segments:   len(run),
 		Summary:    summary,
+		Bytes:      len(runText),
+		Kind:       kind,
+		Purpose:    PurposeFor(kind, runText),
 		SegmentIDs: segIDs,
 		Pointer:    pointer,
 	}
@@ -547,16 +627,28 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 		}
 		agg := Aggregate(profs, weights)
 		fullOutputID = ContentID(output, toolName, "o")
+		// The whole-output companion describes the WHOLE output, so its
+		// content classification is computed from the whole text — a
+		// fragment's kind ("diff" for one patch segment inside a mostly-log
+		// output) would mislabel the archive. The trio is the record-side
+		// twin of the pointer's bytes=/kind=/for= clauses and, unlike a
+		// pointer, it is kept even for a quarantined run: the store is
+		// server-side text the model never sees, so labelling it leaks
+		// nothing back to the agent that wrote the pointer.
+		outKind := classifyKind(output)
 		store.PutRecord(Record{
-			ID:        fullOutputID,
-			Text:      output,
-			Kind:      RecordKindToolOutput,
-			Origin:    Origin{Source: source, Ref: common.ToolCallIDFromContext(ctx)},
-			Tokens:    common.EstimateTokenCount(output),
-			Summary:   Summarise(output, SummaryMaxChars),
-			Profile:   &agg,
-			Names:     ExtractNames(output, DefaultNameLimit),
-			Lifecycle: agg.Lifetime,
+			ID:          fullOutputID,
+			Text:        output,
+			Kind:        RecordKindToolOutput,
+			Origin:      Origin{Source: source, Ref: common.ToolCallIDFromContext(ctx)},
+			Tokens:      common.EstimateTokenCount(output),
+			Summary:     Summarise(output, SummaryMaxChars),
+			Profile:     &agg,
+			Names:       ExtractNames(output, DefaultNameLimit),
+			Lifecycle:   agg.Lifetime,
+			Bytes:       len(output),
+			ContentKind: string(outKind),
+			Purpose:     PurposeFor(outKind, output),
 		})
 	}
 
@@ -603,12 +695,29 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 				summary = fmt.Sprintf("%s, %s: %s", agg.Role, agg.Type, er.Summary)
 			}
 		}
-		pointer := FormatPointer(Pointer{
-			ID:      er.ID,
-			Lines:   &[2]int{run[0].LineStart, run[len(run)-1].LineEnd},
-			Tokens:  er.Tokens,
-			Summary: summary,
-		})
+		// The pointer is built here rather than taken from er.Pointer
+		// because this surface's summary is not the run's raw preview:
+		// with profiling it carries the "<role>, <type>: " prefix. The
+		// self-description clauses come from the run (same bytes, same
+		// classification either way) — except on a quarantine, where kind=
+		// and for= are withheld along with the text: naming a withheld run
+		// as, say, "stacktrace / test_failure" would feed the agent a
+		// classification derived from payload it was never shown, and
+		// attacker-controlled content gets to pick its own label that way.
+		// Byte size is harmless and stays.
+		runPointer := PointerInfo{
+			ID:          er.ID,
+			StartLine:   run[0].LineStart,
+			EndLine:     run[len(run)-1].LineEnd,
+			Bytes:       er.Bytes,
+			Tokens:      er.Tokens,
+			Description: summary,
+		}
+		if !runQuarantined {
+			runPointer.Kind = er.Kind
+			runPointer.Purpose = er.Purpose
+		}
+		pointer := PointerLine(runPointer)
 		if !runQuarantined && (scores.Profiles != nil || p.minGateTokens() > 0) && common.EstimateTokenCount(pointer) >= er.Tokens {
 			// No savings: keep the original bytes whenever profiling or a
 			// positive MinGateTokens floor is active.
@@ -617,6 +726,12 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 			runQuarantined = false
 			return
 		}
+		// The record keeps the run's own classification even on a
+		// quarantine, where the pointer withholds kind=/for=: the store is
+		// server-side (recall and the TUI read it, the model never does), so
+		// labelling archived text leaks nothing back to the agent, and a
+		// fragment whose kind is hidden from the model is exactly the record
+		// a later recall needs to find.
 		if err := store.PutRecordChecked(Record{
 			ID:           er.ID,
 			Text:         er.Text,
@@ -629,6 +744,9 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 			Names:        names,
 			FullOutputID: fullOutputID,
 			Lifecycle:    aggLifetime(runAgg),
+			Bytes:        len(er.Text),
+			ContentKind:  string(er.Kind),
+			Purpose:      er.Purpose,
 		}); err != nil {
 			// Store persistence failed: keep original bytes verbatim so a
 			// dangling pointer can never enter tool output.

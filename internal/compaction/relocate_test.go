@@ -138,7 +138,12 @@ func TestPipeline_EnableRelocationThresholdBoundary(t *testing.T) {
 	if strings.Contains(got.CompactText, filler) || strings.Contains(got.CompactText, strings.Repeat("2", 40)) {
 		t.Errorf("CompactText leaked the elided segment's original:\n%s", got.CompactText)
 	}
-	pointerRe := regexp.MustCompile(`^\[\[elided id=r:[0-9a-f]{8} lines=3-4 tokens=[0-9]+ ".+"\]\]$`)
+	// The pinned reference shape, extended with the optional self-
+	// description clauses that may sit between the line range and the
+	// token count. Still anchored, and id / lines / tokens / the quoted
+	// summary remain mandatory: an old pointer and an enriched one both
+	// match, a malformed one does not.
+	pointerRe := regexp.MustCompile(`^\[\[elided id=r:[0-9a-f]{8} lines=3-4(?: bytes=\d+)?(?: kind=[A-Za-z]+)?(?: for=[^\s"\]]+)? tokens=[0-9]+ ".+"\]\]$`)
 	pointerLine := "<missing>"
 	pointerIdx := -1
 	for i, line := range strings.Split(got.CompactText, "\n") {

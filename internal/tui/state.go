@@ -4,6 +4,7 @@ import (
 	"context"
 	"late/internal/client"
 	"late/internal/common"
+	"late/internal/compaction"
 	"late/internal/config"
 	"late/internal/configenv"
 	"late/internal/git"
@@ -62,6 +63,17 @@ const (
 	// Appended after ViewConfig for the same reason as that one: this iota's
 	// values are positional and existing ones must not move.
 	ViewCompactionEdit
+	// ViewExpand is the read-only /expand report: what compaction archived
+	// this session, and how to get any of it back. It is a report in the
+	// /config sense, not an editor in the /compaction sense — restoring an
+	// original WRITES a file and never mutates the store — so it owns its
+	// whole key set like the other full-screen reports do. A key that leaked
+	// out of here could submit a prompt or answer a pending tool approval
+	// while the user was paging rows.
+	//
+	// Appended last for the same reason as the two above: this iota's values
+	// are positional and existing ones must not move.
+	ViewExpand
 )
 
 // Fixed layout heights
@@ -95,6 +107,7 @@ var AvailableCommands = []CommandDef{
 	{Name: "/compaction", Description: "Edit JEV compaction settings and apply them live"},
 	{Name: "/compose", Description: "Compose a message with an editor"},
 	{Name: "/config", Description: "Show which config file is in force"},
+	{Name: "/expand", Description: "List archived compaction output and restore it"},
 	{Name: "/help", Description: "Show help and shortcuts"},
 	{Name: "/infobar", Description: "Toggle the info bar"},
 	{Name: "/jev-compact-context", Description: "Compact the conversation context with Jev"},
@@ -374,6 +387,31 @@ type Model struct {
 	// for the 413 payload-recovery gate. The two cannot drift — main.go
 	// derives both from the same resolved-mode local.
 	Compaction CompactionFacts
+
+	// /expand report state (see expand.go). These are written ONLY by the
+	// keypress handlers in expand.go, so the render path reads them without
+	// touching the store — the repo law that View/updateViewport do no file IO
+	// and no store reads. Listing the archive at render time would run a disk
+	// walk on every repaint.
+	//
+	// ExpandStore is the SAME *compaction.Store handle the expand tool reads,
+	// wired once from cmd/late/main.go; sharing it is what keeps the view and
+	// the tool agreeing about what is still recoverable. nil is a NORMAL
+	// configuration — compaction off, or the store failed to open at start —
+	// not an error, and every entry point here must tolerate it.
+	ExpandStore       *compaction.Store
+	ExpandPointerRefs []string // pointer LINES, not ids (see openExpandView)
+	ExpandEntries     []ExpandEntry
+	ExpandSelected    int
+	ExpandStatus      string
+
+	// ExpandHint is the one-line "N archived runs · /expand to list them"
+	// affordance the compaction bar shows. It is refreshed from the transcript
+	// text when a compaction notice lands (the CompactionNoticeMsg handler in
+	// update.go), NOT computed on the render path: compactionBarView reads this
+	// field and never scans history, per this package's rule that View does no
+	// IO and no history scans.
+	ExpandHint string
 
 	// Info bar (toggled via /infobar, persisted as config show-info-bar).
 	// A view-level setting, not per-agent. PermissionMode is the resolved

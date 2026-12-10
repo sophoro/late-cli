@@ -14,8 +14,8 @@ func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 	t.Helper()
 	fs := flag.NewFlagSet("help-test", flag.ContinueOnError)
 	bools := []string{
-		"help", "version", "continue", "continue-project", "show-cwd", "inject-cwd", "gemma-thinking",
-		"suppress-thinking-words", "save-subagent-histories", "enable-sqz",
+		"help", "version", "continue", "continue-project", "recover", "show-cwd", "inject-cwd", "gemma-thinking",
+		"suppress-thinking-words", "save-subagent-histories", "enable-sqz", "project-memory",
 		"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues",
 		"enable-images",
 		"use-tools", "enable-bash", "enable-subagents", "check-compaction",
@@ -62,6 +62,68 @@ func countRenderedFlagLines(out, name string) int {
 		}
 	}
 	return n
+}
+
+// renderedFlagIndex returns the byte offset of the line that renders flag
+// `name` within out, or -1 when no line does. It matches the flag-name token
+// the way countRenderedFlagLines does, so offsets taken from one block can be
+// compared to each other to assert render ORDER inside that block.
+func renderedFlagIndex(out, name string) int {
+	offset := 0
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(line, "  -"); ok {
+			tok := rest
+			if i := strings.IndexAny(tok, " \t"); i >= 0 {
+				tok = tok[:i]
+			}
+			if tok == name {
+				return offset
+			}
+		}
+		offset += len(line) + 1
+	}
+	return -1
+}
+
+// groupBlock returns the slice of out that belongs to the flag group `heading`:
+// everything after that heading line up to the next group heading (in
+// flagGroups order) or the "Other:" fallback, whichever comes first. Assertions
+// made against a block cannot be satisfied by a flag that rendered in a
+// different group — which is exactly what a group-placement regression looks
+// like.
+func groupBlock(t *testing.T, out, heading string) string {
+	t.Helper()
+	start := strings.Index(out, heading+":")
+	if start < 0 {
+		t.Fatalf("missing heading %q in output:\n%s", heading, out)
+	}
+	start += len(heading) + 1
+	end := len(out)
+	markers := []string{"Other:"}
+	for _, g := range flagGroups {
+		markers = append(markers, g.heading+":")
+	}
+	for _, marker := range markers {
+		if i := strings.Index(out[start:], marker); i >= 0 && start+i < end {
+			end = start + i
+		}
+	}
+	return out[start:end]
+}
+
+// commandSummaryColumn returns the column at which the description starts on
+// the Commands-block line that begins with cmd, and whether such a line
+// exists. Local to this file so the help assertions do not depend on another
+// subcommand's test helper.
+func commandSummaryColumn(output, cmd string) (int, bool) {
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.HasPrefix(line, "  "+cmd) {
+			continue
+		}
+		rest := line[len(cmd)+2:]
+		return len(line) - len(strings.TrimLeft(rest, " ")), true
+	}
+	return 0, false
 }
 
 func TestWriteGroupedFlagsCoversAllGroupedFlagsOnce(t *testing.T) {
@@ -190,6 +252,7 @@ func TestWriteHelpSections(t *testing.T) {
 		"session list [-v]", "session load <id>", "session delete <id>",
 		"plugin list | ls", "plugin install | i", "plugin remove | rm | uninstall",
 		"plugin update [<name>]", "worktree create <path> [branch]", "worktree active",
+		"  late recover", "  late project",
 		"ask-for-user-approval",
 	} {
 		if !strings.Contains(out, want) {
@@ -215,5 +278,167 @@ func TestWriteHelp_ShowsPermissionModeNote(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("writeHelp output missing %q", want)
 		}
+	}
+}
+
+// TestWriteHelp_PlacesRecoveryFlagsInTheirGroups guards the group placement of
+// the two flags added with the crash-recovery surface: -recover is a resume
+// mode, so it renders in "Session & startup" immediately after
+// -continue-project; -project-memory is a capability switch, so it renders in
+// "Tools" after -enable-sqz. A flag registered but absent from the group table
+// still renders, under "Other:", so the whole render must carry no "Other:"
+// section — that section is the symptom this test catches.
+func TestWriteHelp_PlacesRecoveryFlagsInTheirGroups(t *testing.T) {
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+
+	if strings.Contains(out, "Other:") {
+		t.Errorf("every flag in the mirror must render inside its group; unexpected Other section:\n%s", out)
+	}
+
+	session := groupBlock(t, out, "Session & startup")
+	tools := groupBlock(t, out, "Tools")
+
+	for _, tc := range []struct {
+		heading string
+		block   string
+		name    string
+		after   string
+	}{
+		{"Session & startup", session, "recover", "continue-project"},
+		{"Tools", tools, "project-memory", "enable-sqz"},
+	} {
+		if n := countRenderedFlagLines(out, tc.name); n != 1 {
+			t.Errorf("flag -%s rendered %d times, want exactly 1", tc.name, n)
+		}
+		idx := renderedFlagIndex(tc.block, tc.name)
+		if idx < 0 {
+			t.Fatalf("flag -%s must render inside the %q block, got:\n%s", tc.name, tc.heading, tc.block)
+		}
+		prev := renderedFlagIndex(tc.block, tc.after)
+		if prev < 0 || prev > idx {
+			t.Errorf("flag -%s must render after -%s in the %q block (got %d, -%s at %d):\n%s",
+				tc.name, tc.after, tc.heading, idx, tc.after, prev, tc.block)
+		}
+	}
+}
+
+// TestWriteHelp_ShowsRecoveryNote guards the "Session & startup" note, the one
+// place -h explains why -recover is not just another -continue. The note opens
+// with the word "Crash recovery:" and then says -recover resumes from the crash
+// journal, not only the history file: it synthesises a tool result for every
+// tool call the dead run committed but never answered (backends reject such a
+// history with HTTP 400, which is what makes -continue unusable after a crash),
+// restores the todo list, and tells the model what was lost — while
+// `late recover` is the read-only side, never editing. The wanted phrases are
+// single-line so a re-wrap of the note cannot break them. Two layout
+// invariants are asserted too: writeGroupedFlags prefixes only the first line,
+// so continuation lines must stay pre-indented; and the first line must not
+// begin with "-", because that shape identifies a flag line in help output and
+// a dash-initial note is counted as a rendered flag duplicating the name it
+// starts with.
+func TestWriteHelp_ShowsRecoveryNote(t *testing.T) {
+	note := ""
+	for _, g := range flagGroups {
+		if g.heading == "Session & startup" {
+			note = g.note
+		}
+	}
+	if note == "" {
+		t.Fatal(`"Session & startup" has no note in flagGroups`)
+	}
+	// Invariant: the note's first line must not begin with a dash.
+	// writeGroupedFlags renders the note with a two-space prefix, so a
+	// dash-initial first line takes the exact shape of a flag line and
+	// countRenderedFlagLines would count it as the flag it names.
+	if first, _, _ := strings.Cut(note, "\n"); strings.HasPrefix(first, "-") {
+		t.Errorf(`the note's first line must not begin with "-": %q`, first)
+	}
+	for i, line := range strings.Split(note, "\n") {
+		if i == 0 {
+			continue
+		}
+		if !strings.HasPrefix(line, "  ") {
+			t.Errorf("note continuation line %d is not pre-indented and would render at the left margin: %q", i, line)
+		}
+	}
+
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+	if !strings.Contains(out, "  "+note) {
+		t.Errorf("the Session & startup note must render verbatim after that group's flags:\n%s", out)
+	}
+	session := groupBlock(t, out, "Session & startup")
+	for _, want := range []string{
+		"Crash recovery:", "crash journal", "history file",
+		"synthesises a tool result", "HTTP", "-continue is unusable",
+		"todo list", "what was lost", "late recover", "read-only",
+		"never edits",
+	} {
+		if !strings.Contains(session, want) {
+			t.Errorf("Session & startup note must mention %q, got:\n%s", want, session)
+		}
+	}
+}
+
+// TestWriteHelp_ListsRecoverAndProjectCommands guards the two Commands rows
+// added for the crash-recovery and project-memory subcommands. The block is
+// hardcoded text, so substring assertions are the right tool: each row must
+// exist exactly once, must follow the existing families in the block's order,
+// must not use tabs, and must start its description in the same column as every
+// other row so the list does not skew.
+func TestWriteHelp_ListsRecoverAndProjectCommands(t *testing.T) {
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+
+	start := strings.Index(out, "Commands:")
+	end := strings.Index(out, "Retrieving elided output:")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate the Commands block in:\n%s", out)
+	}
+	block := out[start:end]
+
+	for _, want := range []string{
+		"Inspect the crash journals",
+		"Inspect this project's shared .late/ memory",
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("Commands block missing %q:\n%s", want, block)
+		}
+	}
+
+	column, ok := commandSummaryColumn(block, "config where [--json]")
+	if !ok {
+		t.Fatalf("Commands block lost its `config where` anchor:\n%s", block)
+	}
+	lastFamily := strings.Index(block, "  config help ")
+	for _, row := range []string{"late recover", "late project"} {
+		idx := strings.Index(block, "  "+row)
+		if idx < 0 {
+			t.Fatalf("Commands block missing row %q:\n%s", row, block)
+		}
+		if n := strings.Count(block, "  "+row); n != 1 {
+			t.Errorf("row %q appears %d times in the Commands block, want exactly 1:\n%s", row, n, block)
+		}
+		if lastFamily < 0 || idx <= lastFamily {
+			t.Errorf("row %q must come after the existing families (`config help` at %d, row at %d):\n%s",
+				row, lastFamily, idx, block)
+		}
+		if strings.Contains(strings.Split(block[idx:], "\n")[0], "\t") {
+			t.Errorf("row %q must be spaced with spaces, not tabs:\n%s", row, block)
+		}
+		got, ok := commandSummaryColumn(block, row)
+		if !ok {
+			t.Fatalf("row %q has no description column:\n%s", row, block)
+		}
+		if got != column {
+			t.Errorf("row %q starts its description at column %d, want %d like every other row:\n%s", row, got, column, block)
+		}
+	}
+	if recoverIdx, projectIdx := strings.Index(block, "  late recover"), strings.Index(block, "  late project"); recoverIdx > projectIdx {
+		t.Errorf("`late recover` must be listed before `late project`:\n%s", block)
 	}
 }

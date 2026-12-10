@@ -2,6 +2,7 @@
 bin/
 build/
 /late
+/late.exe
 *.test
 *.out
 *.prof
@@ -28,6 +29,8 @@ pr_review_report.md
 .audit/
 *.local.json
 .devcontainer/*.local.json
+# end-to-end test sandbox (runs with a temporary HOME)
+.tmp-e2e/
 
 # OS
 .DS_Store

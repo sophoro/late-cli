@@ -875,6 +875,11 @@ func insertNoticesInOrder(entries []transcriptEntry, notices []compactionNoticeV
 // window ⇒ no percentage, no archive id ⇒ no `expand id=`, no archived turns ⇒
 // no archived clause. A line that invented either would be worse than a shorter
 // one — the reader acts on it.
+//
+// The clauses on offer are: the mechanism, the token delta, the window
+// percentage, the archived-turns + `expand id=` clause, the reasoning-stripped
+// clause, and the write-args-archived clause — the last two naming what the pass
+// actually removed rather than only what it recovered.
 func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
 	switch n.Kind {
 	case common.CompactionNoticeShadow:
@@ -920,6 +925,24 @@ func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
 			archived = fmt.Sprintf(" + %d turns archived", n.EvictedTurns)
 		}
 	}
+	// Provenance clauses, each conditional on the producer reporting it: a
+	// pass that stripped no reasoning says nothing about reasoning. Appended
+	// to the elide line only — reasoning stripping and write-argument
+	// relocation are elide-pass mechanisms, so the emergency and oversized
+	// lines keep their existing wording.
+	provenance := ""
+	if n.ReasoningBytes > 0 {
+		provenance += fmt.Sprintf(" · %s tok reasoning stripped", m.formatTokenCount(n.ReasoningBytes))
+		if n.ReasoningStripped > 0 {
+			provenance += fmt.Sprintf(" (%d turns)", n.ReasoningStripped)
+		}
+	}
+	if n.WriteArgsElided > 0 {
+		provenance += fmt.Sprintf(" · %d write args archived", n.WriteArgsElided)
+		if n.WriteArgsBytes > 0 {
+			provenance += fmt.Sprintf(" (%s)", humanBytes(n.WriteArgsBytes))
+		}
+	}
 	switch n.Kind {
 	case common.CompactionNoticeTruncate:
 		if n.ArchiveID != "" {
@@ -935,8 +958,8 @@ func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
 		return fmt.Sprintf("%s context compacted · emergency eviction · %d turns archived %s",
 			compactionGlyphPass, n.EvictedTurns, recovered)
 	default: // CompactionNoticeElide — the lossless mechanism.
-		return fmt.Sprintf("%s context compacted · lossless elision · %d segments → store (expand to restore)%s %s",
-			compactionGlyphPass, n.SegmentsElided, archived, recovered)
+		return fmt.Sprintf("%s context compacted · lossless elision · %d segments → store (expand to restore)%s%s %s",
+			compactionGlyphPass, n.SegmentsElided, archived, provenance, recovered)
 	}
 }
 

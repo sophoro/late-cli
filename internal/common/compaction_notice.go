@@ -75,6 +75,18 @@ type CompactionNotice struct {
 	// eviction into it — includes archived turns. EvictedTurns is the part of
 	// that total which is archived turns (see session.CompactionReport).
 	SegmentsElided, MessagesCompacted, EvictedTurns int
+	// Provenance of what this pass removed, per mechanism. TokensSaved answers
+	// "how much came back" but not "how much of it was prior reasoning" — the
+	// difference between a strip the reader might want to re-read and one they
+	// plainly do not. ReasoningStripped/ReasoningBytes count the prior-turn
+	// assistant reasoning this pass cleared (count + exact bytes of the text
+	// removed); WriteArgsElided/WriteArgsBytes count the historical write_file /
+	// target_edit argument payloads relocated to the store instead of dropped.
+	// These are BYTES REMOVED, not bytes retained: a figure no feature owns can
+	// never leak into them, and StoreSize/ArchiveID stay the authority on what
+	// is still recoverable.
+	ReasoningStripped, ReasoningBytes int
+	WriteArgsElided, WriteArgsBytes   int
 	// ArchiveID is the store id of archived material: the `expand id=` a human
 	// or the model uses to get the text back.
 	ArchiveID string

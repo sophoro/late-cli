@@ -237,6 +237,7 @@ func TestCtrlC_EveryNonChatModeArmsAndSecondPressQuits(t *testing.T) {
 			m.CompactionDraft = newCompactionDraft()
 			m.CEditBusy = true
 		}},
+		{"ViewExpand", func(m *Model) { m.Mode = ViewExpand }},
 	}
 
 	for _, tt := range tests {

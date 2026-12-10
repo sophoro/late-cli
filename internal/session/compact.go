@@ -432,6 +432,24 @@ type CompactionReport struct {
 	MessagesCompacted int
 	// SegmentsElided is the number of segments relocated into the store.
 	SegmentsElided int
+	// The two history-side features — the prior-turn reasoning strip and the
+	// historical write-argument elision — report separately from the segment
+	// walk, and their Bytes fields are BYTES REMOVED: they count what was
+	// taken out of a message, never what remains in it. Keeping them split
+	// per feature is the point, because a figure that is not attributed to a
+	// feature (a bare StoreSize or TokensSaved) can never leak into one of
+	// these; together with the counts they answer "how much was hidden, and
+	// how?" the same way a pointer's bytes=/kind=/for= clauses answer it for
+	// a single archived run.
+	// ReasoningStripped is how many messages had prior-turn reasoning cleared.
+	ReasoningStripped int
+	// ReasoningBytes is the exact size of the reasoning content removed.
+	ReasoningBytes int
+	// WriteArgsElided is how many historical write-tool invocations had their
+	// arguments replaced by a placeholder.
+	WriteArgsElided int
+	// WriteArgsBytes is the exact size of the argument payloads removed.
+	WriteArgsBytes int
 	// TokensBefore is the summed EstimateMessageTokens of the whole history
 	// before the run.
 	TokensBefore int
@@ -657,9 +675,22 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 		return false, nil, saveErr, markErr
 	}
 
+	// zeroReportForDiscard blanks the figures of a run whose mutations are
+	// rolled back (a stale history, a failed store flush, or cache economics
+	// declining the walk) so a discarded run never reports savings it did not
+	// deliver. It clears one field at a time on purpose: a figure that is not
+	// individually attributed cannot be re-added by a later fold and so cannot
+	// leak past the rollback. That trap applies to every new provenance
+	// counter — the history-side tallies ReasoningStripped, ReasoningBytes,
+	// WriteArgsElided and WriteArgsBytes are listed here for exactly that
+	// reason, and the next one added must be listed too.
 	zeroReportForDiscard := func() {
 		report.MessagesCompacted = 0
 		report.SegmentsElided = 0
+		report.ReasoningStripped = 0
+		report.ReasoningBytes = 0
+		report.WriteArgsElided = 0
+		report.WriteArgsBytes = 0
 		report.TokensAfter = report.TokensBefore
 		report.TokensSaved = 0
 		report.StoreSize = 0
@@ -679,6 +710,12 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 				(opts.RewalkFrozen && i < len(work)-emergencyProtectTail)
 			if stripEligible {
 				report.TokensAfter -= common.EstimateTokenCount(msg.ReasoningContent)
+				// Count what this message actually lost: the strip zeroes the
+				// content rather than dropping the message, and only reaches
+				// prior turns, so the last assistant turn's reasoning is never
+				// in these two figures.
+				report.ReasoningStripped++
+				report.ReasoningBytes += len(msg.ReasoningContent)
 				if !opts.ShadowOnly {
 					msg.ReasoningContent = ""
 				}
@@ -694,11 +731,13 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 				writeTail = emergencyProtectTail
 			}
 			if i < len(work)-writeTail {
-				updated, savedTok, elidedArgFields, storedArgBytes, changed := elideWriteToolCallArgs(msg.ToolCalls, completedToolCalls, writeStore, opts.ShadowOnly)
+				updated, savedTok, elidedArgFields, storedArgBytes, elidedArgCalls, removedArgBytes, changed := elideWriteToolCallArgs(msg.ToolCalls, completedToolCalls, writeStore, opts.ShadowOnly)
 				if changed {
 					report.TokensAfter -= savedTok
 					report.SegmentsElided += elidedArgFields
 					report.StoreSize += storedArgBytes
+					report.WriteArgsElided += elidedArgCalls
+					report.WriteArgsBytes += removedArgBytes
 					if !opts.ShadowOnly {
 						msg.ToolCalls = updated
 					}
@@ -807,11 +846,19 @@ func (s *Session) CompactContext(ctx context.Context, scorer HistoryScorer, stor
 								summary = compaction.Summarise(summary, compaction.SummaryMaxChars)
 							}
 							er.Summary = summary
-							er.Pointer = compaction.FormatPointer(compaction.Pointer{
-								ID:      er.ID,
-								Lines:   &[2]int{run[0].LineStart, run[len(run)-1].LineEnd},
-								Tokens:  er.Tokens,
-								Summary: er.Summary,
+							// BuildElidedRun already rendered the enriched
+							// bytes=/kind=/for= clauses; only the description is
+							// overridden here, so re-render the line rather than
+							// reuse er.Pointer.
+							er.Pointer = compaction.PointerLine(compaction.PointerInfo{
+								ID:          er.ID,
+								StartLine:   run[0].LineStart,
+								EndLine:     run[len(run)-1].LineEnd,
+								Bytes:       er.Bytes,
+								Kind:        er.Kind,
+								Purpose:     er.Purpose,
+								Tokens:      er.Tokens,
+								Description: er.Summary,
 							})
 						}
 						pointers = append(pointers, er.Pointer)
@@ -1331,10 +1378,14 @@ func segmentMessagePreservingPointers(text string, maxSegChars int) ([]compactPi
 // elideWriteToolCallArgs elides oversized (> minCompactChars) string payload
 // fields inside completed write_file ("content") and target_edit ("search",
 // "replace") arguments, keeping Function.Arguments valid JSON and cloning calls
-// before mutating.
-func elideWriteToolCallArgs(calls []client.ToolCall, completed map[string]bool, store ElideStore, shadowOnly bool) (updated []client.ToolCall, tokensSaved, elidedFields, storedBytes int, changed bool) {
+// before mutating. Alongside the per-field tallies it reports the per-CALL
+// provenance of what this pass removed: elidedCalls counts the invocations
+// whose arguments were actually replaced, and elidedArgsBytes sums the size of
+// the ORIGINAL argument payloads those calls carried (measured before
+// replacement) — bytes removed, not bytes left behind.
+func elideWriteToolCallArgs(calls []client.ToolCall, completed map[string]bool, store ElideStore, shadowOnly bool) (updated []client.ToolCall, tokensSaved, elidedFields, storedBytes, elidedCalls, elidedArgsBytes int, changed bool) {
 	if store == nil || len(calls) == 0 {
-		return calls, 0, 0, 0, false
+		return calls, 0, 0, 0, 0, 0, false
 	}
 
 	targetKeysFor := func(name string) []string {
@@ -1424,11 +1475,17 @@ func elideWriteToolCallArgs(calls []client.ToolCall, completed map[string]bool, 
 		updated[idx].Function.Arguments = newArgs
 		tokensSaved += oldTok - newTok
 		elidedFields += len(pending)
+		// This call's arguments were really replaced (every guard above let it
+		// through): count it once, and charge it the ORIGINAL payload size —
+		// tc is the pre-mutation copy, so len(tc.Function.Arguments) is what
+		// left context, not what the placeholder leaves behind.
+		elidedCalls++
+		elidedArgsBytes += len(tc.Function.Arguments)
 		for _, rec := range pending {
 			storedBytes += len(rec.Text)
 		}
 	}
-	return updated, tokensSaved, elidedFields, storedBytes, changed
+	return updated, tokensSaved, elidedFields, storedBytes, elidedCalls, elidedArgsBytes, changed
 }
 
 // EvictionReport summarizes one last-resort EvictOldestTurns pass.

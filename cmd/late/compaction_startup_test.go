@@ -61,6 +61,10 @@ func TestSeedCompactionFacts(t *testing.T) {
 			Backend:   compaction.OfflineBackendName,
 			Threshold: 0.45,
 			StoreSize: 2,
+			// The byte total rides in with the record count: the exact size of the
+			// two originals ("first relocated run" + "second relocated run"),
+			// read from the live store rather than accumulated.
+			StoreBytes: 39,
 		}
 		if got != want {
 			t.Fatalf("armed enabled = %+v, want %+v", got, want)

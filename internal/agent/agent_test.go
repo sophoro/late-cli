@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/orchestrator"
+	"late/internal/projectmem"
 	"late/internal/session"
 	"late/internal/tool"
 )
@@ -657,5 +659,267 @@ func TestSubagentRegistryDoesNotInheritSpawnTools(t *testing.T) {
 		if childReg.Get(forbidden) != nil {
 			t.Fatalf("expected subagent registry NOT to contain %s", forbidden)
 		}
+	}
+}
+
+// memoryBlockHeader is projectmem's block header, duplicated rather than
+// imported because the constant is unexported there.
+const memoryBlockHeader = "# Project memory"
+
+// setProjectMemoryRootForTest installs root as the process-wide project-memory
+// root for the duration of the test, restoring the previous value on cleanup —
+// the default is "" (feature off) and no test may leak a root into another.
+func setProjectMemoryRootForTest(t *testing.T, root string) {
+	t.Helper()
+	prev := ProjectMemoryRoot()
+	SetProjectMemoryRoot(root)
+	t.Cleanup(func() { SetProjectMemoryRoot(prev) })
+}
+
+// writeMemoryFile writes one file of a fake project memory tree, creating
+// <root>/.late when needed. It bypasses projectmem's own writers so a test can
+// plant bytes the package would never produce (a corrupt learnings tail).
+func writeMemoryFile(t *testing.T, root, name, body string) {
+	t.Helper()
+	dir := filepath.Join(root, ".late")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile(%s) error = %v", name, err)
+	}
+}
+
+// TestProjectMemorySectionOff pins the default: an empty root is the feature
+// being off, and off means no section at all — not an empty heading.
+func TestProjectMemorySectionOff(t *testing.T) {
+	if got := projectMemorySection(""); got != "" {
+		t.Errorf("projectMemorySection(\"\") = %q, want \"\"", got)
+	}
+}
+
+// TestProjectMemorySectionEmptyDir asserts a project with no .late/ at all —
+// and one that has the directory but nothing worth saying — renders nothing.
+func TestProjectMemorySectionEmptyDir(t *testing.T) {
+	root := t.TempDir()
+	if got := projectMemorySection(root); got != "" {
+		t.Errorf("projectMemorySection(empty dir) = %q, want \"\"", got)
+	}
+
+	writeMemoryFile(t, root, "NOTES.md", "   \n\n")
+	if got := projectMemorySection(root); got != "" {
+		t.Errorf("projectMemorySection(whitespace-only notes) = %q, want \"\"", got)
+	}
+}
+
+// TestProjectMemorySectionRendersNotesAndLearnings is the happy path: both the
+// curated note and the append-only tail must reach the prompt.
+func TestProjectMemorySectionRendersNotesAndLearnings(t *testing.T) {
+	root := t.TempDir()
+	const note = "Durable decision: this repo builds with `make test`."
+	if err := projectmem.SaveNotes(root, note+"\n"); err != nil {
+		t.Fatalf("SaveNotes() error = %v", err)
+	}
+	const learnings = 3
+	for i := 0; i < learnings; i++ {
+		text := fmt.Sprintf("learning number %d", i)
+		if err := projectmem.AppendLearning(root, "main", text); err != nil {
+			t.Fatalf("AppendLearning() error = %v", err)
+		}
+	}
+
+	got := projectMemorySection(root)
+	if !strings.HasPrefix(got, memoryBlockHeader) {
+		t.Errorf("section does not start with the memory header, got:\n%s", got)
+	}
+	if !strings.Contains(got, note) {
+		t.Errorf("section is missing the note %q, got:\n%s", note, got)
+	}
+	if !strings.Contains(got, "learning number 2") || !strings.Contains(got, "learning number 0") {
+		t.Errorf("section is missing the learnings, got:\n%s", got)
+	}
+	if !strings.Contains(got, root) {
+		t.Errorf("section does not name the project root %q, got:\n%s", root, got)
+	}
+	// RenderBlock's contract: no trailing newline, because the caller adds the
+	// separator and the prompt must not gain a blank line.
+	if strings.HasSuffix(got, "\n") {
+		t.Errorf("section has a trailing newline, got %q", got[len(got)-20:])
+	}
+}
+
+// TestProjectMemorySectionCorruptLearningsStillRendersNotes pins the
+// best-effort contract: a torn or hand-mangled learnings tail must not cost
+// the subagent its curated notes, and must not panic.
+func TestProjectMemorySectionCorruptLearningsStillRendersNotes(t *testing.T) {
+	root := t.TempDir()
+	const note = "Notes survive a corrupt tail."
+	writeMemoryFile(t, root, "NOTES.md", note+"\n")
+	writeMemoryFile(t, root, "learnings.jsonl", "{not json")
+
+	got := projectMemorySection(root)
+	if !strings.Contains(got, note) {
+		t.Errorf("notes missing after a corrupt learnings tail, got:\n%s", got)
+	}
+}
+
+// TestProjectMemorySectionCorruptNotesStaysBestEffort covers the other half: a
+// directory where nothing parses still yields either nothing or a section —
+// never a panic and never an error path.
+func TestProjectMemorySectionCorruptNotesStaysBestEffort(t *testing.T) {
+	root := t.TempDir()
+	writeMemoryFile(t, root, "NOTES.md", "\xff\xfe binary bytes\x00")
+	writeMemoryFile(t, root, "learnings.jsonl", "\x00\x01 not jsonl\n")
+
+	if got := projectMemorySection(root); got != "" && !strings.HasPrefix(got, memoryBlockHeader) {
+		t.Errorf("section is neither empty nor a memory block: %q", got)
+	}
+}
+
+// TestProjectMemorySectionHonoursBudget pins the subagent budget: NOTES.md is
+// read under projectmem's own read guard, but the RENDERED block must fit the
+// smaller budget passed here (projectmem.NotesBudget/2), not the 8 KiB the
+// orchestrator pays for.
+func TestProjectMemorySectionHonoursBudget(t *testing.T) {
+	root := t.TempDir()
+	const noteBytes = 40000
+	if err := projectmem.SaveNotes(root, strings.Repeat("x", noteBytes)); err != nil {
+		t.Fatalf("SaveNotes() error = %v", err)
+	}
+	if err := projectmem.AppendLearning(root, "main", "a learning that must also fit"); err != nil {
+		t.Fatalf("AppendLearning() error = %v", err)
+	}
+
+	got := projectMemorySection(root)
+	if got == "" {
+		t.Fatal("projectMemorySection() = \"\", want a rendered block")
+	}
+	if budget := projectmem.NotesBudget / 2; len(got) > budget {
+		t.Errorf("section len = %d, want <= %d (projectmem.NotesBudget/2)", len(got), budget)
+	}
+}
+
+// TestProjectMemorySectionMissingDirIsNotAnError asserts a root that does not
+// exist (a stale -project root, a deleted checkout) degrades to no section.
+func TestProjectMemorySectionMissingDirIsNotAnError(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "does-not-exist")
+	if got := projectMemorySection(root); got != "" {
+		t.Errorf("projectMemorySection(missing root) = %q, want \"\"", got)
+	}
+}
+
+// TestSetProjectMemoryRootRoundTrip covers the exported knob: it defaults to
+// off, a root round-trips, "" switches it back off, and concurrent readers and
+// writers are safe under -race (spawns are concurrent).
+func TestSetProjectMemoryRootRoundTrip(t *testing.T) {
+	setProjectMemoryRootForTest(t, "") // restore the default for this test
+
+	const root = "/tmp/some-project"
+	SetProjectMemoryRoot(root)
+	if got := ProjectMemoryRoot(); got != root {
+		t.Errorf("ProjectMemoryRoot() = %q, want %q", got, root)
+	}
+	SetProjectMemoryRoot("")
+	if got := ProjectMemoryRoot(); got != "" {
+		t.Errorf("ProjectMemoryRoot() = %q after reset, want \"\"", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); SetProjectMemoryRoot(t.TempDir()) }()
+		go func() { defer wg.Done(); _ = ProjectMemoryRoot() }()
+	}
+	wg.Wait()
+}
+
+// TestNewSubagentOrchestrator_AppendsProjectMemory is the wiring test: with a
+// root installed, the child's first message carries the memory block AFTER the
+// context-files block (and the goal still leads the message).
+func TestNewSubagentOrchestrator_AppendsProjectMemory(t *testing.T) {
+	tmp := t.TempDir()
+	setSessionDirForTest(t, tmp)
+
+	root := t.TempDir()
+	const note = "Durable note for children."
+	if err := projectmem.SaveNotes(root, note+"\n"); err != nil {
+		t.Fatalf("SaveNotes() error = %v", err)
+	}
+	if err := projectmem.AppendLearning(root, "main", "A learning for children."); err != nil {
+		t.Fatalf("AppendLearning() error = %v", err)
+	}
+	setProjectMemoryRootForTest(t, root)
+
+	ctxDir := t.TempDir()
+	ctxFile := filepath.Join(ctxDir, "ctx.txt")
+	if err := os.WriteFile(ctxFile, []byte("ctx body"), 0o600); err != nil {
+		t.Fatalf("WriteFile(ctx) error = %v", err)
+	}
+
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+	parent := orchestrator.NewBaseOrchestrator("parent", mockSession, nil, 10)
+
+	child, err := NewSubagentOrchestrator(
+		c,
+		"the goal",
+		[]string{ctxFile},
+		"coder",
+		map[string]bool{}, // enabledTools
+		false,             // injectCWD
+		false,             // gemmaThinking
+		10,                // maxTurns
+		"",                // parentSessionID
+		false,             // saveSubagentHistory
+		parent,
+		nil, // messenger
+	)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+	}
+
+	msgs := child.(*orchestrator.BaseOrchestrator).Session().HistorySnapshot()
+	if len(msgs) == 0 {
+		t.Fatal("child session has no initial message")
+	}
+	initial := msgs[0].Content.String()
+
+	goalIdx := strings.Index(initial, "Goal: the goal")
+	ctxIdx := strings.Index(initial, "Context Files:")
+	memIdx := strings.Index(initial, memoryBlockHeader)
+	if goalIdx < 0 || ctxIdx < 0 || memIdx < 0 {
+		t.Fatalf("initial message is missing a part:\n%s", initial)
+	}
+	if !(goalIdx < ctxIdx && ctxIdx < memIdx) {
+		t.Errorf("want goal < context files < memory, got %d < %d < %d", goalIdx, ctxIdx, memIdx)
+	}
+	if !strings.Contains(initial, note) || !strings.Contains(initial, "A learning for children.") {
+		t.Errorf("memory content missing from the initial message:\n%s", initial)
+	}
+	if strings.HasSuffix(initial, "\n") || strings.Contains(initial, memoryBlockHeader+"\n\n\n") {
+		t.Errorf("initial message gained stray whitespace:\n%q", initial[len(initial)-40:])
+	}
+}
+
+// TestNewSubagentOrchestrator_NoProjectMemoryByDefault pins that an unset root
+// leaves the initial message exactly as it was before the feature existed: no
+// header, no separator, no trailing blank line.
+func TestNewSubagentOrchestrator_NoProjectMemoryByDefault(t *testing.T) {
+	tmp := t.TempDir()
+	setSessionDirForTest(t, tmp)
+	setProjectMemoryRootForTest(t, "")
+
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+	parent := orchestrator.NewBaseOrchestrator("parent", mockSession, nil, 10)
+
+	child, err := NewSubagentOrchestrator(c, "the goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+	}
+
+	initial := child.(*orchestrator.BaseOrchestrator).Session().HistorySnapshot()[0].Content.String()
+	if initial != "Goal: the goal" {
+		t.Errorf("initial message = %q, want exactly %q", initial, "Goal: the goal")
 	}
 }

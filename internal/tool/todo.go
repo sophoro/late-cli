@@ -126,6 +126,22 @@ func (t CreateTodosTool) CallString(args json.RawMessage) string {
 	return "Creating todos..."
 }
 
+// LoadTodos replaces the todo list programmatically (crash recovery: restore
+// the plan a dead process was holding). Unlike Execute it skips the main-agent
+// check, and it copies items so the caller's backing array is never aliased.
+func (t CreateTodosTool) LoadTodos(items []Todo) {
+	if t.Mu != nil {
+		t.Mu.Lock()
+		defer t.Mu.Unlock()
+	}
+	if t.Todos == nil {
+		return
+	}
+	loaded := make([]Todo, len(items))
+	copy(loaded, items)
+	*t.Todos = loaded
+}
+
 // ListTodosTool displays the current list of todos.
 type ListTodosTool struct {
 	Todos *[]Todo

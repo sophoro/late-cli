@@ -133,6 +133,10 @@ func (m *Model) compactionNoticeFromReport(report session.CompactionReport, err 
 		SegmentsElided:    report.SegmentsElided,
 		MessagesCompacted: report.MessagesCompacted,
 		EvictedTurns:      report.EvictedTurns,
+		ReasoningStripped: report.ReasoningStripped,
+		ReasoningBytes:    report.ReasoningBytes,
+		WriteArgsElided:   report.WriteArgsElided,
+		WriteArgsBytes:    report.WriteArgsBytes,
 		ArchiveID:         report.ArchiveID,
 		MinFreedPercent:   minFreedPct,
 		// HandedOff is written out rather than left to the zero value: every run
@@ -736,6 +740,12 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			}
 			appendCompactionNotice(s, msg.Notice, at)
 			m.updateViewport()
+			// A pass that elided something just changed what the transcript
+			// points at, so this is the moment to re-derive the /expand
+			// affordance. Done here rather than in compactionBarView because
+			// the scan is over the whole history and the render path must not
+			// do that work per frame.
+			m.ExpandHint = pointerExpandHint(m.expandTranscriptText())
 		}
 		return m, nil
 	}
@@ -994,7 +1004,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig {
+	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand {
 		forwardToInput = false
 	}
 
@@ -1585,6 +1595,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// /expand: the archive listing is read-only, but its `enter` writes a
+		// restore file, so the mode keeps its own key set for the same reason
+		// /config does — and because a stray keystroke here would be a prompt
+		// submission wearing a navigation key.
+		if m.Mode == ViewExpand {
+			return m.updateExpandKeys(msg, focusedState)
+		}
+
 		// The /compaction editor (/compaction). Unlike every other view here it
 		// mutates live state, so it owns the WHOLE key set and returns for every
 		// keystroke: a key that escaped to the code below could submit a prompt
@@ -1777,6 +1795,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.Mode = ViewConfig
 				focusedState.RenderedHistory = nil
 				m.updateViewport()
+				return m, nil
+			}
+			// /expand [id] — no argument opens the archive listing; an id restores
+			// straight away, because the id is what the transcript pointer already
+			// told the user and re-opening a browser to click it would be a second
+			// step for information they are holding.
+			if cmd == "/expand" || strings.HasPrefix(input, "/expand ") {
+				m.openExpandView(strings.TrimSpace(strings.TrimPrefix(input, "/expand")))
 				return m, nil
 			}
 			// /compaction — the live editor. THE SNAPSHOT IS TAKEN HERE AND ONLY

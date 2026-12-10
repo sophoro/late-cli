@@ -8,21 +8,25 @@ import (
 
 // flagGroups defines the display order and scope grouping of the root flags
 // in -h output, plus an optional note rendered right after a group's flag
-// block (note lines are pre-indented to align with the flag names). Keep it
-// in sync with the registrations in main(): any flag registered but missing
-// here is still rendered, under "Other:", by writeGroupedFlags, so new flags
-// can never silently vanish from the help.
+// block (note lines are pre-indented to align with the flag names). A group
+// note's first line must not begin with `-flagname`: that shape is what
+// identifies a flag line in help output, so a dash-initial note is counted as
+// a rendered flag (see countRenderedFlagLines) and appears to duplicate the
+// flag it names. Keep it in sync with the registrations in main(): any flag
+// registered but missing here is still rendered, under "Other:", by
+// writeGroupedFlags, so new flags can never silently vanish from the help.
 var flagGroups = []struct {
 	heading string
 	flags   []string
 	note    string
 }{
 	{"General", []string{"help", "version"}, ""},
-	{"Session & startup", []string{"continue", "continue-project", "prompt", "theme", "show-cwd"}, ""},
+	{"Session & startup", []string{"continue", "continue-project", "recover", "prompt", "theme", "show-cwd"},
+		"Crash recovery: -recover resumes from the crash journal, not only the\n  history file: it synthesises a tool result for every tool call the dead\n  run committed but never answered (backends reject that history with HTTP\n  400; -continue is unusable after a crash), restores the todo list, tells\n  the model what was lost. late recover is the read-only side, never edits."},
 	{"System prompt", []string{"system-prompt", "system-prompt-file", "append-system-prompt", "inject-cwd", "gemma-thinking"}, ""},
 	{"Model & streaming", []string{"logit-bias", "suppress-thinking-words", "max-stream-retries", "loop-threshold"}, ""},
 	{"Subagents", []string{"enable-subagents", "subagent-max-turns", "subagent-logit-bias", "save-subagent-histories", "max-async-subagents"}, ""},
-	{"Tools", []string{"use-tools", "enable-bash", "enable-images", "enable-sqz"}, ""},
+	{"Tools", []string{"use-tools", "enable-bash", "enable-images", "enable-sqz", "project-memory"}, ""},
 	{"Context compaction", []string{"compaction-mode", "compaction-threshold", "check-compaction", "replay-shadow", "calibrate-compaction", "calibrate-samples", "calibrate-max-loss", "calibrate-min-used", "calibrate-curve",
 		"compaction-setup", "compaction-assess", "compaction-assess-json", "compaction-setup-apply", "compaction-setup-project-config"},
 		"Full-history compaction: /jev-compact-context in the TUI (requires\n  compaction-mode other than off; shadow mode is report-only). config.json\n  jev-autocompact + jev-autocompact-percent (default 99) run the same\n  compaction automatically when context usage crosses the percent. The\n  check-compaction flag runs a three-stage preflight (questions, gate,\n  expand) against the resolved backend and exits; replay-shadow prints the\n  shadow log's replay table and exits; calibrate-compaction fits\n  per-tool keep thresholds to what you actually expanded or recalled\n  (paste-ready compaction-threshold / compaction-thresholds JSON). config\n  compaction-backend: \"offline\" swaps the scoring backend for a\n  deterministic local scripted scorer — the whole flow, and\n  check-compaction, run with no API key and no network (for demos and\n  tests; never a production default). The setup flags drive the same flow end\n  to end: compaction-assess judges the shadow log and prints the\n  recommendation (read-only), compaction-setup walks it interactively, and\n  compaction-setup-apply writes the plan without prompting, optionally to the\n  project layer via compaction-setup-project-config. Either write is REFUSED\n  — nothing written, no directory, no backup — when the destination cannot\n  keep the bytes: a read-only mount, or a copy the container discards. Run it\n  on the host, or write the project layer from in here. The assess-json\n  flag is a FORMAT, not a mode, and it accompanies either command that\n  produces output: compaction-assess (the report as the schema_version 1\n  document) or compaction-setup-apply (which then prints exactly one\n  JSON document on stdout and nothing else, for a CI job to pipe — its\n  refusal sentence stays on stderr). It is never alone, and never with\n  the interactive menu."},
@@ -44,6 +48,7 @@ func writeHelp(w io.Writer, src *flag.FlagSet) {
 	fmt.Fprintln(w, "  late plugin <command> [args]")
 	fmt.Fprintln(w, "  late worktree <command> [args]")
 	fmt.Fprintln(w, "  late config <command> [args]")
+	fmt.Fprintln(w, "  late expand [-list] [-search <q>] [-explain <id>] [-limit N] [-file] [-out <dir>] [<id>]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  session list [-v]                  List saved sessions (-v for details)")
@@ -71,6 +76,32 @@ func writeHelp(w io.Writer, src *flag.FlagSet) {
 	fmt.Fprintln(w, "  config remove-model ID [--apply]   Remove a models[] entry (dry run unless --apply)")
 	fmt.Fprintln(w, "  config edit                        Open the config file you can actually persist")
 	fmt.Fprintln(w, "  config help                        This help")
+	// The crash-recovery and project-memory subcommands sit at the end of the
+	// block, after the families, because both READ state that the flags above
+	// write: `-recover` (Session & startup) repairs a history, `late recover`
+	// only reports on it, and `-project-memory` (Tools) toggles the .late/
+	// layer these verbs inspect. Same rule as `late expand` in Usage:.
+	fmt.Fprintln(w, "  late recover                       Inspect the crash journals: list (--project: this repo only), show what a dead run proved, --json, clear, prune. Read-only.")
+	fmt.Fprintln(w, "  late project                       Inspect this project's shared .late/ memory: status, notes, note, learn, learnings.")
+	// Pointer grammar, placed with the subcommands rather than in the
+	// "Context compaction" flag group below: the flags configure the pipeline
+	// that WRITES pointers, while this explains how to read one back — the
+	// reader's question ("the transcript shows an id, how do I get the bytes?")
+	// is answered by `late expand`, so the two belong side by side.
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Retrieving elided output:")
+	fmt.Fprintln(w, "  Compaction replaces a run of output with one pointer line, e.g.")
+	fmt.Fprintln(w, `    [[elided id=r:1a2b3c4d lines=12-40 bytes=8192 kind=log for=test_output tokens=310 "first 120 chars of the run"]]`)
+	fmt.Fprintln(w, "  The archived original is retrievable by that id: late expand r:1a2b3c4d")
+	fmt.Fprintln(w, "  Its clauses say what was taken, in this order: lines= the span it")
+	fmt.Fprintln(w, "  occupied, bytes= its exact archived size, kind=/for= what the content")
+	fmt.Fprintln(w, "  was and what it was an output of, tokens= the cost it would have had")
+	fmt.Fprintln(w, "  in context, then the quoted preview. id=, tokens= and that preview")
+	fmt.Fprintln(w, "  always appear; lines=/bytes=/kind=/for= only when they were known.")
+	fmt.Fprintln(w, "  Those clauses are part of the pointer line, so the transcript keeps")
+	fmt.Fprintln(w, "  saying what was taken even after the archived record is gone: when the id")
+	fmt.Fprintln(w, "  no longer resolves (purged, or an archive from another machine) late expand")
+	fmt.Fprintln(w, "  reports that plainly and the pointer line above is what you still have.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
 	writeGroupedFlags(w, src)

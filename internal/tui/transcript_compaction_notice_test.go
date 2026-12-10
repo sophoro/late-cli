@@ -365,3 +365,45 @@ func TestCompactionNoticeCountsUseTheFooterFormatter(t *testing.T) {
 		}
 	}
 }
+
+// Provenance: the token total says HOW MUCH came back, not what it was. An elide
+// pass that cleared prior reasoning and one that relocated write arguments are
+// different events — the first is text the reader might want back, the second is
+// text that is provably still in the store — so both are named, and only when the
+// producer actually reports them.
+func TestCompactionNoticeElideLineCarriesProvenance(t *testing.T) {
+	m, _ := newViewportBenchmarkModel(nil)
+	line := m.compactionNoticeText(common.CompactionNotice{
+		Kind: common.CompactionNoticeElide, SegmentsElided: 6, EvictedTurns: 2, ArchiveID: "zz9",
+		TokensSaved: 2400, TokensBefore: 20000, TokensAfter: 17600, ContextWindow: 20000,
+		ReasoningStripped: 3, ReasoningBytes: 2048,
+		WriteArgsElided: 4, WriteArgsBytes: 12_345,
+	})
+	want := "⤓ context compacted · lossless elision · 6 segments → store (expand to restore)" +
+		" + 2 turns archived (expand id=zz9)" +
+		" · 2k tok reasoning stripped (3 turns)" +
+		" · 4 write args archived (12.1 KB)" +
+		" · −2k tokens (20k → 17k · 12.0% of 20k window)"
+	if line != want {
+		t.Errorf("elide provenance line mismatch\n got: %q\nwant: %q", line, want)
+	}
+}
+
+// And the same line with nothing to report must be BYTE-IDENTICAL to the line
+// this format always produced: the provenance clauses are conditional, so an
+// older producer (or a pass that stripped nothing) cannot sprout a
+// "0 tok reasoning stripped" tail. The expected string is the elide case of
+// TestCompactionNoticeWordingPerKind, spelled out in full.
+func TestCompactionNoticeElideLineUnchangedWithoutProvenance(t *testing.T) {
+	m, _ := newViewportBenchmarkModel(nil)
+	line := m.compactionNoticeText(common.CompactionNotice{
+		Kind: common.CompactionNoticeElide, SegmentsElided: 6, EvictedTurns: 2, ArchiveID: "zz9",
+		TokensSaved: 2400, TokensBefore: 20000, TokensAfter: 17600, ContextWindow: 20000,
+	})
+	want := "⤓ context compacted · lossless elision · 6 segments → store (expand to restore)" +
+		" + 2 turns archived (expand id=zz9)" +
+		" · −2k tokens (20k → 17k · 12.0% of 20k window)"
+	if line != want {
+		t.Errorf("zero provenance must not change the line\n got: %q\nwant: %q", line, want)
+	}
+}

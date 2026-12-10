@@ -73,8 +73,16 @@ func TestStore_PersistReloadRoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatalf("reopened store must hold a record for r:aaaa1111")
 	}
-	if !reflect.DeepEqual(got, &want) {
-		t.Errorf("reopened record = %+v, want %+v", got, &want)
+	// The reload carries the byte count persistLocked measured on the way to
+	// disk; the live record keeps its zero, which is what tells Bytes() to
+	// fall back to len(Text) (see TestStore_BytesTotals).
+	stored := want
+	stored.Bytes = len(want.Text)
+	if !reflect.DeepEqual(got, &stored) {
+		t.Errorf("reopened record = %+v, want %+v", got, &stored)
+	}
+	if live, _ := s.GetRecord("r:aaaa1111"); live.Bytes != 0 {
+		t.Errorf("live record Bytes = %d, want the back-fill to stay off the in-memory record", live.Bytes)
 	}
 	if text, ok := reopened.Get("r:aaaa1111"); !ok || text != want.Text {
 		t.Errorf("reopened Get = (%q, %v), want the record text", text, ok)
@@ -151,8 +159,12 @@ func TestStore_PutIdempotentKeepsFirstRecord(t *testing.T) {
 		t.Fatalf("reopen error = %v", err)
 	}
 	got, ok := reopened.GetRecord("r:aaaa2222")
-	if !ok || !reflect.DeepEqual(got, &first) {
-		t.Errorf("reopened record = %+v (%v), want the first record %+v", got, ok, &first)
+	// Same byte-count back-fill as every reload: the single persisted line is
+	// the first record's, with the size persistLocked measured.
+	stored := first
+	stored.Bytes = len(first.Text)
+	if !ok || !reflect.DeepEqual(got, &stored) {
+		t.Errorf("reopened record = %+v (%v), want the first record %+v", got, ok, &stored)
 	}
 }
 
@@ -406,4 +418,312 @@ func recIDs(recs []*Record) []string {
 		out = append(out, r.ID)
 	}
 	return out
+}
+
+// legacyStoreLine is a record line exactly as a build from before the
+// Bytes/ContentKind/Purpose fields wrote it: no "bytes", no "content_kind",
+// no "purpose" key anywhere, and the keys it does carry sit in the struct's
+// declaration order (id, text, kind, origin, tokens, created_turn, summary,
+// segment_ids, expand_count, hit_count, names, full_output_id, lifecycle,
+// task_id). It is the wire-format fossil every later record line is
+// measured against.
+const legacyStoreLine = `{"id":"elide-7","text":"line one \"quoted\" \\slash\nline two","kind":"elided_segment","origin":{"source":"tool:Bash","ref":"call_9","turn":3},"tokens":42,"created_turn":3,"summary":"line one \"quoted\" \\slash …","segment_ids":["seg-2","seg-3"],"expand_count":2,"hit_count":1,"names":["main.go","TestFoo"],"full_output_id":"o:abcd1234","lifecycle":"task","task_id":"task-9"}` + "\n"
+
+// legacyWantRecord is what legacyStoreLine must decode to — the fossil's
+// field-for-field meaning, with the three self-describing fields left at
+// their zero values because the line simply does not name them.
+func legacyWantRecord() Record {
+	return Record{
+		ID:   "elide-7",
+		Text: "line one \"quoted\" \\slash\nline two",
+		Kind: RecordKindElidedSegment,
+		Origin: Origin{
+			Source: "tool:Bash",
+			Ref:    "call_9",
+			Turn:   3,
+		},
+		Tokens:       42,
+		CreatedTurn:  3,
+		Summary:      "line one \"quoted\" \\slash …",
+		SegmentIDs:   []string{"seg-2", "seg-3"},
+		ExpandCount:  2,
+		HitCount:     1,
+		Names:        []string{"main.go", "TestFoo"},
+		FullOutputID: "o:abcd1234",
+		Lifecycle:    LifecycleTask,
+		TaskID:       "task-9",
+	}
+}
+
+// TestStore_LegacyLinesLoadUnchanged is the compatibility pin for the three
+// additive record fields: a JSONL line written before "bytes",
+// "content_kind" and "purpose" existed loads with the new fields zero, the
+// file is not rewritten on open or on read, and re-marshalling the loaded
+// record reproduces the original line BYTE FOR BYTE — the strongest form of
+// "nothing changed on disk".
+//
+// Byte-identity holds precisely because persistLocked back-fills Bytes on
+// its MARSHAL COPY and not on the stored record, and because all three
+// fields are omitempty: a zero value emits no key at all. Note what this
+// test therefore deliberately does NOT do: assert identity through a
+// re-append. A re-persisted legacy record GAINS "bytes":len(Text) — the
+// back-fill doing its job — and that is the intended behaviour, pinned at
+// the end of this test rather than hidden from it.
+func TestStore_LegacyLinesLoadUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.jsonl")
+	if err := os.WriteFile(path, []byte(legacyStoreLine), 0o600); err != nil {
+		t.Fatalf("seed legacy store: %v", err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read seeded store: %v", err)
+	}
+
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatalf("OpenStore(%s) error = %v", path, err)
+	}
+	want := legacyWantRecord()
+
+	got, ok := s.GetRecord(want.ID)
+	if !ok {
+		t.Fatalf("the legacy %s record must load", want.ID)
+	}
+	if !reflect.DeepEqual(got, &want) {
+		t.Errorf("legacy record = %+v, want %+v", got, &want)
+	}
+	// Spelled out again, because these three ARE the regression: a legacy
+	// line has no key for them, so they must stay zero rather than pick up a
+	// synthesised default.
+	if got.Bytes != 0 {
+		t.Errorf("legacy Bytes = %d, want 0 (no \"bytes\" key on the line)", got.Bytes)
+	}
+	if got.ContentKind != "" {
+		t.Errorf("legacy ContentKind = %q, want \"\" (no \"content_kind\" key on the line)", got.ContentKind)
+	}
+	if got.Purpose != "" {
+		t.Errorf("legacy Purpose = %q, want \"\" (no \"purpose\" key on the line)", got.Purpose)
+	}
+
+	// Reading must not touch the file: no rewrite, no reformat, no new line.
+	if after, err := os.ReadFile(path); err != nil {
+		t.Fatalf("re-read store: %v", err)
+	} else if string(after) != string(before) {
+		t.Errorf("store file changed on open/read:\n got %q\nwant %q", after, before)
+	}
+
+	// The hard pin: the loaded record marshals back to exactly the line it
+	// came from, key order included.
+	line, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal loaded record: %v", err)
+	}
+	if string(line) != strings.TrimSuffix(legacyStoreLine, "\n") {
+		t.Errorf("re-marshalled legacy record changed the wire format:\n got %s\nwant %s",
+			line, strings.TrimSuffix(legacyStoreLine, "\n"))
+	}
+
+	// Bytes() still quotes the footprint of a record that carries no
+	// "bytes" key: the len(Text) fallback, matching what the writer would
+	// have back-filled on the way to disk.
+	if got := s.Bytes(); got != len(want.Text) {
+		t.Errorf("Bytes() = %d, want the %d-byte fallback over len(Text)", got, len(want.Text))
+	}
+
+	// The accepted difference, pinned so the contrast above cannot be
+	// mistaken for "Bytes is never written": touching the fossil re-appends
+	// it WITH a back-filled "bytes":len(Text) tail.
+	if !s.Touch(want.ID, true, false) {
+		t.Fatal("Touch on the legacy record must report found")
+	}
+	lines := storeLines(t, path)
+	if len(lines) != 2 {
+		t.Fatalf("store file has %d lines, want the fossil plus the re-appended one", len(lines))
+	}
+	if wantKey := fmt.Sprintf(`"bytes":%d`, len(want.Text)); !strings.Contains(lines[1], wantKey) {
+		t.Errorf("re-persisted legacy line = %s, want it to carry %s", lines[1], wantKey)
+	}
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatalf("reopen error = %v", err)
+	}
+	relodded, ok := reopened.GetRecord(want.ID)
+	if !ok {
+		t.Fatal("the re-appended legacy record must reload")
+	}
+	if relodded.Bytes != len(want.Text) {
+		t.Errorf("reloaded Bytes = %d, want the back-filled %d", relodded.Bytes, len(want.Text))
+	}
+}
+
+// TestStore_SelfDescribingFieldsRoundTrip: the record-side twins of the
+// pointer's bytes=/kind=/for= clauses survive the JSONL round trip — put
+// them, reopen, read them back.
+func TestStore_SelfDescribingFieldsRoundTrip(t *testing.T) {
+	s, path := openFileStore(t, "store.jsonl")
+	rec := sampleRecord("r:selfdesc")
+	rec.Bytes = len(rec.Text)
+	rec.ContentKind = string(KindStacktrace)
+	rec.Purpose = "panic:_boom"
+	s.PutRecord(rec)
+
+	line := storeLines(t, path)
+	if len(line) != 1 {
+		t.Fatalf("store file has %d lines, want 1", len(line))
+	}
+	for _, want := range []string{
+		fmt.Sprintf(`"bytes":%d`, len(rec.Text)),
+		`"content_kind":"stacktrace"`,
+		`"purpose":"panic:_boom"`,
+	} {
+		if !strings.Contains(line[0], want) {
+			t.Errorf("persisted line %s, want it to carry %s", line[0], want)
+		}
+	}
+
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatalf("reopen error = %v", err)
+	}
+	got, ok := reopened.GetRecord(rec.ID)
+	if !ok {
+		t.Fatal("the self-describing record must reload")
+	}
+	if !reflect.DeepEqual(got, &rec) {
+		t.Errorf("reloaded record = %+v, want %+v", got, &rec)
+	}
+	if got.Bytes != len(rec.Text) || got.ContentKind != string(KindStacktrace) || got.Purpose != "panic:_boom" {
+		t.Errorf("reloaded trio = (bytes %d, content_kind %q, purpose %q), want (%d, %q, %q)",
+			got.Bytes, got.ContentKind, got.Purpose, len(rec.Text), string(KindStacktrace), "panic:_boom")
+	}
+	// ContentKind names the CONTENT, Kind names the RECORD: the two coexist
+	// and never overwrite each other.
+	if got.Kind != RecordKindElidedSegment {
+		t.Errorf("Kind = %q, want the record kind %q untouched by ContentKind", got.Kind, RecordKindElidedSegment)
+	}
+}
+
+// TestStore_BytesTotals pins Store.Bytes() as the LIVE footprint: one
+// contribution per id (an idempotent re-put adds nothing), len(Text) for a
+// record with no Bytes of its own, the declared value for one that has it,
+// and nothing at all for a record Purge evicted. The number is the same
+// across a reopen, where every record does carry its own "bytes" key.
+func TestStore_BytesTotals(t *testing.T) {
+	s, path := openFileStore(t, "store.jsonl")
+
+	// No Bytes of its own → counts len(Text).
+	legacy := Record{ID: "r:sum1", Text: strings.Repeat("a", 100)}
+	s.PutRecord(legacy)
+	// Same id again, far larger: Put is idempotent, so this text must not
+	// count once, let alone twice.
+	repeat := Record{ID: "r:sum1", Text: strings.Repeat("b", 5000), Bytes: 5000}
+	s.PutRecord(repeat)
+	// Declared Bytes counts as declared, whatever len(Text) says.
+	declared := Record{ID: "r:sum2", Text: "short", Bytes: 77}
+	s.PutRecord(declared)
+	// Doomed by lifecycle: a purged record is not "still expandable".
+	doomed := Record{ID: "r:sum3", Text: strings.Repeat("c", 900),
+		Lifecycle: LifecycleTurn, CreatedTurn: 1}
+	s.PutRecord(doomed)
+
+	if s.Len() != 3 {
+		t.Fatalf("Len() = %d, want 3 live records", s.Len())
+	}
+	// Pre-purge every one of the three is live, so all three count — the
+	// repeat put under r:sum1 contributes nothing, and the doomed record only
+	// leaves the total when Purge evicts it.
+	live := len(legacy.Text) + declared.Bytes + len(doomed.Text)
+	if got := s.Bytes(); got != live {
+		t.Errorf("Bytes() = %d, want %d (100-byte fallback + declared 77 + the 900 still-live doomed bytes)", got, live)
+	}
+	// What survives: the fallback record and the declared one.
+	want := len(legacy.Text) + declared.Bytes
+	if n := s.Purge(2, ""); n != 1 {
+		t.Fatalf("Purge(2, \"\") = %d, want the one turn record", n)
+	}
+	if got := s.Bytes(); got != want {
+		t.Errorf("Bytes() after Purge = %d, want %d (the evicted 900 bytes must go)", got, want)
+	}
+
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatalf("reopen error = %v", err)
+	}
+	if got := reopened.Bytes(); got != want {
+		t.Errorf("reopened Bytes() = %d, want the same %d from the persisted \"bytes\" keys", got, want)
+	}
+	var nilStore *Store
+	if got := nilStore.Bytes(); got != 0 {
+		t.Errorf("nil Bytes() = %d, want 0", got)
+	}
+}
+
+// TestStore_BytesIgnoresNonLiveStub pins the LIVE-set rule underneath
+// TestStore_BytesTotals: Bytes() walks s.order — the ordering Purge, Len and
+// Records respect — and looks each id up in s.records, so a record the index
+// still holds while the live order does not contributes nothing. That is
+// exactly the residue a file-backed store's log replay leaves for a purged id
+// (the record line stays in the append-only file for replay semantics, so a
+// stub can outlive its eviction), and summing the map would quote its stale
+// size as "still expandable".
+func TestStore_BytesIgnoresNonLiveStub(t *testing.T) {
+	s := NewStore()
+	s.PutRecord(Record{ID: "r:live", Text: strings.Repeat("x", 120)})
+	if got := s.Bytes(); got != 120 {
+		t.Fatalf("Bytes() = %d, want the 120 live bytes", got)
+	}
+
+	// Forge the replay residue: out of the order, still in the index, with a
+	// stale archived size of its own.
+	s.mu.Lock()
+	s.records["r:ghost"] = &Record{ID: "r:ghost", Bytes: 900}
+	s.mu.Unlock()
+
+	if s.Len() != 2 {
+		t.Fatalf("Len() = %d, want the live record plus the stub (Len counts the index, Bytes the live order)", s.Len())
+	}
+	if got := len(s.Records()); got != 1 {
+		t.Errorf("Records() = %d, want the one live record: the stub is not in the order", got)
+	}
+	if got := s.Bytes(); got != 120 {
+		t.Errorf("Bytes() = %d, want 120: a record outside the live order must not count", got)
+	}
+}
+
+// TestStore_ExplicitBytesPreserved: the back-fill is a fallback, not an
+// override. A caller that measured the bytes itself keeps its number on
+// disk and on reload, even where len(Text) disagrees — which is exactly the
+// case the pointer's bytes= clause can differ from the stored text (a run
+// stored with surrounding bytes trimmed).
+func TestStore_ExplicitBytesPreserved(t *testing.T) {
+	s, path := openFileStore(t, "store.jsonl")
+	rec := sampleRecord("r:explicit")
+	rec.Bytes = 999 // deliberately NOT len(rec.Text)
+	if rec.Bytes == len(rec.Text) {
+		t.Fatal("the fixture must disagree with len(Text) to prove anything")
+	}
+	s.PutRecord(rec)
+
+	lines := storeLines(t, path)
+	if len(lines) != 1 {
+		t.Fatalf("store file has %d lines, want 1", len(lines))
+	}
+	if !strings.Contains(lines[0], `"bytes":999`) {
+		t.Errorf("persisted line = %s, want the caller's \"bytes\":999 verbatim", lines[0])
+	}
+	if in, ok := s.GetRecord(rec.ID); !ok || in.Bytes != 999 {
+		t.Errorf("in-memory Bytes = %+v (%v), want the caller's 999", in, ok)
+	}
+
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatalf("reopen error = %v", err)
+	}
+	got, ok := reopened.GetRecord(rec.ID)
+	if !ok {
+		t.Fatal("the record must reload")
+	}
+	if got.Bytes != 999 {
+		t.Errorf("reloaded Bytes = %d, want 999 (the back-fill must not overwrite a set value)", got.Bytes)
+	}
 }

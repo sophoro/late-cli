@@ -16,6 +16,39 @@ import (
 	"time"
 )
 
+// RecoverySink receives durable hints about work that has just been
+// committed, so a crashed process can be resumed. It is implemented by
+// *recovery.Checkpointer. session declares the interface rather than
+// importing internal/recovery so the dependency arrow stays one-way;
+// every method must be safe to call on the zero/noop implementation.
+type RecoverySink interface {
+	// TurnCommitted records an assistant message with tool_calls that has
+	// reached the history while none of its results have — the exact window a
+	// crash between the two executor commit sites opens.
+	TurnCommitted(toolCallIDs []string, historyLen int)
+	// ToolResult records one tool call's outcome (failure included).
+	ToolResult(toolCallID, toolName, result string, toolErr error)
+	// SubagentStarted records a spawned child: ID, agent type and goal.
+	SubagentStarted(childID, agentType, goal string)
+	// SubagentFinished records a child's death and its final output.
+	SubagentFinished(childID, agentType, output string, runErr error)
+	// Todos snapshots the whole todo list; the last record wins.
+	Todos(items []common.TodoItem)
+}
+
+// noopRecoverySink is the package-level no-op implementation stored at
+// construction and returned by RecoverySink when no real sink has been set.
+// Its existence is what lets the executor/agent call sites invoke sink methods
+// without a nil check: a session started without a journal behaves exactly as
+// it did before journals existed. Every body is deliberately empty.
+type noopRecoverySink struct{}
+
+func (noopRecoverySink) TurnCommitted([]string, int)                    {}
+func (noopRecoverySink) ToolResult(string, string, string, error)       {}
+func (noopRecoverySink) SubagentStarted(string, string, string)         {}
+func (noopRecoverySink) SubagentFinished(string, string, string, error) {}
+func (noopRecoverySink) Todos([]common.TodoItem)                        {}
+
 // Session manages the chat state and interacts with the LLM client.
 type Session struct {
 	clientMu              sync.RWMutex
@@ -91,6 +124,14 @@ type Session struct {
 	contextHandedOff atomic.Bool
 	tokenCalMu       sync.Mutex
 	tokenCalRatio    float64
+
+	// recovery is the crash-journal sink (nil-safe by accessor contract: the
+	// getter never returns nil, so call sites need no guard). It gets its own
+	// recoveryMu rather than reusing clientMu (which guards unrelated state)
+	// or historyMu (held across saveAndNotify — a sink call must never
+	// serialize behind history disk I/O, nor run under historyMu at all).
+	recoveryMu sync.RWMutex
+	recovery   RecoverySink
 }
 
 func New(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string, useTools bool) *Session {
@@ -1069,6 +1110,37 @@ func (s *Session) SetClient(c *client.Client) {
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	s.client = c
+}
+
+// RecoverySink returns the crash-journal sink for this session.
+//
+// It NEVER returns nil: when no sink has been installed (the default, and the
+// case whenever a journal could not be opened) it returns the package-level
+// noopRecoverySink, whose methods do nothing. That is deliberate — it lets the
+// ~5 executor/agent call sites write `sess.RecoverySink().ToolResult(...)` with
+// no nil check and no per-call error path. The nil-receiver guards inside
+// *recovery.Checkpointer are a second layer of defence, not the mechanism.
+func (s *Session) RecoverySink() RecoverySink {
+	s.recoveryMu.RLock()
+	defer s.recoveryMu.RUnlock()
+	if s.recovery == nil {
+		return noopRecoverySink{}
+	}
+	return s.recovery
+}
+
+// SetRecoverySink installs (or, with nil, removes) the crash-journal sink.
+// Passing nil stores the noop implementation rather than a nil interface, so
+// RecoverySink keeps its never-nil contract. Callers pass
+// recovery.NewCheckpointer(j), which may itself be nil when the journal failed
+// to open — a nil *recovery.Checkpointer is a valid no-op sink.
+func (s *Session) SetRecoverySink(sink RecoverySink) {
+	if sink == nil {
+		sink = noopRecoverySink{}
+	}
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
+	s.recovery = sink
 }
 
 func (s *Session) IsLlamaCPP() bool {

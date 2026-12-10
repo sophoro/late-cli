@@ -333,12 +333,18 @@ func TestCompactContextElidesToolResultWithStoreRoundTrip(t *testing.T) {
 	segs5 := segs[5]
 	runText := segs5[0].Text
 	id := compaction.ContentID(runText, "", "r")
-	pointer := compaction.FormatPointer(compaction.Pointer{
-		ID:      id,
-		Lines:   &[2]int{segs5[0].LineStart, segs5[0].LineEnd},
-		Tokens:  segs5[0].Tokens,
-		Summary: compaction.Summarise(runText, compaction.SummaryMaxChars),
+	kind := compaction.RunKind([]compaction.SegmentKind{segs5[0].Kind})
+	pointer := compaction.PointerLine(compaction.PointerInfo{
+		ID:          id,
+		StartLine:   segs5[0].LineStart,
+		EndLine:     segs5[0].LineEnd,
+		Bytes:       len(runText),
+		Kind:        kind,
+		Purpose:     compaction.PurposeFor(kind, runText),
+		Tokens:      segs5[0].Tokens,
+		Description: compaction.Summarise(runText, compaction.SummaryMaxChars),
 	})
+	t.Logf("pointer: %s", pointer)
 	want := pointer + "\n" + segs5[1].Text + segs5[2].Text
 	if got := s.History[5].Content.Text; got != want {
 		t.Fatalf("compacted tool result mismatch:\n got %q\nwant %q", truncateRunes(got, 200), truncateRunes(want, 200))
@@ -459,8 +465,13 @@ func TestCompactContextStoresRecordMetadata(t *testing.T) {
 	if !ok {
 		t.Fatalf("reopened store must hold the history record for %s", id)
 	}
-	if !reflect.DeepEqual(rec2, rec) {
-		t.Errorf("reopened record = %+v, want %+v", rec2, rec)
+	// The persisted line now records the exact byte size of the archived text,
+	// so a reopened record reports it; the in-memory record still doesn't (the
+	// back-fill only touches the marshal copy) — that asymmetry is intended.
+	wantReopened := *rec
+	wantReopened.Bytes = len(runText)
+	if !reflect.DeepEqual(rec2, &wantReopened) {
+		t.Errorf("reopened record = %+v, want %+v", rec2, &wantReopened)
 	}
 }
 
@@ -2877,7 +2888,12 @@ func TestSessionCompactContextCacheEconomicsGuard(t *testing.T) {
 
 	sDecline, storeDecline := mk()
 	repDecline, err := sDecline.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, storeDecline, CompactionOptions{
-		OutdatedReason:      func(id string) string { if id == "c_small" { return "superseded" }; return "" },
+		OutdatedReason: func(id string) string {
+			if id == "c_small" {
+				return "superseded"
+			}
+			return ""
+		},
 		Economics:           econ,
 		ContextUsagePercent: 60,
 	})
@@ -2900,7 +2916,12 @@ func TestSessionCompactContextCacheEconomicsGuard(t *testing.T) {
 	// Same history & economics, but usage >= PressurePercent (85 >= 80) -> commits!
 	sPressure, storePressure := mk()
 	repPressure, err := sPressure.CompactContext(context.Background(), &stubScorer{fallback: 0.9}, storePressure, CompactionOptions{
-		OutdatedReason:      func(id string) string { if id == "c_small" { return "superseded" }; return "" },
+		OutdatedReason: func(id string) string {
+			if id == "c_small" {
+				return "superseded"
+			}
+			return ""
+		},
 		Economics:           econ,
 		ContextUsagePercent: 85,
 	})

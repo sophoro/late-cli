@@ -212,6 +212,9 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 			if t := sess.Registry.Get(tc.Function.Name); t != nil {
 				if _, ok := t.(*tool.ShellTool); ok {
 					result := "shell command requires explicit approval before execution"
+					// recovery: deliberately NOT journalled. The tool never
+					// ran, so recording a result here would hide the very
+					// dangling-call state recovery must detect and repair.
 					if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 						return err
 					}
@@ -221,6 +224,8 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 		}
 
 		result, err := runToolCall(runner, ctx, tc)
+		// keep the panic-derived failure typed before the save below shadows err
+		toolErr := err
 		if err != nil {
 			result = fmt.Sprintf("Error executing tool %s: %v", tc.Function.Name, err)
 		}
@@ -237,7 +242,12 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 		if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 			return err
 		}
+		// recovery: journalled only AFTER the result is durable, so a crash
+		// before the save leaves the call dangling (and repairable) instead of
+		// falsely answered. toolErr keeps a panic/failure recorded as a failure.
+		sess.RecoverySink().ToolResult(tc.ID, tc.Function.Name, result, toolErr)
 	}
+	journalTodos(sess)
 	return nil
 }
 
@@ -736,6 +746,12 @@ func RunLoop(
 		if err := sess.AddAssistantMessageWithTools(acc.Content, acc.Reasoning, acc.ToolCalls); err != nil {
 			return "", fmt.Errorf("failed to save history: %w", err)
 		}
+		// recovery: the turn is durable from this point on, so its tool_call
+		// ids are journalled BEFORE any of them executes. A crash in the
+		// window between this save and the first ToolResult below is exactly
+		// the dangling-call state recovery repairs. Deliberately after the
+		// save: a turn that never reached disk must never be journalled.
+		sess.RecoverySink().TurnCommitted(toolCallIDs(acc.ToolCalls), len(sess.History))
 
 		if onEndTurn != nil {
 			onEndTurn()
@@ -778,6 +794,42 @@ func RunLoop(
 	}
 
 	return lastContent + "\n\n(Terminated due to max turns limit)", nil
+}
+
+// toolCallIDs returns the ids of an assistant turn's tool calls, or nil when
+// there were none, so the recovery journal can later tell which calls were
+// committed but never answered.
+func toolCallIDs(calls []client.ToolCall) []string {
+	if len(calls) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(calls))
+	for _, tc := range calls {
+		if tc.ID == "" {
+			continue
+		}
+		ids = append(ids, tc.ID)
+	}
+	return ids
+}
+
+// journalTodos snapshots the orchestrator todo list into the recovery journal.
+// It runs ONCE PER TOOL BATCH (not per message, and not per tool call): the
+// list changes at most a few times per turn, and a snapshot per batch bounds
+// journal growth while still surviving a crash. The snapshot is required
+// because the list lives only in memory (a shared *[]tool.Todo owned by the
+// todo tools) and is lost with the process; the last record wins.
+func journalTodos(sess *session.Session) {
+	if sess == nil || sess.Registry == nil {
+		return
+	}
+	sink := sess.RecoverySink()
+	for _, t := range sess.Registry.All() {
+		if p, ok := t.(common.TodoProvider); ok {
+			sink.Todos(p.GetTodos())
+			return
+		}
+	}
 }
 
 // lastToolResults returns the contents of the last n tool-result messages in

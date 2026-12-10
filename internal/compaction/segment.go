@@ -512,3 +512,167 @@ func AtomicDecisionScores(segs []Segment, scores, floors []float64) (decide, dec
 	}
 	return decide, decFloors
 }
+
+// kindSpecificity ranks the content kinds from most to least informative
+// when one has to describe content that is several kinds at once. The order
+// is the "what would a reader need to know first" order, and it follows the
+// classifier's own most-specific-first order: a fenced block is a fenced
+// block whatever is inside it, a trace is a trace even where prose
+// outnumbers it, a parseable document beats a log that merely mentions one.
+// Unknown kinds rank below text, so a kind outside the constant set never
+// wins a description.
+func KindSpecificity(k SegmentKind) int {
+	switch k {
+	case KindDiff:
+		return 7
+	case KindStacktrace:
+		return 6
+	case KindCode:
+		return 5
+	case KindJSON:
+		return 4
+	case KindTable:
+		return 3
+	case KindLog:
+		return 2
+	case KindText:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// RunKind is the single content kind that describes a run of segments whose
+// kinds are kinds: the MOST SPECIFIC kind present, not the majority kind.
+//
+// Why most specific and not majority: a run's pointer is the only thing a
+// reader has left, and the useful fact is the sharpest thing the run
+// contained. A run that is 90 % prose and 10 % panic trace is a stand-in for
+// a trace — someone expanding it wants the failure, and describing it as
+// "text" would tell them nothing they could not guess. Empty input has no
+// kind, so it returns "" (and the pointer omits kind=) rather than
+// inventing KindText for content that was never classified.
+func RunKind(kinds []SegmentKind) SegmentKind {
+	var best SegmentKind
+	for _, k := range kinds {
+		if KindSpecificity(k) > KindSpecificity(best) {
+			best = k
+		}
+	}
+	return best
+}
+
+// PurposeFor names, in a few words, what content of this kind was doing for
+// the agent — the pointer's for= clause. Deterministic and offline: no LLM
+// call, because the clause rides in every pointer line, and a judgement
+// costing a round trip per elided run is not a description, it is a second
+// scoring pass. Kind-specific heuristics over text the caller already holds
+// are enough to separate a failing test log from a build log from generic
+// command output.
+//
+// KindText yields "" — prose gets a description, not a purpose; inventing a
+// label for "the agent was reading English" would make the clause mean
+// nothing. Everything else goes through SanitizePointerToken, so no phrase
+// can carry a space or a quote into the line.
+func PurposeFor(k SegmentKind, text string) string {
+	switch k {
+	case KindDiff:
+		// A patch whose body names both sides ("+++ b/file") is a diff that
+		// was APPLIED or proposed as an edit, which is a materially different
+		// thing to have lost than a diff the agent merely looked at.
+		if strings.Contains(text, "+++ ") {
+			return SanitizePointerToken("patch_applied")
+		}
+		return SanitizePointerToken("diff_output")
+	case KindStacktrace:
+		// The failure line itself is the purpose here: a reader scanning a
+		// compacted transcript reads "for=panic_runtime_error" far better
+		// than "for=stacktrace", and the first failure line is the one that
+		// names the failure.
+		return SanitizePointerToken(failureLinePhrase(text))
+	case KindCode:
+		return SanitizePointerToken("fenced_source")
+	case KindJSON:
+		return SanitizePointerToken("json_document")
+	case KindTable:
+		return SanitizePointerToken("tabular_output")
+	case KindLog:
+		return SanitizePointerToken(logPurpose(text))
+	case KindText:
+		return ""
+	default:
+		return ""
+	}
+}
+
+// stackTracePurposeRunes caps the stacktrace purpose phrase. A frame line is
+// free text of arbitrary width (Java frames routinely run past 120 columns);
+// the clause stays readable only if it is a phrase, so the line is cut well
+// short of the sanitizer's own ceiling.
+const stackTracePurposeRunes = 48
+
+// failureLinePhrase returns the first line of text that actually names a
+// failure: a Go panic, a "Traceback (most recent call last)" header, an
+// Error/ERROR/err<line> marker, or a stack frame ("at pkg.File(tool.go:42)",
+// indented Java "\tat com.Foo.bar(Foo.java:9)" — the indent is trimmed, which
+// is exactly the case the classifier also handles). Falls back to the first
+// non-blank line so the phrase is never empty for a non-empty trace, and the
+// result is cut to stackTracePurposeRunes.
+func failureLinePhrase(text string) string {
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "panic") || strings.Contains(lower, "traceback") ||
+			strings.Contains(line, "Error") || strings.HasPrefix(lower, "error") ||
+			strings.HasPrefix(line, "at ") || strings.Contains(lower, "exception") {
+			return trimRunes(line, stackTracePurposeRunes)
+		}
+	}
+	for _, raw := range strings.Split(text, "\n") {
+		if line := strings.TrimSpace(raw); line != "" {
+			return trimRunes(line, stackTracePurposeRunes)
+		}
+	}
+	return ""
+}
+
+// logPurpose discriminates the three log flavours an agent loses: a test
+// run's output (the one a reader most often wants back, characterised by
+// go-test's "=== RUN"/"--- FAIL:" markers or a passing "ok  \tpkg" line), a
+// build/compile transcript, and plain command output. Test markers are
+// checked first because a test run interleaves build lines with them, and a
+// build line in a failing test's output must not relabel it as a build.
+func logPurpose(text string) string {
+	switch {
+	case strings.Contains(text, "--- FAIL:"),
+		strings.Contains(text, "=== RUN"),
+		strings.Contains(text, "ok \t"),
+		strings.Contains(text, "ok  \t"):
+		return "test_output"
+	case strings.Contains(text, "Building"),
+		strings.Contains(text, "Compiling"),
+		strings.Contains(text, "go: downloading"),
+		strings.Contains(text, "npm "),
+		strings.Contains(text, "cargo build"),
+		strings.Contains(text, "make: "):
+		return "build_output"
+	default:
+		return "command_output"
+	}
+}
+
+// trimRunes cuts s to at most n runes and flattens its whitespace, so a
+// phrase derived from a source line cannot carry a tab or a stray run of
+// spaces into a pointer (SanitizePointerToken would collapse it anyway; this
+// keeps the cap a rune cap on the visible phrase rather than on filler).
+func trimRunes(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n])
+}
