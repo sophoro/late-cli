@@ -16,8 +16,14 @@ import (
 	"sync"
 )
 
-// projectMemoryMu guards projectMemoryRoot, the process-wide project-memory
-// root installed by the binary at startup.
+// projectMemoryMu guards the process-wide project-memory holder: the root whose
+// .late/ memory is rendered into every subagent prompt, and the session focus
+// set that decides WHICH learnings that render surfaces.
+//
+// ONE lock for both, deliberately: root and focus are two halves of one decision
+// ("what memory does a child get, selected for what?"), the OFF switch has to
+// clear both together, and a second package-level knob with a second mutex would
+// only add a window in which the two disagree.
 //
 // A package-level knob rather than another positional parameter of
 // NewSubagentOrchestrator on purpose: this function already takes twelve
@@ -26,8 +32,9 @@ import (
 // (SetToolResultCompactor, SetHandoffPercentProvider): set once before any
 // spawn, replaceable, read under a lock because subagents spawn concurrently.
 var (
-	projectMemoryMu   sync.RWMutex
-	projectMemoryRoot string
+	projectMemoryMu    sync.RWMutex
+	projectMemoryRoot  string
+	projectMemoryFocus projectmem.FocusSet
 )
 
 // SetProjectMemoryRoot installs the project root whose .late/ memory is
@@ -35,10 +42,19 @@ var (
 // the feature off, so every caller that never sets it sees exactly the prompts
 // it sees today. Set it once, before the first spawn; concurrent spawns read
 // the value under a lock.
+//
+// "" also clears the installed focus set, because "off" has to mean exactly one
+// thing: a focus set left behind by an earlier SetProjectMemoryFocus would
+// otherwise outlive the memory it selects from, and the round trip
+// root → "" → root would silently resume with a stale topic (the pinned
+// TestSetProjectMemoryRootRoundTrip reading of "off").
 func SetProjectMemoryRoot(root string) {
 	projectMemoryMu.Lock()
 	defer projectMemoryMu.Unlock()
 	projectMemoryRoot = root
+	if root == "" {
+		projectMemoryFocus = projectmem.FocusSet{}
+	}
 }
 
 // ProjectMemoryRoot returns the installed project-memory root, "" when the
@@ -47,6 +63,35 @@ func ProjectMemoryRoot() string {
 	projectMemoryMu.RLock()
 	defer projectMemoryMu.RUnlock()
 	return projectMemoryRoot
+}
+
+// SetProjectMemoryFocus installs the SESSION-wide focus set — the ambient
+// retrieval focus of the orchestrator run, derived once by cmd/late from the
+// plan file and the user's initial prompt. It is the fallback for a child that
+// has nothing to derive its own focus from: a spawn with no ctx_files and an
+// empty goal still gets memory selected for what the run is about, rather than
+// the undifferentiated tail.
+//
+// f is stored by value, but its Terms map is shared with the caller, so the
+// caller must treat a FocusSet it installed as immutable — which
+// projectmem.DeriveFocusSet's output is (and which the child path below never
+// mutates either: it builds a fresh set per spawn). The zero FocusSet means "no
+// focus" and renders the block RenderBlock has always produced.
+func SetProjectMemoryFocus(f projectmem.FocusSet) {
+	projectMemoryMu.Lock()
+	defer projectMemoryMu.Unlock()
+	projectMemoryFocus = f
+}
+
+// projectMemoryFocusSet returns the installed session focus set — the zero
+// FocusSet when none was installed, which is the same as the feature having no
+// declared topic. Unexported on purpose: the focus is only meaningful together
+// with a root at the injection site, and exporting it would invite a caller to
+// rank memory against a root it did not install.
+func projectMemoryFocusSet() projectmem.FocusSet {
+	projectMemoryMu.RLock()
+	defer projectMemoryMu.RUnlock()
+	return projectMemoryFocus
 }
 
 // NewSubagentOrchestrator creates a new BaseOrchestrator for a subagent.
@@ -180,7 +225,7 @@ func NewSubagentOrchestrator(
 	// files, which are specific to this task and therefore stay closest to the
 	// goal that leads the message. Appended only when there is something to
 	// say: an empty section must not add a heading or stray blank lines.
-	if mem := projectMemorySection(ProjectMemoryRoot()); mem != "" {
+	if mem := projectMemorySectionFor(ProjectMemoryRoot(), childMemoryFocus(goal, ctxFiles)); mem != "" {
 		initialMsg += "\n\n" + mem
 	}
 	initialMsg = strings.TrimRight(initialMsg, "\r\n")
@@ -213,29 +258,100 @@ func NewSubagentOrchestrator(
 	return child, nil
 }
 
-// projectMemorySection renders the shared project memory for a subagent
-// prompt. It is deliberately best-effort: project memory is a convenience,
-// so an unreadable NOTES.md or a corrupt learnings tail degrades to no
-// section rather than failing a run that was otherwise fine. An empty root
-// means the feature is off (-project-memory=false / LATE_PROJECT_MEMORY=off).
+// projectMemorySection renders the shared project memory for a subagent prompt
+// with NO focus set. It is the pinned legacy behaviour — the exact bytes
+// projectmem.RenderBlock has always produced at the subagent budget — and is
+// kept as the one-line delegation below rather than as a second renderer, so
+// "no focus" has one definition here instead of two that can drift.
 //
-// The reads are LoadNotes(root, projectmem.NotesBudget) followed by
-// TailLearnings(root, projectmem.MaxLearnings, 0) — projectmem.RenderBlock
-// performs exactly that pair and swallows both errors itself (they are
-// reported by `late project status`, which is the surface that exists to
-// diagnose them), so this helper has no error to return and a subagent prompt
-// can never fail because of them. RenderBlock also returns "" when there is
-// nothing to render, which is what lets the caller skip the section entirely.
+// See projectMemorySectionFor for the full contract; a real spawn goes through
+// childMemoryFocus and calls that one directly.
+func projectMemorySection(root string) string {
+	return projectMemorySectionFor(root, projectmem.FocusSet{})
+}
+
+// projectMemorySectionFor renders the shared project memory for a subagent
+// prompt, selecting learnings for `f`. It is deliberately best-effort: project
+// memory is a convenience, so an unreadable NOTES.md or a corrupt learnings
+// tail degrades to no section rather than failing a run that was otherwise
+// fine. An empty root means the feature is off (-project-memory=false /
+// LATE_PROJECT_MEMORY=off); an EMPTY focus set means the run declared no topic,
+// which projectmem.RenderBlockForFocus renders byte-identically to RenderBlock.
+//
+// The reads are LoadNotes(root, projectmem.NotesBudget) followed by the
+// learnings tail — RenderBlockForFocus performs that pair and swallows the read
+// errors itself (they are reported by `late project status`, which is the
+// surface that exists to diagnose them), so this helper has no error to return
+// and a subagent prompt can never fail because of them. It also returns "" when
+// there is nothing to render, which is what lets the caller skip the section
+// entirely.
 //
 // The render budget is HALF the orchestrator's — projectmem.NotesBudget/2 —
 // because a subagent works on one narrow task: shared memory that was sized
 // for the orchestrator's own prompt would dominate a child's much shorter one
-// and crowd out the goal and context files it was spawned for.
-func projectMemorySection(root string) string {
+// and crowd out the goal and context files it was spawned for. The relevance
+// section that a non-empty focus set adds is capped inside projectmem at
+// min(RelevanceBudget, budget/4) of THAT half — a quarter of the child's half,
+// i.e. 1 KiB — so selecting for relevance can never evict the curated notes.
+func projectMemorySectionFor(root string, f projectmem.FocusSet) string {
 	if root == "" {
 		return ""
 	}
-	return projectmem.RenderBlock(root, projectmem.NotesBudget/2)
+	return projectmem.RenderBlockForFocus(root, f, projectmem.NotesBudget/2)
+}
+
+// childMemoryFocus derives the focus set for ONE child from the two things a
+// spawn owns: its goal (as text) and its ctx_files (as paths).
+//
+// Per child, never shared, because that pair is the highest-value relevance
+// signal the process has: a subagent is spawned against specific files for one
+// specific job, so the learnings worth showing it are the ones naming those
+// files, not the ones naming whatever the orchestrator's prompt happened to
+// mention. The process-wide session focus is used only as the FALLBACK for a
+// child that said nothing at all — an Empty() derivation, e.g. a goal-less
+// spawn, or one whose ctx_files were all paths OUTSIDE the project root and so
+// have no repo-relative form at all — which is what keeps a bare
+// `spawn_subagent{goal: ""}` from degrading to the undifferentiated tail.
+//
+// THE ROOT PASSED HERE IS THE CONVERSION POINT, and it is the whole reason the
+// child tier can fire at all: ctx_files arrive ABSOLUTE
+// ("/workspace/internal/tui/state.go" — the spawn tool's arguments, an editor
+// buffer, the CLI cwd), while a learning is keyed by a REPO-RELATIVE path
+// because projectmem.NormalizePaths refuses to store an absolute one. Handed
+// over unmapped, every ctx_file was dropped by the normaliser, the child's
+// focus set came out Empty(), and the spawn silently fell back to the session
+// focus — i.e. the child-specific relevance tier never ranked anything.
+// projectmem.RelativizePath (applied inside DeriveFocusSet via FocusOptions.Root)
+// is what makes the two spellings meet; the root is the same one the mutex-
+// guarded holder already publishes, read through its accessor so this cannot
+// disagree with the root the section is rendered against. A path outside that
+// root still yields "" and is rejected, so nothing leaks a home layout.
+//
+// DeriveFocusSet does no git, no clock and no config work (its only possible
+// filesystem touch is RelativizePath's best-effort EvalSymlinks retry for an
+// absolute path that did not match the root directly — see there), so this
+// costs a goal's worth of tokenising on the spawn path. The recover is
+// the degradation law in code: focus selection may only ever IMPROVE the
+// injected block, and a panic inside it must cost a child its relevance section
+// rather than its spawn — the runner in cmd/late re-panics, so an escaping
+// panic here would take the process down over a prompt nicety.
+func childMemoryFocus(goal string, ctxFiles []string) (f projectmem.FocusSet) {
+	defer func() {
+		if r := recover(); r != nil {
+			// No focus at all is the OLD behaviour: RenderBlockForFocus with an
+			// empty set is RenderBlock, byte for byte.
+			f = projectmem.FocusSet{}
+		}
+	}()
+	f = projectmem.DeriveFocusSet(projectmem.FocusOptions{
+		Root:  ProjectMemoryRoot(),
+		Paths: ctxFiles,
+		Texts: []string{goal},
+	})
+	if f.Empty() {
+		return projectMemoryFocusSet()
+	}
+	return f
 }
 
 func FormatToolConfirmPrompt(tc client.ToolCall) string {

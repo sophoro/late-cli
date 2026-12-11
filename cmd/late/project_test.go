@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -568,5 +569,619 @@ func TestProjectStatusShowsSavedStateSession(t *testing.T) {
 	// projectTSLayout actually uses.
 	if !regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`).MatchString(line) {
 		t.Errorf("state line does not carry a %q timestamp: %q", "2006-01-02 15:04:05", line)
+	}
+}
+
+// projectLearnSeed builds a fixture by driving the REAL `learn` verb and fails
+// the test if the seed itself did not exit 0: a fixture that silently wrote
+// nothing would turn every later `search` assertion into a pass about nothing.
+//
+// Flags go BEFORE the text because `learn` parses with a native flag.FlagSet, so
+// everything after the first non-flag word IS the fact, dashes included. That
+// asymmetry with `search` (whose flags may appear on either side of the query,
+// thanks to splitProjectSearchArgs) is part of the contract, and a fixture
+// written as `learn "<text>" -key K` would document the opposite.
+func projectLearnSeed(t *testing.T, root string, args ...string) string {
+	t.Helper()
+	code, stdout, stderr := runProject(t, root, "", append([]string{"learn"}, args...)...)
+	if code != 0 {
+		t.Fatalf("seed `learn %v` exit code = %d, want 0: stdout=%q stderr=%q", args, code, stdout, stderr)
+	}
+	return stdout
+}
+
+// projectLogRecords decodes learnings.jsonl so a test can assert what reached
+// disk rather than what was printed. `already recorded` and `recorded 1
+// learning` are competing claims about a write, and only the file's line count
+// can adjudicate them.
+func projectLogRecords(t *testing.T, root string) []projectmem.Learning {
+	t.Helper()
+	data, err := os.ReadFile(projectmem.LearningsPath(root))
+	if err != nil {
+		t.Fatalf("reading learnings.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	out := make([]projectmem.Learning, 0, len(lines))
+	for i, line := range lines {
+		var rec projectmem.Learning
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("learnings.jsonl line %d is not a projectmem.Learning: %v\n%s", i+1, err, line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// The two honesty headers `search` may print, pinned as the exact strings
+// production writes: the whole point of the pair is that a reader cannot
+// mistake one for the other.
+const (
+	projectRankedHeader  = "Ranked by relevance, best first."
+	projectRecencyHeader = "NOT ranked by relevance"
+
+	// projectSupersedeFacet is the -key used by the fixtures that need a slot
+	// with two records in it.
+	projectSupersedeFacet = "podman-sync"
+)
+
+// TestProjectSearchPopulatedRootPrintsHonestyNoteAndHit covers the positive text
+// path. Three claims must be on the screen together: WHICH project was
+// searched, whether the order means relevance, and what the scorer caveated.
+//
+// The fixture writes one keyed pair through the real write path, so the older
+// record is superseded at read time and Query's Note reports "1 superseded" on
+// EVERY branch, ranked or not. That keeps the `note:` assertion non-vacuous: it
+// cannot be satisfied by an empty Note the renderer skipped, and it is exactly
+// the number a reader needs in order to know the list is not showing both
+// halves of one slot.
+func TestProjectSearchPopulatedRootPrintsHonestyNoteAndHit(t *testing.T) {
+	root := t.TempDir()
+	projectLearnSeed(t, root, "-key", projectSupersedeFacet, "-kind", "gotcha",
+		"-path", "cmd/late/project.go", "podman test copies the .late dir back out of the container")
+	projectLearnSeed(t, root, "-key", projectSupersedeFacet, "podman test now bind-mounts .late read-only")
+
+	code, stdout, stderr := runProject(t, root, "", "search", "podman")
+	if code != 0 {
+		t.Fatalf("search exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if stderr != "" {
+		t.Errorf("text mode wrote to stderr (the root line belongs on stdout): %q", stderr)
+	}
+	if !strings.Contains(stdout, root) {
+		t.Errorf("search did not name the resolved root:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "search: text=podman") {
+		t.Errorf("search did not echo the query it ran:\n%s", stdout)
+	}
+
+	// Exactly one honesty header: both would contradict each other, and neither
+	// would leave the reader to infer a ranking from a bare list.
+	hasRanked := strings.Contains(stdout, projectRankedHeader)
+	hasRecency := strings.Contains(stdout, projectRecencyHeader)
+	if hasRanked == hasRecency {
+		t.Errorf("expected exactly one honesty header (ranked=%v, recency=%v):\n%s", hasRanked, hasRecency, stdout)
+	}
+
+	// The Note is ALWAYS printed, and here it must be the supersede count.
+	if !strings.Contains(stdout, "note:") || !strings.Contains(stdout, "superseded") {
+		t.Errorf("search did not print Query's supersede caveat:\n%s", stdout)
+	}
+
+	// The survivor is listed and the record it shadows is not: that is the
+	// read-time collapse reaching the terminal, and it holds on both branches.
+	if !strings.Contains(stdout, "bind-mounts .late read-only") {
+		t.Errorf("search did not print the newest record for the key:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "copies the .late dir back") {
+		t.Errorf("search printed a superseded record as if it were current:\n%s", stdout)
+	}
+}
+
+// TestProjectSearchEmptyRootIsFriendlyAndCreatesNothing is the read-only rule for
+// the newest verb. "Nothing recorded yet" is exit 0 so `search && next-step`
+// keeps going on a young project, and it must not initialise `.late`: the
+// directory is committed, so a diagnostic that dirties a checkout makes
+// "has anything been written here?" unanswerable the second time it is asked.
+func TestProjectSearchEmptyRootIsFriendlyAndCreatesNothing(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "search", "podman")
+	if code != 0 {
+		t.Fatalf("search on an empty memory exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "no learnings recorded yet") {
+		t.Errorf("search did not give the friendly empty-memory message:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "late project learn") {
+		t.Errorf("the empty-memory message does not say how to record one:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "could not be read") {
+		t.Errorf("an absent memory was reported as unreadable:\n%s", stdout)
+	}
+	if stderr != "" {
+		t.Errorf("an empty memory wrote to stderr:\n%s", stderr)
+	}
+	if _, err := os.Stat(projectmem.Dir(root)); !os.IsNotExist(err) {
+		t.Errorf("search created %s: stat err = %v, want os.ErrNotExist", projectmem.Dir(root), err)
+	}
+}
+
+// TestProjectSearchJSONCarriesExactlyOneDocumentOnStdout pins the pipe contract,
+// which is the entire reason --json exists: `search --json | jq` requires stdout
+// to hold ONE parseable document and nothing else — no root line, no prose, no
+// second value. The root and the Note are still said, on stderr, because a
+// caveat nobody sees silently upgrades a fallback into an answer.
+func TestProjectSearchJSONCarriesExactlyOneDocumentOnStdout(t *testing.T) {
+	root := t.TempDir()
+	projectLearnSeed(t, root, "-key", projectSupersedeFacet, "-kind", "gotcha",
+		"-path", "cmd/late/project.go", "podman test copies the .late dir back out of the container")
+	projectLearnSeed(t, root, "-key", projectSupersedeFacet, "podman test now bind-mounts .late read-only")
+	projectLearnSeed(t, root, "unrelated fact about the release checklist")
+
+	// Decoded into a LOCAL struct rather than production's, so the wire names are
+	// pinned from the consumer's side: renaming `ranked` to `Ranked` or dropping
+	// `superseded` breaks the caller this document exists for.
+	type hitDoc struct {
+		TS     string   `json:"ts"`
+		Source string   `json:"source"`
+		Text   string   `json:"text"`
+		Score  float64  `json:"score"`
+		Why    string   `json:"why"`
+		Key    string   `json:"key"`
+		Kind   string   `json:"kind"`
+		Paths  []string `json:"paths"`
+		Tags   []string `json:"tags"`
+	}
+	type searchDoc struct {
+		Ranked     bool     `json:"ranked"`
+		Note       string   `json:"note"`
+		Scanned    int      `json:"scanned"`
+		Total      int      `json:"total"`
+		Superseded int      `json:"superseded"`
+		Limit      int      `json:"limit"`
+		Hits       []hitDoc `json:"hits"`
+	}
+
+	decode := func(stdout string) searchDoc {
+		t.Helper()
+		dec := json.NewDecoder(strings.NewReader(stdout))
+		var doc searchDoc
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatalf("stdout is not one JSON document: %v\n%s", err, stdout)
+		}
+		if dec.More() {
+			t.Fatalf("stdout carries more than one JSON document:\n%s", stdout)
+		}
+		if rest := strings.TrimSpace(stdout[dec.InputOffset():]); rest != "" {
+			t.Errorf("trailing junk after the JSON document: %q", rest)
+		}
+		return doc
+	}
+
+	var first []string
+	for run := 1; run <= 2; run++ {
+		code, stdout, stderr := runProject(t, root, "", "search", "podman", "--json")
+		if code != 0 {
+			t.Fatalf("run %d: exit code = %d, want 0: stderr=%q", run, code, stderr)
+		}
+		doc := decode(stdout)
+
+		// stdout carries the document and NOTHING else. "note: " is the human
+		// rendering and cannot occur inside the document, where the key is
+		// quoted as `"note":`.
+		for _, leak := range []string{"project: " + root, "note: ", "search: text="} {
+			if strings.Contains(stdout, leak) {
+				t.Errorf("run %d: stdout leaked %q; the root and the note belong on stderr:\n%s", run, leak, stdout)
+			}
+		}
+		if !strings.Contains(stderr, root) {
+			t.Errorf("run %d: stderr does not name the searched root:\n%s", run, stderr)
+		}
+		if !strings.Contains(stderr, "note: ") {
+			t.Errorf("run %d: stderr does not carry the Note:\n%s", run, stderr)
+		}
+
+		if doc.Scanned != 3 {
+			t.Errorf("run %d: scanned = %d, want all 3 records read", run, doc.Scanned)
+		}
+		if doc.Superseded != 1 {
+			t.Errorf("run %d: superseded = %d, want the shadowed record reported, not merely implied by a smaller total", run, doc.Superseded)
+		}
+		if doc.Total != 2 {
+			t.Errorf("run %d: total = %d, want the 2 survivors of the supersede collapse", run, doc.Total)
+		}
+		if doc.Limit != 8 {
+			t.Errorf("run %d: limit = %d, want the search default (8)", run, doc.Limit)
+		}
+		if doc.Note == "" {
+			t.Errorf("run %d: note is empty inside the document; the caveats ride with the hits", run)
+		}
+		if len(doc.Hits) == 0 {
+			t.Fatalf("run %d: hits is empty, but the fixture recorded podman twice:\n%s", run, stdout)
+		}
+		for _, h := range doc.Hits {
+			if h.Text == "" || h.Source != projectCLISource {
+				t.Errorf("run %d: hit %+v must carry its text and the cli source", run, h)
+			}
+		}
+		if doc.Ranked {
+			for i := 1; i < len(doc.Hits); i++ {
+				if doc.Hits[i-1].Score < doc.Hits[i].Score {
+					t.Errorf("run %d: a ranked document is not best-first at %d: %+v", run, i, doc.Hits)
+				}
+			}
+		}
+
+		texts := make([]string, 0, len(doc.Hits))
+		for _, h := range doc.Hits {
+			texts = append(texts, h.Text)
+		}
+		if run == 1 {
+			first = texts
+			continue
+		}
+		// Run two is served from the index cache run one wrote. Same log, same
+		// query, same order — or the determinism this package keeps promising
+		// (and the diffs a `--json | diff` consumer relies on) are a lie.
+		if len(texts) != len(first) {
+			t.Fatalf("hit count changed between runs: %d then %d", len(first), len(texts))
+		}
+		for i := range texts {
+			if texts[i] != first[i] {
+				t.Errorf("hit order is not stable across invocations at %d: %q then %q", i, first[i], texts[i])
+			}
+		}
+	}
+}
+
+// TestProjectSearchJSONEncodesNoHitsAsAnArray: "no hits" and "no such field" are
+// different statements to a consumer. Hits is built as an empty slice precisely
+// so an empty answer encodes as [] and not as null — and unlike the text
+// rendering, a `null` here would parse happily into a nil slice and be invisible
+// to every other assertion in this file.
+func TestProjectSearchJSONEncodesNoHitsAsAnArray(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "search", "podman", "--json")
+	if code != 0 {
+		t.Fatalf("searching an empty memory exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, `"hits": []`) {
+		t.Errorf("an empty hit list is not encoded as []:\n%s", stdout)
+	}
+	if strings.Contains(stdout, `"hits": null`) {
+		t.Errorf("an empty hit list is encoded as null:\n%s", stdout)
+	}
+}
+
+// TestProjectSearchWithNoQueryAndNoFilterExitsTwo: an empty query is a legitimate
+// search only when a filter gives it a subject. With neither there is nothing to
+// rank and nothing to narrow, and printing the tail would look like a search
+// result while being `learnings` by another name — so it is refused (exit 2,
+// usage on stderr) rather than answered, and refused before the root is resolved
+// so nothing can be created on the way out.
+func TestProjectSearchWithNoQueryAndNoFilterExitsTwo(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "search")
+	if code != 2 {
+		t.Fatalf("bare `search` exit code = %d, want 2: stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("a usage error printed on stdout:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "needs something to look for") || !strings.Contains(stderr, "usage: late project") {
+		t.Errorf("bare `search` did not explain itself on stderr:\n%s", stderr)
+	}
+	if _, err := os.Stat(projectmem.Dir(root)); !os.IsNotExist(err) {
+		t.Errorf("a usage error created %s: stat err = %v", projectmem.Dir(root), err)
+	}
+}
+
+// TestProjectSearchUnknownKindExitsTwoAndPrintsTheVocabulary: a bad --kind is a
+// command-line mistake, and an unknown kind would ALSO match nothing — printing
+// an empty result would blame the memory for the typo. The vocabulary is printed
+// because "constraint | gotcha | decision | verification | other" is the thing
+// the reader has to choose from, and it is refused before any filesystem access.
+func TestProjectSearchUnknownKindExitsTwoAndPrintsTheVocabulary(t *testing.T) {
+	root := t.TempDir()
+	projectLearnSeed(t, root, "-kind", "gotcha", "a fact with a real kind on it")
+
+	for _, args := range [][]string{
+		{"search", "fact", "--kind", "contrain"},
+		{"search", "--kind", "contrain", "fact"},
+	} {
+		code, stdout, stderr := runProject(t, root, "", args...)
+		if code != 2 {
+			t.Fatalf("`%v` exit code = %d, want 2: stderr=%q", args, code, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("`%v` printed on stdout:\n%s", args, stdout)
+		}
+		for _, kind := range []string{"constraint", "gotcha", "decision", "verification", "other"} {
+			if !strings.Contains(stderr, kind) {
+				t.Errorf("`%v` stderr omits the kind %q:\n%s", args, kind, stderr)
+			}
+		}
+	}
+}
+
+// TestProjectSearchClampsAHugeLimit: --limit is a ceiling that protects the
+// reader, and a request above it is an enthusiastic caller rather than a
+// mistake — 100000 is served as the ceiling, not refused. What MUST change is
+// the number the command reports, in both the header and the JSON document:
+// printing the requested limit would claim a search that did not run.
+func TestProjectSearchClampsAHugeLimit(t *testing.T) {
+	root := t.TempDir()
+	projectLearnSeed(t, root, "podman test bind-mounts .late read-only")
+
+	code, stdout, stderr := runProject(t, root, "", "search", "podman", "--limit", "100000")
+	if code != 0 {
+		t.Fatalf("an over-large --limit exit code = %d, want 0 (clamped, not rejected): stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "limit=50") {
+		t.Errorf("the header does not report the clamped limit:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "limit=100000") {
+		t.Errorf("the header echoes the requested limit instead of the honoured one:\n%s", stdout)
+	}
+
+	// The same number through the JSON field, so `search --json` cannot report a
+	// limit the caller's terminal said something different from.
+	code, stdout, stderr = runProject(t, root, "", "search", "podman", "--limit", "100000", "--json")
+	if code != 0 {
+		t.Fatalf("--json exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	var doc struct {
+		Limit int `json:"limit"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("decoding the search document: %v\n%s", err, stdout)
+	}
+	if doc.Limit != 50 {
+		t.Errorf("JSON limit = %d, want the clamped 50:\n%s", doc.Limit, stdout)
+	}
+}
+
+// TestProjectSearchAbsolutePathInsideRootMatchesRelativeFacets pins the
+// relativisation fix. Stored paths are ALWAYS repo-relative (NormalizePaths
+// refuses to store an absolute one, because a shared memory file must not leak a
+// home layout), while the path a human actually holds is the absolute one the
+// terminal just printed. Without the query-side translation the exact path
+// `late project` itself printed would find nothing — so this asserts the match
+// AND that the record was stored relatively.
+func TestProjectSearchAbsolutePathInsideRootMatchesRelativeFacets(t *testing.T) {
+	root := t.TempDir()
+	const storedRel = "cmd/late/project.go"
+	projectLearnSeed(t, root, "-key", "root-resolution", "-path", storedRel,
+		"the CLI resolves its own project root and prints it on every verb")
+
+	// The stored form, independently: an absolute path must never reach disk.
+	records := projectLogRecords(t, root)
+	if len(records) != 1 || strings.Join(records[0].Paths, ",") != storedRel {
+		t.Fatalf("the record was not stored with the repo-relative path %q: %+v", storedRel, records)
+	}
+
+	code, stdout, stderr := runProject(t, root, "", "search", "-path", filepath.Join(root, storedRel))
+	if code != 0 {
+		t.Fatalf("search -path <absolute inside the root> exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "resolves its own project root") {
+		t.Errorf("the absolute -path did not match the relatively-stored facet:\n%s", stdout)
+	}
+	// The filter is echoed in the form Query matched ON, not the caller's
+	// spelling: the header documents the search that actually ran.
+	if !strings.Contains(stdout, "path="+storedRel) {
+		t.Errorf("the header does not echo the repo-relative filter:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "path="+filepath.Join(root, storedRel)) {
+		t.Errorf("the header echoes the absolute path it rewrote:\n%s", stdout)
+	}
+	// A filter with no query text is a listing, and a listing says recency.
+	if !strings.Contains(stdout, projectRecencyHeader) {
+		t.Errorf("a filtered listing was not labelled as recency:\n%s", stdout)
+	}
+}
+
+// TestProjectSearchPathOutsideRootNamesTheRoot: a path that maps to nothing is
+// OUTSIDE this project, and that is a different fact from Query's
+// "rejected: not repo-relative" — true of the string, wrong about the cause, and
+// a message that sends the user off to rewrite a path that was already right.
+// Nor may the filter be dropped silently, which would answer a wider question
+// than the one asked. So: exit 2, naming the root it is outside.
+func TestProjectSearchPathOutsideRootNamesTheRoot(t *testing.T) {
+	root := t.TempDir()
+	projectLearnSeed(t, root, "-path", "cmd/late/project.go", "a fact about the CLI's own root")
+
+	code, stdout, stderr := runProject(t, root, "", "search", "-path", "/etc/passwd")
+	if code != 2 {
+		t.Fatalf("search -path /etc/passwd exit code = %d, want 2: stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("a refused -path printed on stdout (an unfiltered listing would be the silent-wider bug):\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "outside the project root") || !strings.Contains(stderr, root) {
+		t.Errorf("the refusal does not name the project root it is outside:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "not repo-relative") {
+		t.Errorf("the refusal blames the caller's spelling instead of the root:\n%s", stderr)
+	}
+}
+
+// TestProjectLearnRecordsFacetsAndTheyReachTheListing pins the write side of the
+// facets: -key is the logical slot that lets a later record supersede this one
+// without rewriting the log, -kind says how the fact is to be used, and
+// -path/-tag are the addresses a search and the injected prompt block match
+// against.
+//
+// Asserted on disk AND through `learnings`, because a facet that is stored but
+// never rendered (the `[key]` column) is a facet nobody can see and therefore a
+// facet nobody will use. Both flag spellings are exercised (-path/--tag) since
+// Go's FlagSet accepts either and only one test would catch a regression in the
+// repeatable path.
+func TestProjectLearnRecordsFacetsAndTheyReachTheListing(t *testing.T) {
+	root := t.TempDir()
+
+	out := projectLearnSeed(t, root,
+		"-key", "Build Order", "-kind", "GOTCHA",
+		"-path", "cmd/late/project.go", "-path", "Makefile",
+		"--tag", "CI", "--tag", "podman",
+		"make test must run inside the container or .late is written as root")
+
+	// The write line reports the facets the record SURVIVED with — normalised
+	// ("Build Order" → build-order, "GOTCHA" → gotcha, "CI" → ci) — because
+	// AppendFact owns normalisation and reporting what was merely asked for
+	// would claim facets the record does not have.
+	for _, want := range []string{"key=build-order", "kind=gotcha",
+		"paths=cmd/late/project.go,Makefile", "tags=ci,podman"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the write line does not report %s:\n%s", want, out)
+		}
+	}
+
+	records := projectLogRecords(t, root)
+	if len(records) != 1 {
+		t.Fatalf("learn recorded %d records, want 1", len(records))
+	}
+	rec := records[0]
+	if rec.Key != "build-order" {
+		t.Errorf("stored Key = %q, want the slugified build-order", rec.Key)
+	}
+	if rec.Kind != projectmem.KindGotcha {
+		t.Errorf("stored Kind = %q, want %q", rec.Kind, projectmem.KindGotcha)
+	}
+	if got := strings.Join(rec.Paths, ","); got != "cmd/late/project.go,Makefile" {
+		t.Errorf("stored Paths = %q; a repeated -path must ACCUMULATE, not overwrite", got)
+	}
+	if got := strings.Join(rec.Tags, ","); got != "ci,podman" {
+		t.Errorf("stored Tags = %q; a repeated --tag must ACCUMULATE, not overwrite", got)
+	}
+	if rec.Source != projectCLISource {
+		t.Errorf("stored Source = %q, want %q", rec.Source, projectCLISource)
+	}
+
+	code, stdout, stderr := runProject(t, root, "", "learnings")
+	if code != 0 {
+		t.Fatalf("learnings exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	rows := projectEntryLines(stdout)
+	if len(rows) != 1 {
+		t.Fatalf("learnings printed %d rows, want 1:\n%s", len(rows), stdout)
+	}
+	if !strings.Contains(rows[0], "[build-order]") {
+		t.Errorf("the listing does not render the key — the only hint in a listing that two lines describe the SAME slot: %q", rows[0])
+	}
+	// "[ts] source [key]: text" — the key is inserted BEFORE the colon, so a
+	// test matching "cli:" would fail on every keyed row while a test matching
+	// neither would pass on a row that lost the source.
+	if !strings.Contains(rows[0], "cli [build-order]:") {
+		t.Errorf("the row is not rendered as \"[ts] source [key]: text\": %q", rows[0])
+	}
+}
+
+// TestProjectLearnInvalidKindExitsTwoAndWritesNothing: AppendFact DISCARDS an
+// unknown kind silently, so a human typing "--kind contrain" would otherwise be
+// told the fact was recorded while its facet quietly vanished. The refusal costs
+// exit 2, the vocabulary, and NOTHING on disk — not even the `.late` directory,
+// which is committed by default.
+func TestProjectLearnInvalidKindExitsTwoAndWritesNothing(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "learn", "-kind", "contrain", "a gotcha about fsync ordering")
+	if code != 2 {
+		t.Fatalf("an invalid --kind exit code = %d, want 2: stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("a refused learn printed on stdout:\n%s", stdout)
+	}
+	for _, kind := range []string{"constraint", "gotcha", "decision", "verification", "other"} {
+		if !strings.Contains(stderr, kind) {
+			t.Errorf("the kind refusal omits %q from the vocabulary:\n%s", kind, stderr)
+		}
+	}
+	if _, err := os.Stat(projectmem.Dir(root)); !os.IsNotExist(err) {
+		t.Errorf("a refused learn still created %s: stat err = %v", projectmem.Dir(root), err)
+	}
+}
+
+// TestProjectLearnSameTextIsDedupedWhileSameKeyUpdates pins both halves of the
+// update-vs-duplicate distinction, which is the difference between a log that
+// re-derives one fact forever and a log that records a decision changing:
+//
+//   - The SAME TEXT again is a duplicate: exit 0 (the fact IS recorded, the
+//     caller is not wrong) saying `already recorded`, and the log's line count
+//     must NOT move. A second identical line would make one fact look more
+//     authoritative than it is.
+//   - The SAME KEY with DIFFERENT TEXT is an update, and it MUST append. The log
+//     is never rewritten, so an append is the only way a logical slot can change
+//     at all; declining this one would make the memory un-updatable and is the
+//     bug the pair of assertions exists to catch.
+func TestProjectLearnSameTextIsDedupedWhileSameKeyUpdates(t *testing.T) {
+	root := t.TempDir()
+	const slot = "podman-sync"
+	const text = "podman test bind-mounts .late read-only"
+
+	first := projectLearnSeed(t, root, "-key", slot, text)
+	if !strings.Contains(first, "recorded 1 learning") {
+		t.Errorf("the first learn did not report a write:\n%s", first)
+	}
+	records := projectLogRecords(t, root)
+	if len(records) != 1 {
+		t.Fatalf("the first learn wrote %d records, want 1", len(records))
+	}
+	firstTS := records[0].TS
+
+	// Half one: the identical text again, one more time.
+	code, stdout, stderr := runProject(t, root, "", "learn", "-key", slot, text)
+	if code != 0 {
+		t.Fatalf("a duplicate learn exit code = %d, want 0 (the fact IS recorded): stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "already recorded") {
+		t.Errorf("a duplicate learn did not say `already recorded`:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "recorded 1 learning") {
+		t.Errorf("a duplicate learn claimed a write it did not perform:\n%s", stdout)
+	}
+	// The date printed is the EXISTING record's — the only honest date for a
+	// fact that was recorded earlier.
+	if !strings.Contains(stdout, firstTS) {
+		t.Errorf("`already recorded` does not quote the existing record's ts %q:\n%s", firstTS, stdout)
+	}
+	if again := projectLogRecords(t, root); len(again) != 1 {
+		t.Fatalf("the duplicate learn appended: the log holds %d records, want 1\n%+v", len(again), again)
+	}
+
+	// Half two: same slot, different sentence. This one MUST write.
+	updated := projectLearnSeed(t, root, "-key", slot,
+		"podman test bind-mounts .late read-only because the copy raced the fsync")
+	if !strings.Contains(updated, "recorded 1 learning") {
+		t.Errorf("a same-key different-text learn did not report a write:\n%s", updated)
+	}
+	if strings.Contains(updated, "already recorded") {
+		t.Errorf("an update was declined as a duplicate:\n%s", updated)
+	}
+
+	after := projectLogRecords(t, root)
+	if len(after) != 2 {
+		t.Fatalf("after an update the log holds %d records, want 2 (append-only, never rewritten)", len(after))
+	}
+	if after[0].Key != slot || after[1].Key != slot {
+		t.Errorf("both records must carry the slot they share: %q then %q", after[0].Key, after[1].Key)
+	}
+	if after[0].Text == after[1].Text {
+		t.Errorf("the update appended the same text twice: %q", after[1].Text)
+	}
+
+	// And the update is what search reports, so the pair is visible as one slot
+	// with one current answer rather than two facts of equal standing.
+	code, stdout, stderr = runProject(t, root, "", "search", "fsync")
+	if code != 0 {
+		t.Fatalf("search after the update exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "raced the fsync") {
+		t.Errorf("search did not print the updating record:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "superseded") {
+		t.Errorf("search did not report that the older record for the slot is shadowed:\n%s", stdout)
 	}
 }

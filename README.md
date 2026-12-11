@@ -112,7 +112,7 @@ late expand [-list] [-search <q>] [-explain <id>] [-limit N] [-file] [-out <dir>
 
 ## Surviving a Dead Run (Crash Journals & Project Memory)
 
-Two independent mechanisms keep a killed run from becoming a dead end: a **crash journal** that records what a run actually did, and **project memory** that carries what a project learned across runs.
+Two independent mechanisms keep a killed run from becoming a dead end: a **crash journal** that records what a run actually did, and **[project memory](./docs/project-memory.md)** that carries what a project learned across runs.
 
 ### Crash Journals (`late recover`, `late -recover`)
 
@@ -139,7 +139,7 @@ A run killed mid-turn left tool calls committed with no matching results, which 
 <repo>/.late/state.json        which session wrote last, and the journal sequence it reached
 ```
 
-Notes and the most recent learnings (10 entries within a 2 KiB tail, oldest dropped first) are injected into the orchestrator prompt — and into every subagent prompt at half the notes budget, because a subagent does not need your entire project history to edit one file. The block is introduced to the model as *project knowledge curated by previous runs*. The `project_memory` tool writes to the same two files and has exactly two actions: `note` (append a section to `NOTES.md`) and `learn` (append one dated one-line entry); re-recording identical learning text is skipped. Subagents do not get the tool — they report back to the orchestrator, which owns the write.
+Notes and the most recent learnings are injected into the orchestrator prompt — the newest `30` entries inside a trailing `256 KiB` read window, rendered under an `8 KiB` block budget (`NotesBudget = 8192`) that carves out its own `min(2048, budget/4)` sub-budget for the relevance section — and into every subagent prompt at half the notes budget (`NotesBudget/2 = 4096`), because a subagent does not need your entire project history to edit one file. The block is introduced to the model as *project knowledge curated by previous runs*. The `project_memory` tool writes to the same two files and has five actions — `read` (default), `append`, `note`, `status`, `search` — where `note` REPLACES the entire `NOTES.md` with the text you pass, and `append` adds one dated one-line learning with optional `key`/`kind`/`paths`/`tags`. Re-recording identical learning text is skipped best-effort, not by a uniqueness constraint: a normalized-text hash is compared against the recent window, and on a hit nothing is written and the surface answers `already recorded` — to update a fact, append the new wording under the same `key`, which supersedes the older record at read time. Subagents inherit the tool and may `read`, `append`, and `search`; only `note` is restricted to the main agent, because replacing the shared notes is not a worker's call. ([Project Memory](./docs/project-memory.md))
 
 Project identity is the **git repository root**, falling back to the working directory when you are not inside a repository, so a bare `git init` in a scratch directory is enough to keep its notes from landing in your home directory's memory. The directory is created `0700` and every file it holds is written `0600`.
 

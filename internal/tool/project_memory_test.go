@@ -70,8 +70,15 @@ func TestProjectMemoryNameAndSchema(t *testing.T) {
 		t.Fatalf("parameters missing 'action': %s", tool.Parameters())
 	}
 	enum, _ := action["enum"].([]any)
-	if len(enum) != 4 {
-		t.Fatalf("expected 4 actions in enum, got %v", action["enum"])
+	if len(enum) != 5 {
+		t.Fatalf("expected 5 actions in enum, got %v", action["enum"])
+	}
+	// "search" is appended, so the existing order is unchanged for anything a
+	// saved conversation already asked for.
+	for i, want := range []string{"read", "append", "note", "status", "search"} {
+		if enum[i] != want {
+			t.Fatalf("expected action %d to be %q, got %v", i, want, action["enum"])
+		}
 	}
 	if len(schema.Required) != 1 || schema.Required[0] != "action" {
 		t.Fatalf("expected action to be the only required property, got %v", schema.Required)
@@ -132,6 +139,10 @@ func TestProjectMemoryStatusCreatesNothing(t *testing.T) {
 	if !strings.Contains(result, "Last session: (none)") || !strings.Contains(result, "Last updated: (never)") {
 		t.Fatalf("expected empty state to render as none/never:\n%s", result)
 	}
+	// The facet tally describes records, so an empty log must not grow one —
+	// nor the advice that goes with it. "0 with a key" would read as though
+	// there were records to re-facet.
+	lacksAll(t, result, "Facets on the records read", "record file-scoped facts")
 	if _, err := os.Stat(projectmem.Dir(root)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("status must not create %s (err=%v)", projectmem.Dir(root), err)
 	}
@@ -566,4 +577,292 @@ func TestProjectMemoryWritesStayInsideRoot(t *testing.T) {
 	if _, err := os.Stat(projectmem.Dir(root)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("writes escaped the configured root (err=%v)", err)
 	}
+}
+
+// seedFacetedLog writes the two records the search tests need: one keyed,
+// path-scoped, tagged fact and one unlabelled neighbour that must NOT come back
+// from a matched search. The pair is deliberately the probe's shape — the
+// identifier-plus-tag query is what clears the retrieve score floor, so the
+// ranked branch is asserted on a genuinely ranked result instead of on a
+// fallback that only looks ranked.
+func seedFacetedLog(t *testing.T, root string) {
+	t.Helper()
+	if _, _, err := projectmem.AppendFact(root, common.MainAgentID, projectmem.Fact{
+		Text:  "AutocompactDisarmed is honoured by the tui renderer",
+		Key:   "disarm-flag",
+		Kind:  projectmem.KindConstraint,
+		Paths: []string{"internal/tui/state.go"},
+		Tags:  []string{"tui"},
+	}); err != nil {
+		t.Fatalf("seed fact failed: %v", err)
+	}
+	if err := projectmem.AppendLearning(root, common.MainAgentID, "an unrelated note about flag parsing order"); err != nil {
+		t.Fatalf("seed learning failed: %v", err)
+	}
+}
+
+// containsAll / lacksAll keep the assertion lists readable: most of what these
+// actions promise is a set of phrases in one reply, and reporting WHICH phrase
+// went missing is the whole value of a failure here.
+func containsAll(t *testing.T, out string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Fatalf("reply missing %q:\n%s", w, out)
+		}
+	}
+}
+
+func lacksAll(t *testing.T, out string, absent ...string) {
+	t.Helper()
+	for _, a := range absent {
+		if strings.Contains(out, a) {
+			t.Fatalf("reply must not contain %q:\n%s", a, out)
+		}
+	}
+}
+
+// A search that matches is labelled relevance; a search whose candidates all
+// fall below the score floor is a tail of the log and must be labelled as one.
+// Ranked==false presented as "relevant" is the failure mode the whole
+// Ranked/Note pair exists to prevent, so both headers are pinned, in both
+// directions.
+func TestProjectMemorySearchRanksHitsAndLabelsRecency(t *testing.T) {
+	root := t.TempDir()
+	tool := ProjectMemoryTool{Root: root}
+	seedFacetedLog(t, root)
+
+	// The query names a term that lives INSIDE the learning, as part of the
+	// identifier "AutocompactDisarmed": identifier splitting is what makes a
+	// half-remembered symbol find the record.
+	out, err := tool.Execute(mainCtx(), json.RawMessage(`{"action":"search","query":"AutocompactDisarmed tui"}`))
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	containsAll(t, out,
+		"# Project memory search",
+		"Query: text=AutocompactDisarmed tui limit=8", // the caller's own query, echoed
+		"Ranked by relevance (best first).",
+		"AutocompactDisarmed is honoured by the tui renderer",
+		// The facets are part of the answer, so a writer can see what it stored.
+		"facets: (key=disarm-flag kind=constraint paths=internal/tui/state.go tags=tui)",
+		"why: ",
+		"term:autocompactdisarmed",
+	)
+	lacksAll(t, out, "NOT ranked by relevance", "an unrelated note about flag parsing order")
+	if !strings.Contains(out, "Matches: 1 of 2 candidate(s)") {
+		t.Fatalf("expected exactly one hit out of two candidates:\n%s", out)
+	}
+
+	// Nothing clears the floor. The reply is still a list — that is what makes
+	// the header load-bearing — and the Note must carry the reason verbatim.
+	out, err = tool.Execute(mainCtx(), json.RawMessage(`{"action":"search","query":"zzqqx nonexistentterm"}`))
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	containsAll(t, out,
+		"NOT ranked by relevance — recency fallback. Do not read this order as relevance.",
+		"Note: no candidate cleared the score floor",
+		"why: recency",
+	)
+	lacksAll(t, out, "Ranked by relevance (best first).")
+}
+
+// The `path` filter is matched against stored paths, which are always
+// repo-relative, so the absolute path an agent is actually holding has to be
+// converted (the late fix this pins) — and a path that cannot be converted has
+// to be refused rather than dropped, because a dropped filter silently answers a
+// wider question than the one asked.
+func TestProjectMemorySearchPathFilter(t *testing.T) {
+	root := t.TempDir()
+	tool := ProjectMemoryTool{Root: root}
+	seedFacetedLog(t, root)
+
+	// ABSOLUTE INSIDE THE ROOT == the repo-relative form the fact was stored with.
+	abs := filepath.Join(root, "internal/tui/state.go")
+	out, err := tool.Execute(mainCtx(), json.RawMessage(fmt.Sprintf(`{"action":"search","path":%q}`, abs)))
+	if err != nil {
+		t.Fatalf("search by absolute path failed: %v", err)
+	}
+	containsAll(t, out,
+		"Query: path=internal/tui/state.go", // echoed RELATIVE: that is what filtered the log
+		"Note: filtered by path:internal/tui/state.go",
+		"AutocompactDisarmed is honoured by the tui renderer",
+		"Matches: 1 of 2 candidate(s)",
+		"NOT ranked by relevance", // a path filter alone is not a ranking
+	)
+	lacksAll(t, out, abs)
+
+	// OUTSIDE THE ROOT: refused, and unmistakably not a search result.
+	out, err = tool.Execute(mainCtx(), json.RawMessage(`{"action":"search","path":"/etc/passwd"}`))
+	if err != nil {
+		t.Fatalf("the outside-root path must be a plain refusal, not an error: %v", err)
+	}
+	containsAll(t, out,
+		`Search path "/etc/passwd" is outside the project root`,
+		root,
+		"nothing was searched",
+		"repo-relative",
+	)
+	// No search reply may leak out: if the filter were merely ignored, this would
+	// come back as a normal (wider) search and look like an answer.
+	lacksAll(t, out, "# Project memory search", "Matches:", "AutocompactDisarmed", "an unrelated note")
+}
+
+// A faceted append must persist what survived normalisation and say so: the key
+// is what supersede matches on, so an echo of the REQUEST rather than the stored
+// record would advertise an update path that does not exist. An unknown kind
+// costs the facet and never the write.
+func TestProjectMemoryAppendPersistsFacets(t *testing.T) {
+	root := t.TempDir()
+	tool := ProjectMemoryTool{Root: root}
+
+	// The realistic caller: a pretty key, an invented kind, an absolute path
+	// inside the root, a path outside it, and a tag that is not a tag.
+	args := fmt.Sprintf(`{"action":"append","text":"podman test copies .late/ back into the workspace","key":"Abs Key_Two","kind":"contrain","paths":[%q,"x/y.go","/etc/passwd"],"tags":["Go","bad tag!"]}`,
+		filepath.Join(root, "cmd/late/project.go"))
+	out, err := tool.Execute(subagentCtx(), json.RawMessage(args))
+	if err != nil {
+		t.Fatalf("faceted append failed: %v", err)
+	}
+	containsAll(t, out,
+		"Recorded learning:", // the write SUCCEEDED despite the dropped kind
+		"key=abs-key-two",    // canonical spelling, which is what supersede needs
+		"paths=cmd/late/project.go,x/y.go",
+		"tags=go",
+		`kind "contrain" is not constraint|gotcha|decision|verification|other, so it was dropped`,
+	)
+	lacksAll(t, out, "kind=contrain") // never echo a facet that was not stored
+
+	// A VALID kind is kept, and no warning rides along.
+	out, err = tool.Execute(subagentCtx(), json.RawMessage(`{"action":"append","text":"run the podman suite with PKG set","key":"podman-sync","kind":"gotcha","paths":["test/late-podman-test.sh"],"tags":["test"]}`))
+	if err != nil {
+		t.Fatalf("append with a valid kind failed: %v", err)
+	}
+	containsAll(t, out, "Recorded learning:", "key=podman-sync", "kind=gotcha", "paths=test/late-podman-test.sh", "tags=test")
+	lacksAll(t, out, "was dropped")
+
+	// On disk: the facets are there, the absolute path is stored RELATIVE, the
+	// outside path is gone, and the rejected kind left no trace at all.
+	entries, err := projectmem.TailLearnings(root, 10, 0)
+	if err != nil {
+		t.Fatalf("tail failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 records, got %d: %+v", len(entries), entries)
+	}
+	first, second := entries[0], entries[1]
+	if first.Key != "abs-key-two" || first.Kind != "" {
+		t.Fatalf("expected key abs-key-two and an UNLABELLED kind, got %+v", first)
+	}
+	if strings.Join(first.Paths, ",") != "cmd/late/project.go,x/y.go" {
+		t.Fatalf("absolute path was not stored relative (or the outside path survived): %+v", first.Paths)
+	}
+	if strings.Join(first.Tags, ",") != "go" {
+		t.Fatalf("expected only the normalisable tag, got %+v", first.Tags)
+	}
+	if second.Key != "podman-sync" || second.Kind != projectmem.KindGotcha {
+		t.Fatalf("expected the valid kind to persist, got %+v", second)
+	}
+	for _, l := range entries {
+		for _, p := range l.Paths {
+			if strings.HasPrefix(p, "/") || p == "" {
+				t.Fatalf("a shared memory file must not store %q as an absolute path: %+v", p, l.Paths)
+			}
+		}
+	}
+	raw, err := os.ReadFile(projectmem.LearningsPath(root))
+	if err != nil {
+		t.Fatalf("learnings.jsonl was not written: %v", err)
+	}
+	if strings.Contains(string(raw), "contrain") {
+		t.Fatalf("the rejected kind must not be stored at all:\n%s", raw)
+	}
+}
+
+// A duplicated text is not appended, and the reply has to say so: reporting
+// "Recorded" would leave the agent believing its updated wording (new key, new
+// paths) exists when nothing at all was written.
+func TestProjectMemoryAppendDuplicateIsReportedAndWritesNothing(t *testing.T) {
+	root := t.TempDir()
+	tool := ProjectMemoryTool{Root: root}
+
+	const text = "CGO_ENABLED=0 is required for the release build"
+	first, err := tool.Execute(subagentCtx(), json.RawMessage(fmt.Sprintf(`{"action":"append","text":%q}`, text)))
+	if err != nil {
+		t.Fatalf("first append failed: %v", err)
+	}
+	containsAll(t, first, "Recorded learning:")
+
+	before, err := os.ReadFile(projectmem.LearningsPath(root))
+	if err != nil {
+		t.Fatalf("learnings.jsonl was not written: %v", err)
+	}
+	linesBefore := len(strings.Split(strings.TrimRight(string(before), "\n"), "\n"))
+
+	// Whitespace cannot smuggle a duplicate past the check: the tool trims
+	// before comparing.
+	dup, err := tool.Execute(subagentCtx(), json.RawMessage(fmt.Sprintf(`{"action":"append","text":"  %s  "}`, text)))
+	if err != nil {
+		t.Fatalf("expected nil error from the duplicate refusal, got: %v", err)
+	}
+	containsAll(t, dup,
+		"Already recorded at [",
+		"nothing was written",
+		"the same fact is in the log (from coder-subagent-0)",
+		"append the new wording with the same 'key'",
+	)
+	lacksAll(t, dup, "Recorded learning:")
+	// The timestamp quoted back is the ORIGINAL record's, which is the only
+	// useful thing to quote: it is where the fact already sits.
+	entries, err := projectmem.TailLearnings(root, 10, 0)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected the log to hold exactly 1 record, got %+v (err=%v)", entries, err)
+	}
+	if !strings.Contains(dup, "["+entries[0].TS+"]") {
+		t.Fatalf("expected the original record's timestamp %q back:\n%s", entries[0].TS, dup)
+	}
+
+	after, err := os.ReadFile(projectmem.LearningsPath(root))
+	if err != nil {
+		t.Fatalf("learnings.jsonl disappeared: %v", err)
+	}
+	if linesAfter := len(strings.Split(strings.TrimRight(string(after), "\n"), "\n")); linesAfter != linesBefore {
+		t.Fatalf("a duplicate append changed the log from %d to %d lines:\n%s", linesBefore, linesAfter, after)
+	}
+}
+
+// status tallies the facets retrieval has to work with, because a log with no
+// paths can only ever be found by text.
+func TestProjectMemoryStatusReportsFacetTally(t *testing.T) {
+	root := t.TempDir()
+	tool := ProjectMemoryTool{Root: root}
+
+	// One record per facet combination: key+paths, kind only, and a bare fact.
+	if _, _, err := projectmem.AppendFact(root, common.MainAgentID, projectmem.Fact{
+		Text:  "keyed and pathed fact",
+		Key:   "build-order",
+		Paths: []string{"Makefile"},
+	}); err != nil {
+		t.Fatalf("seed 1 failed: %v", err)
+	}
+	if _, _, err := projectmem.AppendFact(root, common.MainAgentID, projectmem.Fact{
+		Text: "kinded fact",
+		Kind: projectmem.KindVerification,
+	}); err != nil {
+		t.Fatalf("seed 2 failed: %v", err)
+	}
+	if err := projectmem.AppendLearning(root, common.MainAgentID, "a bare fact with no facets at all"); err != nil {
+		t.Fatalf("seed 3 failed: %v", err)
+	}
+
+	result, err := tool.Execute(mainCtx(), json.RawMessage(`{"action":"status"}`))
+	if err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	containsAll(t, result,
+		"Learnings recorded: 3",
+		"Facets on the records read: 1 with a key, 1 with a kind, 1 with paths",
+		"record file-scoped facts with 'paths'",
+	)
 }

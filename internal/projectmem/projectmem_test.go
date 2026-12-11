@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -472,7 +473,7 @@ func TestTailLearnings(t *testing.T) {
 		}
 		for i, l := range got {
 			want := entries[490+i]
-			if l != want {
+			if !reflect.DeepEqual(l, want) {
 				t.Errorf("entry %d = %+v, want %+v (order must be oldest→newest)", i, l, want)
 			}
 		}
@@ -490,7 +491,7 @@ func TestTailLearnings(t *testing.T) {
 		if len(got) != 3 {
 			t.Fatalf("len = %d, want the 3 complete records", len(got))
 		}
-		if got[2] != entries[2] {
+		if !reflect.DeepEqual(got[2], entries[2]) {
 			t.Errorf("last = %+v, want %+v", got[2], entries[2])
 		}
 	})
@@ -511,7 +512,7 @@ func TestTailLearnings(t *testing.T) {
 		if len(got) != 10 {
 			t.Fatalf("len = %d, want 10", len(got))
 		}
-		if got[len(got)-1] != entries[len(entries)-1] {
+		if !reflect.DeepEqual(got[len(got)-1], entries[len(entries)-1]) {
 			t.Errorf("last entry = %+v, want the newest %+v", got[len(got)-1], entries[len(entries)-1])
 		}
 		for i := 1; i < len(got); i++ {

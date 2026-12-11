@@ -923,3 +923,258 @@ func TestNewSubagentOrchestrator_NoProjectMemoryByDefault(t *testing.T) {
 		t.Errorf("initial message = %q, want exactly %q", initial, "Goal: the goal")
 	}
 }
+
+// TestNewSubagentOrchestrator_ChildFocusRendersRelevanceTier pins the SUBAGENT
+// retrieval tier at the one seam that makes it fire at all.
+//
+// ctx_files arrive ABSOLUTE — the spawn tool's arguments, an editor buffer, the
+// CLI cwd — while a learning is KEYED by a repo-relative path, because
+// projectmem.NormalizePaths refuses to store an absolute one. childMemoryFocus
+// hands DeriveFocusSet the same root the block is rendered against, so the two
+// spellings meet. Drop that conversion and every ctx_file is discarded by
+// normaliseFocusPaths, so the child's focus keeps only its goal's terms: with
+// the disjoint goal below, nothing clears the score floor, the spawn silently
+// degrades to the undifferentiated recency tail, and the relevance section never
+// renders for a child that was in fact spawned against the very file a learning
+// names. Verified against the pre-fix derivation: no Root → paths=[] → no
+// header. So the second subtest pins the other half: an unranked child gets
+// recency, under the recency header and NEVER under the relevance one.
+func TestNewSubagentOrchestrator_ChildFocusRendersRelevanceTier(t *testing.T) {
+	const (
+		// Duplicated rather than imported, exactly like memoryBlockHeader: these
+		// two constants are unexported in projectmem, and WHICH of them labels a
+		// section is the whole claim under test.
+		relevanceBlockHeader = "## Learnings relevant to this task" // projectmem.relevanceHeader
+		recentBlockHeader    = "## Recent learnings"                // projectmem.learningsHeader
+
+		// The learning the child must be shown, keyed by the REPO-RELATIVE
+		// spelling of the file it will be handed as an ABSOLUTE ctx_file.
+		ctxRel   = "internal/tui/state.go"
+		factText = "the tui render cache goes stale on resize"
+
+		// A facet-free neighbour sharing no token with goalText. Its ceiling is
+		// kindBoost + recencyCap = 0.9, strictly under the 1.0 score floor, so it
+		// can only ever reach the recency section.
+		otherText = "an unrelated note about flag parsing order"
+
+		// Deliberately DISJOINT from both records, word for word: then the only
+		// signal that can possibly clear the score floor is the ctx_file path
+		// overlap. That is what makes the first subtest a regression test for the
+		// absolute→relative conversion instead of an incidental pass — with no
+		// Root to relativise against, no row clears 1.0 and the header vanishes.
+		goalText = "touch up this file"
+	)
+
+	// seedMemory plants one pathed, kinded fact plus one facet-free neighbour in
+	// a fresh root — the pair the relevance tier has to tell apart.
+	seedMemory := func(t *testing.T, root string) {
+		t.Helper()
+		if err := projectmem.SaveNotes(root, "Durable note for children.\n"); err != nil {
+			t.Fatalf("SaveNotes() error = %v", err)
+		}
+		if _, _, err := projectmem.AppendFact(root, "main", projectmem.Fact{
+			Text:  factText,
+			Key:   "render-cache-stale",
+			Kind:  projectmem.KindConstraint,
+			Paths: []string{ctxRel},
+		}); err != nil {
+			t.Fatalf("AppendFact() error = %v", err)
+		}
+		if err := projectmem.AppendLearning(root, "main", otherText); err != nil {
+			t.Fatalf("AppendLearning() error = %v", err)
+		}
+	}
+
+	// ctxFileFor writes one ctx_file under root in the shape a real spawn uses:
+	// absolute (that is the point) and readable.
+	ctxFileFor := func(t *testing.T, root, rel string) string {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s) error = %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte("package tui"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", p, err)
+		}
+		return p
+	}
+
+	// childInitialMessage spawns one child through the real wiring — the same
+	// idiom as TestNewSubagentOrchestrator_AppendsProjectMemory, including the
+	// sessions-dir redirect a spawn needs to reserve its ID — and returns the
+	// first message, which is the block the child actually receives.
+	childInitialMessage := func(t *testing.T, goalText string, ctxFiles []string) string {
+		t.Helper()
+		tmp := t.TempDir()
+		setSessionDirForTest(t, tmp)
+
+		c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+		mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+		parent := orchestrator.NewBaseOrchestrator("parent", mockSession, nil, 10)
+
+		child, err := NewSubagentOrchestrator(
+			c,
+			goalText,
+			ctxFiles,
+			"coder",
+			map[string]bool{}, // enabledTools
+			false,             // injectCWD
+			false,             // gemmaThinking
+			10,                // maxTurns
+			"",                // parentSessionID
+			false,             // saveSubagentHistory
+			parent,
+			nil, // messenger
+		)
+		if err != nil {
+			t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+		}
+		msgs := child.(*orchestrator.BaseOrchestrator).Session().HistorySnapshot()
+		if len(msgs) == 0 {
+			t.Fatal("child session has no initial message")
+		}
+		return msgs[0].Content.String()
+	}
+
+	// sectionOf returns one "## …" section, from its header to the next header
+	// (or the end), so a test can prove WHICH section a row was presented under
+	// rather than that a string appears somewhere in the prompt.
+	sectionOf := func(s, header string) string {
+		i := strings.Index(s, header)
+		if i < 0 {
+			return ""
+		}
+		rest := s[i+len(header):]
+		if j := strings.Index(rest, "\n## "); j >= 0 {
+			return s[i : i+len(header)+j]
+		}
+		return s[i:]
+	}
+
+	t.Run("an absolute ctx_file selects the learning keyed by its relative form", func(t *testing.T) {
+		root := t.TempDir()
+		seedMemory(t, root)
+		ctxFile := ctxFileFor(t, root, ctxRel)
+		setProjectMemoryRootForTest(t, root)
+
+		// The conversion at its source: the absolute ctx_file must reach the
+		// child's focus set as the repo-relative handle the log stores.
+		f := childMemoryFocus(goalText, []string{ctxFile})
+		if f.Empty() {
+			t.Fatalf("childMemoryFocus(%q, [%s]) = empty focus: the child has no retrieval signal at all", goalText, ctxFile)
+		}
+		var relativised bool
+		for _, p := range f.Paths {
+			if p == ctxRel {
+				relativised = true
+			}
+		}
+		if !relativised {
+			t.Errorf("childMemoryFocus paths = %v, want %q among them: the ABSOLUTE ctx_file must reach the focus set in the repo-relative form the log stores", f.Paths, ctxRel)
+		}
+
+		initial := childInitialMessage(t, goalText, []string{ctxFile})
+
+		// The child must receive EXACTLY the block the production expression
+		// renders for its own goal + ctx_files — not the unfocused one.
+		block := projectMemorySectionFor(ProjectMemoryRoot(), f)
+		if block == "" {
+			t.Fatal(`projectMemorySectionFor() = "", want a rendered block`)
+		}
+		if !strings.HasSuffix(initial, block) {
+			t.Errorf("the child's message does not end with the block the per-child focus renders.\nblock:\n%s\ninitial:\n%s", block, initial)
+		}
+
+		rel := sectionOf(initial, relevanceBlockHeader)
+		if rel == "" {
+			t.Fatalf("no %q section in the child's initial message:\n%s", relevanceBlockHeader, initial)
+		}
+		if !strings.Contains(rel, factText) {
+			t.Errorf("the learning naming the ctx_file is not under the relevance header:\n%s", rel)
+		}
+		if strings.Contains(rel, otherText) {
+			t.Errorf("the facet-free neighbour must not be presented as relevant:\n%s", rel)
+		}
+		if recent := sectionOf(initial, recentBlockHeader); !strings.Contains(recent, otherText) {
+			t.Errorf("the neighbour should still reach the recency section:\n%s", initial)
+		}
+		ctxIdx := strings.Index(initial, "Context Files:")
+		relIdx := strings.Index(initial, relevanceBlockHeader)
+		recentIdx := strings.Index(initial, recentBlockHeader)
+		if !(ctxIdx >= 0 && ctxIdx < relIdx && relIdx < recentIdx) {
+			t.Errorf("want context files < relevance < recent, got %d < %d < %d", ctxIdx, relIdx, recentIdx)
+		}
+	})
+
+	t.Run("a child nothing matches gets recency, never a relevance claim", func(t *testing.T) {
+		root := t.TempDir()
+		seedMemory(t, root)
+		// The SAME call, with a ctx_file that names nothing: goalText already
+		// contributes no term either record matches, so the path overlap is the
+		// only thing that could have made this child's block ranked, and taking
+		// it away must take the header with it.
+		ctxFile := ctxFileFor(t, root, "docs/never-mentioned.md")
+		setProjectMemoryRootForTest(t, root)
+
+		initial := childInitialMessage(t, goalText, []string{ctxFile})
+
+		if !strings.Contains(initial, memoryBlockHeader) {
+			t.Fatalf("memory stopped being injected at all:\n%s", initial)
+		}
+		if strings.Contains(initial, relevanceBlockHeader) {
+			t.Errorf("recency was labelled relevance: %q appeared with nothing clearing the score floor:\n%s", relevanceBlockHeader, initial)
+		}
+		if !strings.Contains(initial, recentBlockHeader) {
+			t.Errorf("the recency tail must still be injected when nothing is relevant:\n%s", initial)
+		}
+
+		// An empty memory stays empty through BOTH entry points, focused or not:
+		// a focus set has no bearing on "there is nothing here".
+		if got := projectMemorySection(""); got != "" {
+			t.Errorf(`projectMemorySection("") = %q, want ""`, got)
+		}
+		if got := projectMemorySection(t.TempDir()); got != "" {
+			t.Errorf("projectMemorySection(empty dir) = %q, want %q", got, "")
+		}
+		if got := projectMemorySectionFor(t.TempDir(), childMemoryFocus(goalText, []string{ctxFile})); got != "" {
+			t.Errorf("projectMemorySectionFor(empty dir, focused) = %q, want %q", got, "")
+		}
+	})
+
+	t.Run("the child block still fits half the notes budget", func(t *testing.T) {
+		root := t.TempDir()
+		seedMemory(t, root)
+		// A NOTES.md far past the child's budget on top of a relevance selection
+		// that WOULD be shown: the half-budget promise has to hold under the
+		// pressure that makes fitBlock drop relevance rows and truncate notes.
+		if err := projectmem.SaveNotes(root, strings.Repeat("x", 40000)); err != nil {
+			t.Fatalf("SaveNotes() error = %v", err)
+		}
+		ctxFile := ctxFileFor(t, root, ctxRel)
+		setProjectMemoryRootForTest(t, root)
+
+		block := projectMemorySectionFor(root, childMemoryFocus(goalText, []string{ctxFile}))
+		if block == "" {
+			t.Fatal(`projectMemorySectionFor() = "", want a rendered block`)
+		}
+		if budget := projectmem.NotesBudget / 2; len(block) > budget {
+			t.Errorf("child block len = %d, want <= %d (projectmem.NotesBudget/2)", len(block), budget)
+		}
+	})
+
+	t.Run("two identical calls render identical bytes", func(t *testing.T) {
+		root := t.TempDir()
+		seedMemory(t, root)
+		ctxFile := ctxFileFor(t, root, ctxRel)
+		setProjectMemoryRootForTest(t, root)
+
+		first := projectMemorySectionFor(root, childMemoryFocus(goalText, []string{ctxFile}))
+		second := projectMemorySectionFor(root, childMemoryFocus(goalText, []string{ctxFile}))
+		if !strings.Contains(first, relevanceBlockHeader) {
+			t.Fatalf("comparing two renders for equality is worthless unless the first is the focused block, got:\n%s", first)
+		}
+		if first != second {
+			t.Errorf("two identical child renders differ, busting the prompt-cache contract:\n--- first ---\n%s\n--- second ---\n%s", first, second)
+		}
+	})
+}

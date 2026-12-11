@@ -487,11 +487,34 @@ func main() {
 	if *gemmaThinkingReq {
 		systemPrompt = "<|think|>" + systemPrompt
 	}
+	// Ambient retrieval tier: decide ONCE which learnings this run is about, and
+	// inject those. pmFocusForRun is the same value the block below renders and
+	// the value children inherit further down, so the injected prefix, the log
+	// and a child's fallback all trace back to one FocusSet.
+	//
+	// WHY exactly once, here and nowhere else: this block is appended to the
+	// SYSTEM PROMPT, which is the cached prefix of every request in the session.
+	// Re-selecting per turn would rank against a set of dirty files that moves
+	// between turns and invalidate that cache on every keystroke — and
+	// internal/projectmem deliberately pins a clock-free deterministic render
+	// (RenderBlockForFocus depends only on its arguments plus the file bytes) so
+	// that a stable FocusSet over stable files is byte-identical. A FocusSet
+	// value plus the state of the log is therefore what makes a prompt-cache
+	// miss debuggable rather than a coin flip.
+	//
+	// Appended, never spliced into the built-in body, so -system-prompt and
+	// -system-prompt-file replace the built-in prompt without silently
+	// disabling project memory.
+	//
+	// Degradation: runMemoryFocus cannot fail (it recovers and returns the zero
+	// FocusSet), and the zero FocusSet is RenderBlockForFocus' documented no-focus
+	// path — byte-identical to the old RenderBlock call. Focus selection can
+	// therefore only ever improve the injected block; it can never block, error
+	// or change a run that project memory was off for.
+	var pmFocusForRun projectmem.FocusSet
 	if pmRootForRun != "" {
-		// Appended, never spliced into the built-in body, so -system-prompt and
-		// -system-prompt-file replace the built-in prompt without silently
-		// disabling project memory.
-		if block := projectmem.RenderBlock(pmRootForRun, projectmem.NotesBudget); block != "" {
+		pmFocusForRun = runMemoryFocus(pmRootForRun, cwd, *promptReq)
+		if block := projectmem.RenderBlockForFocus(pmRootForRun, pmFocusForRun, projectmem.NotesBudget); block != "" {
 			systemPrompt += "\n\n" + block
 		}
 	}
@@ -1391,6 +1414,15 @@ func main() {
 	rootAgent := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess, nil, 0)
 	// "" here is the documented OFF switch for the subagent prompt injection.
 	agent.SetProjectMemoryRoot(pmRootForRun)
+	// The same FocusSet the injected block above was ranked with, so a child
+	// spawned with NO ctx_files and no goal of its own still inherits what this
+	// session is about instead of falling back to the undifferentiated tail. A
+	// child that does name files derives its own focus per spawn in
+	// internal/agent and ignores this one — the session set is the fallback, not
+	// the default. Order matters only with the setter above:
+	// SetProjectMemoryRoot("") clears the focus too, so the root goes in first
+	// and an off run ends up with both halves off.
+	agent.SetProjectMemoryFocus(pmFocusForRun)
 
 	model := tui.NewModel(rootAgent, renderer, appConfig)
 	model.SetActiveThemeStyles(themeBytes)
@@ -3851,6 +3883,100 @@ func resolveProjectMemoryRoot(enabled bool) (string, bool) {
 		return "", false
 	}
 	return projectmem.Root(cwd), true
+}
+
+// planFileName is the file write_implementation_plan writes: the orchestrator
+// prompt (internal/assets/prompts/instruction-orchestrator.md) tells the agent
+// to save its plan to ${{CWD}}/implementation_plan.md, so a session that has
+// planned anything at all has a file with this name next to it. It is the one
+// artifact a planning run is guaranteed to be about, which makes it worth a
+// focus path even on a run started without -prompt.
+const planFileName = "implementation_plan.md"
+
+// runMemoryFocus derives this run's ambient retrieval focus from what is
+// cheaply available at the injection point in main():
+//
+//   - the plan file's NAME (never its body) when it exists — one os.Stat, no
+//     read, so no plan-sized blob of prose is tokenised into the query;
+//   - the user's initial prompt, when the process was handed one by -prompt.
+//
+// WHAT IT DELIBERATELY DOES NOT DO is ask git for the dirty paths. internal/git
+// exposes RepoRoot, CurrentBranch, worktree and log helpers and NO
+// `status --porcelain` helper, and this call site sits on the startup path
+// before the TUI paints: inventing a subprocess here would tax EVERY launch
+// (including the `late config` / `late session` style paths that share main())
+// with a git round trip for a signal the plan file and the prompt already carry
+// in the common case. The right fix is a helper in internal/git with its own
+// tests, in a step that owns that package — not a one-off exec.Command buried in
+// an injection site. Until then the plan file IS the "files in play" signal.
+//
+// It is a function rather than inline for the same reason
+// resolveProjectMemoryRoot is: the injection site must not be able to fail, so
+// every degradation lives behind this one recover.
+//
+// Root is passed through to DeriveFocusSet (it IS pmRootForRun at the only call
+// site): that is what lets an ABSOLUTE candidate become repo-relative instead of
+// being silently dropped by projectmem.NormalizePaths, so a focus path computed
+// from a cwd is usable even when memoryFocusPaths could not build a relative
+// form itself. It adds no IO: no git, no new startup read.
+func runMemoryFocus(root, cwd, prompt string) (f projectmem.FocusSet) {
+	defer func() {
+		// Focus is an enrichment of the injected block. Any panic (a nil path,
+		// a future helper that misbehaves) leaves the ZERO FocusSet, which is
+		// RenderBlockForFocus' no-focus path — byte-identical to the block from
+		// before this tier existed. Never an error, never a blocked run: memory
+		// that cannot be read must look unranked, exactly like LoadState's law.
+		if r := recover(); r != nil {
+			f = projectmem.FocusSet{}
+		}
+	}()
+	var texts []string
+	if strings.TrimSpace(prompt) != "" {
+		texts = []string{prompt}
+	}
+	return projectmem.DeriveFocusSet(projectmem.FocusOptions{
+		Root:  root, // == pmRootForRun: the only root this run knows
+		Paths: memoryFocusPaths(root, cwd),
+		Texts: texts,
+	})
+}
+
+// memoryFocusPaths returns the repo-relative focus paths available at startup:
+// the plan file, when it exists — looked for in the working directory first
+// (where write_implementation_plan puts it) and then at the project-memory root,
+// which is where it is when the run started in a subdirectory of the repo.
+//
+// The path handed back is RELATIVE TO THE PROJECT ROOT on purpose:
+// projectmem.NormalizePaths DROPS absolute paths (a shared memory must not leak
+// a home layout), so an absolute path would be silently thrown away rather than
+// matching anything. No usable relative form falls back to the bare file name,
+// which is still the honest repo-relative handle for a plan file.
+//
+// One os.Stat per candidate directory, no file reads, no errors: a missing or
+// unreadable plan is simply no focus path, which lands the run on the empty
+// focus set and the old block.
+func memoryFocusPaths(root, cwd string) []string {
+	last := ""
+	for _, dir := range []string{cwd, root} {
+		if dir == "" || dir == last {
+			continue
+		}
+		last = dir
+		path := filepath.Join(dir, planFileName)
+		if info, err := os.Stat(path); err != nil || info.IsDir() {
+			continue
+		}
+		if root != "" {
+			if rel, err := filepath.Rel(root, path); err == nil {
+				rel = filepath.ToSlash(rel)
+				if rel != "." && rel != ".." && !strings.HasPrefix(rel, "../") {
+					return []string{rel}
+				}
+			}
+		}
+		return []string{planFileName}
+	}
+	return nil
 }
 
 // mustOpenRecoveryJournal opens the crash journal for a session, returning

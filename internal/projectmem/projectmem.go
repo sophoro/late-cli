@@ -23,6 +23,8 @@ package projectmem
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +33,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"late/internal/git"
@@ -67,11 +70,98 @@ var lineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 // Learning is one entry of learnings.jsonl: a single line an agent (the main
 // one or a subagent) recorded for its successors. Source is "main" or a child
 // session ID, which is what makes a learning attributable across a batch.
+//
+// The four trailing fields are optional facets — context that makes a fact
+// findable later — and every one of them is omitempty, which is what keeps
+// this record compatible in both directions: a line written before they
+// existed still parses (they come back empty) and a line written without them
+// stays byte-for-byte as compact as it was. They never carry authority of
+// their own; Text remains the fact, the facets are only addresses.
 type Learning struct {
 	TS     string `json:"ts"`
 	Source string `json:"source"`
 	Text   string `json:"text"`
+	// Key names a LOGICAL SLOT rather than a record. Appending a second
+	// record with the same Key supersedes the earlier one AT READ TIME, so
+	// the log stays append-only — nothing is rewritten and the older fact
+	// remains in place as the audit trail — while the VIEW stays mutable.
+	// That is how "this constraint changed" gets recorded without ever
+	// running a compaction pass over learnings.jsonl. Note that the actual
+	// supersede COLLAPSING (newest record per Key wins, older ones shadowed)
+	// belongs to the retrieval layer, not to this package: nothing here
+	// removes or rewrites a superseded line. An empty Key means a plain
+	// append-only fact, which is the shape every pre-existing record has.
+	Key string `json:"key,omitempty"`
+	// Kind is the fact's role, drawn from the vocabulary below; anything
+	// unrecognised is stored as "" (see ValidKind), so a hallucinated kind
+	// costs a facet and never costs a write.
+	Kind string `json:"kind,omitempty"`
+	// Paths lists the repo-relative files this fact is about, which is the
+	// handle a focus set (dirty files, the plan file, the prompt's terms)
+	// matches against. Normalised to slash form and never absolute — see
+	// NormalizePaths.
+	Paths []string `json:"paths,omitempty"`
+	// Tags are free-form lowercase labels for the facets Paths cannot
+	// express: a subsystem, a tool, a phase of the work.
+	Tags []string `json:"tags,omitempty"`
 }
+
+// Fact is what a caller records: the text plus the context that makes it
+// findable later. All the context fields are optional; a Fact with only Text
+// is exactly what AppendLearning has always written.
+type Fact struct {
+	Text  string
+	Key   string
+	Kind  string
+	Paths []string
+	Tags  []string
+}
+
+// The kind vocabulary. A kind is a hint about how a fact should be used, not a
+// type: "constraint" is something a later run must obey, "gotcha" is something
+// that already cost time, "decision" is a choice not to revisit,
+// "verification" is how correctness was demonstrated.
+const (
+	KindConstraint   = "constraint"
+	KindGotcha       = "gotcha"
+	KindDecision     = "decision"
+	KindVerification = "verification"
+	KindOther        = "other"
+)
+
+// ValidKind lowercases s and returns it when it is one of the kinds above, and
+// "" otherwise. Unrecognised values are discarded rather than rejected: a
+// caller — especially an agent — that invents a kind must not have its fact
+// refused over a bad label, and a stored junk kind would only pollute every
+// later filter. Dropping it loses a facet, which is the correct price.
+func ValidKind(s string) string {
+	switch k := strings.ToLower(strings.TrimSpace(s)); k {
+	case KindConstraint, KindGotcha, KindDecision, KindVerification, KindOther:
+		return k
+	default:
+		return ""
+	}
+}
+
+// Facet budgets. A record is already capped at LearningBudget = 1000 B of
+// text, and a line's JSON envelope costs roughly 40 B more ({"ts":"…","source":
+// "…","text":"…"} plus escaping), so the facets must not be able to dominate
+// the line they annotate: Key ≤ 64 B (≈6%), Paths ≤ 8 × 200 B and Tags ≤ 16 ×
+// 40 B of content worst case, which keeps a maximally-faceted record inside
+// ~2.8 KiB on disk while a normal one — text plus a key and a path or two —
+// stays within a whisker of the 1 KiB it cost before these fields existed.
+// The caps are deliberately far below LearningBudget: facets are addresses, and
+// an address longer than the fact it points at is a bug in the caller.
+const (
+	// KeyBudget caps a normalised key in bytes.
+	KeyBudget = 64
+	// PathBudget caps one path entry in bytes.
+	PathBudget = 200
+	// MaxPaths caps how many paths one record may carry.
+	MaxPaths = 8
+	// MaxTags caps how many tags one record may carry.
+	MaxTags = 16
+)
 
 // StateSchemaVersion is the current schema version written into state.json.
 const StateSchemaVersion = 1
@@ -176,6 +266,12 @@ func SaveNotes(root, text string) error {
 
 // AppendLearning appends one learning to learnings.jsonl.
 //
+// It is AppendFact with no facets and is kept as the surface its existing
+// callers (internal/tool/project_memory.go, cmd/late/project.go) use, so its
+// signature and its durability are unchanged: a fact with only text is exactly
+// what this function has always written. Callers that know a key, a kind, a
+// path or a tag should use AppendFact and record what they already know.
+//
 // Crash/multi-writer contract (the reason this is not a read-modify-write):
 // exactly ONE Write call carries the whole marshalled line, on an O_APPEND
 // descriptor, followed by Sync(). Concurrent writers — several subagents of
@@ -184,43 +280,135 @@ func SaveNotes(root, text string) error {
 // trailing one that TailLearnings skips. The fsync is why a finished
 // subagent's learning survives a kill of the parent process.
 func AppendLearning(root, source, text string) error {
-	entry := Learning{
+	_, _, err := AppendFact(root, source, Fact{Text: text})
+	return err
+}
+
+// AppendFact writes one learning and reports whether it was WRITTEN. It
+// returns the stored Learning either way: when the text duplicates a record
+// already inside the dedup window it returns that existing entry and false,
+// without writing anything — re-recording the same constraint must not
+// consume budget or make the same fact look more authoritative than it is.
+//
+// Dedup is deliberately a bounded best-effort guard over the recent window and
+// NOT a uniqueness constraint: it reads TailLearnings' default 256 KiB tail,
+// so the log can legitimately still contain an older duplicate that has
+// scrolled out of that window (see the normaliseForDedup comment for what
+// counts as a duplicate). That is acceptable because the log is a log; the
+// guard exists to stop the common failure — one agent re-deriving a fact a
+// sibling wrote a minute ago — not to make the file set-like.
+//
+// Crash/multi-writer contract, unchanged from AppendLearning and the reason
+// this is not a read-modify-write even though it reads first: exactly ONE
+// Write call carries the whole marshalled line, on an O_APPEND descriptor,
+// followed by Sync(). Concurrent writers — several subagents of one batch
+// finishing at once — therefore interleave whole records, never halves of two
+// records; a crash leaves either a complete last line or a torn trailing one
+// that TailLearnings skips. The fsync is why a finished subagent's learning
+// survives a kill of the parent process. Two writers of the same text racing
+// inside one window may both write, because the dedup read is not locked: that
+// is the documented cost of keeping the write path lock-free.
+func AppendFact(root, source string, f Fact) (Learning, bool, error) {
+	stored := Learning{
 		TS:     time.Now().UTC().Format(time.RFC3339Nano),
 		Source: oneLine(source),
 		// Truncate first, then flatten: oneLine only ever shortens or keeps
 		// the length, so the budget holds either way round, and truncation
 		// stays on a rune boundary.
-		Text: oneLine(truncateUTF8(text, LearningBudget)),
+		Text:  oneLine(truncateUTF8(f.Text, LearningBudget)),
+		Key:   NormalizeKey(f.Key),
+		Kind:  ValidKind(f.Kind),
+		Paths: NormalizePaths(f.Paths),
+		Tags:  NormalizeTags(f.Tags),
 	}
 
-	line, err := json.Marshal(entry)
+	// Best-effort dedup: an unreadable log must never block a write, so a
+	// failed read is treated as "no known duplicate".
+	if existing, ok := findDuplicate(root, stored.Text); ok {
+		return existing, false, nil
+	}
+
+	line, err := json.Marshal(stored)
 	if err != nil {
-		return fmt.Errorf("failed to marshal learning: %w", err)
+		return Learning{}, false, fmt.Errorf("failed to marshal learning: %w", err)
 	}
 	line = append(line, '\n')
 
 	dir := Dir(root)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("failed to create project memory directory: %w", err)
+		return Learning{}, false, fmt.Errorf("failed to create project memory directory: %w", err)
 	}
 
 	path := LearningsPath(root)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	fh, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("failed to open %s: %w", path, err)
+		return Learning{}, false, fmt.Errorf("failed to open %s: %w", path, err)
 	}
-	if _, err := f.Write(line); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("failed to append to %s: %w", path, err)
+	if _, err := fh.Write(line); err != nil {
+		_ = fh.Close()
+		return Learning{}, false, fmt.Errorf("failed to append to %s: %w", path, err)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("failed to sync %s: %w", path, err)
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		return Learning{}, false, fmt.Errorf("failed to sync %s: %w", path, err)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("failed to close %s: %w", path, err)
+	if err := fh.Close(); err != nil {
+		return Learning{}, false, fmt.Errorf("failed to close %s: %w", path, err)
 	}
-	return nil
+	return stored, true, nil
+}
+
+// findDuplicate reports whether a record whose normalised text equals the
+// candidate's is already inside the default dedup window, returning the newest
+// such record. The window is TailLearnings(root, 0, 0), i.e. the newest
+// MaxLearnings records inside the trailing 256 KiB — the same window the
+// injection path reads, so "already recorded" means "already recorded where it
+// would be shown", and the guard costs one bounded tail read instead of a scan
+// of a file that is never compacted.
+func findDuplicate(root, text string) (Learning, bool) {
+	want, ok := dedupHash(text)
+	if !ok {
+		return Learning{}, false
+	}
+	entries, err := TailLearnings(root, 0, 0)
+	if err != nil {
+		return Learning{}, false
+	}
+	// Entries are oldest→newest, so the last match is the newest record of
+	// this fact — the one a reader would keep after supersede collapsing.
+	for _, e := range entries {
+		if h, ok := dedupHash(e.Text); ok && h == want {
+			return e, true
+		}
+	}
+	return Learning{}, false
+}
+
+// dedupHash is the fingerprint of a learning's identity: the sha256 of its
+// text after normaliseForDedup. ok is false only for text that normalises to
+// nothing, which must never be treated as a duplicate of anything.
+func dedupHash(text string) (string, bool) {
+	norm := normaliseForDedup(text)
+	if norm == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:]), true
+}
+
+// normaliseForDedup reduces a learning's text to the identity used to spot a
+// re-record: trimmed, every run of whitespace (including the spaces oneLine
+// left behind from a CR/LF) collapsed to a single space, and lowercased.
+//
+// This is exactly WHY dedup is best-effort: it catches the same fact written
+// again — the same sentence with different spacing, casing or a trailing
+// period-free variant — and it does not catch a paraphrase. "never call
+// GetAgentState from View" matches itself however it is typed; "do not call
+// GetAgentState in the render path" does not match it at all, and no cheap
+// normalisation can. Dedup therefore guards against repetition, not against
+// redundancy, and callers must not read a miss as proof the fact is new.
+func normaliseForDedup(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
 // TailLearnings returns at most maxEntries learnings in oldest→newest order,
@@ -235,6 +423,11 @@ func AppendLearning(root, source, text string) error {
 // entries asked for. Each remaining line is unmarshalled independently and an
 // unparseable one (a torn tail from a crash, or a hand-edited line) is skipped
 // rather than failing the read.
+//
+// Returned records may carry Key/Kind/Paths/Tags — they are part of Learning
+// and are filled in when the line has them; records written before those
+// fields existed simply have them empty, which every consumer must treat as
+// "unlabelled", never as "unknown".
 func TailLearnings(root string, maxEntries, maxBytes int) ([]Learning, error) {
 	if maxEntries <= 0 {
 		maxEntries = MaxLearnings
@@ -388,6 +581,150 @@ func syncDir(dir string) {
 	}
 	_ = d.Sync()
 	_ = d.Close()
+}
+
+// NormalizeKey reduces a caller-supplied key to its canonical slot name:
+// trimmed, lowercased, spaces and underscores turned into "-", runs of "-"
+// collapsed to one, and truncated on a RUNE boundary to KeyBudget. It exists
+// so "Build Order", "build_order" and "build--order" are the same slot —
+// supersede only works if the writer cannot invent a second spelling of a key
+// it already used. "" in, "" out, because an empty key means "append-only
+// fact", which is a meaningful choice rather than a value to repair.
+func NormalizeKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(" ", "-", "_", "-", "\t", "-")
+	s = replacer.Replace(s)
+	// Collapse runs of "-" produced by the replacement above and by the
+	// caller's own spelling. (Note: a tab inside the key would already have
+	// been flattened by oneLine at the write site, so it appears here only
+	// for callers that use NormalizeKey directly.)
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "-")
+	}
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return ""
+	}
+	return oneLine(truncateUTF8(s, KeyBudget))
+}
+
+// NormalizePaths canonicalises a fact's file list: at most MaxPaths entries,
+// each in slash form, trimmed, ≤ PathBudget, and de-duplicated case-sensitively
+// with the original order preserved.
+//
+// Two classes of entry are dropped rather than repaired:
+//
+//   - An ABSOLUTE path, because a shared memory file must not leak the user's
+//     home layout ("/home/alex/…") to whoever reads the memory later, and an
+//     absolute path is meaningless to the next machine anyway.
+//   - Any entry containing "..", because a traversal segment is either an
+//     escape attempt or a path that is not repo-relative, and both are equally
+//     useless as a retrieval handle.
+//
+// A leading "./" is stripped so "./x" and "x" are the same path. Both rejections
+// run BEFORE truncation, deliberately: truncateUTF8 marks a cut with "...", so
+// truncating first would hand every over-budget path a literal ".." and reject
+// the legitimate long ones for the wrong reason. A stored path may therefore
+// end in the ellipsis, which is the point — it reads as "this was cut", and it
+// cannot escape the directory it names.
+func NormalizePaths(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		p := filepath.ToSlash(strings.TrimSpace(raw))
+		if p == "" {
+			continue
+		}
+		if filepath.IsAbs(p) || strings.HasPrefix(p, "/") {
+			continue // leaks the user's layout; not a repo-relative handle
+		}
+		if strings.Contains(p, "..") {
+			continue
+		}
+		p = strings.TrimPrefix(p, "./")
+		if p == "" {
+			continue
+		}
+		p = oneLine(truncateUTF8(p, PathBudget))
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+		if len(out) == MaxPaths {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// tagValueBudget caps one normalised tag in RUNES (not bytes): a tag is a
+// label, and 40 runes is already far more than a subsystem name deserves.
+const tagValueBudget = 40
+
+// NormalizeTags canonicalises a fact's labels: at most MaxTags, lowercased,
+// kept only when every rune is a letter, a digit, '_' or '-', truncated to 40
+// RUNES, and de-duplicated with the order preserved.
+//
+// An invalid tag is dropped whole rather than scrubbed, because a partially
+// cleaned label ("podman!" → "podman") silently creates a second spelling of
+// an existing tag, and tag equality is the only thing that makes a label
+// filterable. A caller who passes 40 tags gets the first 16: the cap is a
+// guard against a writer describing the whole repository in the tag field.
+func NormalizeTags(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		valid := true
+		for _, r := range t {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		// Rune-boundary cut: walk runes so a multi-byte label is never split.
+		if utf8.RuneCountInString(t) > tagValueBudget {
+			t = string([]rune(t)[:tagValueBudget])
+		}
+		t = oneLine(t)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+		if len(out) == MaxTags {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // oneLine replaces every CR/LF with a space so a record stays one physical
