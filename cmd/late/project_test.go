@@ -1185,3 +1185,147 @@ func TestProjectLearnSameTextIsDedupedWhileSameKeyUpdates(t *testing.T) {
 		t.Errorf("search did not report that the older record for the slot is shadowed:\n%s", stdout)
 	}
 }
+
+// projectInsideRoot is the stored facet used by the absolute-path pair below: a
+// real-looking repo-relative address that survives NormalizePaths untouched, so
+// the only variable under test is the coordinate system the caller passed in.
+const projectInsideRoot = "cmd/late/project.go"
+
+// TestProjectLearnAbsolutePathInsideRootStoresRelativeAndSearchFindsIt is the
+// asymmetry closed: `project_memory action:"append"` already relativised its
+// paths, but the CLI — where a human pastes the absolute path the terminal just
+// printed — handed it straight to NormalizePaths, which refuses absolutes, so
+// the facet vanished and no later `-path` search could ever surface the fact.
+//
+// Asserted as a PAIR because each half alone proves little: the write must store
+// the repo-relative form (an absolute path must never reach a committed memory
+// file, and a store that kept the absolute one would "pass" a search only by
+// breaking the other rule), and `search -path <the same absolute path>` must then
+// match the relatively-stored record. The write is asserted on the decoded JSONL,
+// not on the printed line, because the printed line is a claim about the write
+// and the file is the write.
+func TestProjectLearnAbsolutePathInsideRootStoresRelativeAndSearchFindsIt(t *testing.T) {
+	root := t.TempDir()
+	abs := filepath.Join(root, projectInsideRoot)
+
+	out := projectLearnSeed(t, root, "-path", abs,
+		"the CLI accepts the absolute path the terminal printed and stores it relatively")
+
+	// The success line reports the facets the record SURVIVED with, so it must
+	// name the relativised address — and must not echo the absolute one back as
+	// if it had been stored.
+	if !strings.Contains(out, "paths="+projectInsideRoot) {
+		t.Errorf("the write line does not report the repo-relative facet %q:\n%s", projectInsideRoot, out)
+	}
+	if strings.Contains(out, "paths="+abs) {
+		t.Errorf("the write line claims the absolute path was stored:\n%s", out)
+	}
+
+	records := projectLogRecords(t, root)
+	if len(records) != 1 {
+		t.Fatalf("learn wrote %d records, want 1", len(records))
+	}
+	if got := strings.Join(records[0].Paths, ","); got != projectInsideRoot {
+		t.Errorf("stored Paths = %q, want the repo-relative %q", got, projectInsideRoot)
+	}
+	// Belt and braces on the storage rule: no absolute form of any kind may
+	// appear anywhere in the log file.
+	data, err := os.ReadFile(projectmem.LearningsPath(root))
+	if err != nil {
+		t.Fatalf("reading learnings.jsonl: %v", err)
+	}
+	if strings.Contains(string(data), abs) {
+		t.Errorf("learnings.jsonl leaked the absolute path %s:\n%s", abs, data)
+	}
+
+	// The other half of the pair: the same absolute path the caller typed is now
+	// a filter that matches what was stored.
+	code, stdout, stderr := runProject(t, root, "", "search", "-path", abs)
+	if code != 0 {
+		t.Fatalf("search -path <absolute inside the root> exit code = %d, want 0: stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "stores it relatively") {
+		t.Errorf("the absolute -path did not match the record learn just stored — the whole point of relativising on write:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "path="+projectInsideRoot) {
+		t.Errorf("the search header does not echo the repo-relative filter it matched on:\n%s", stdout)
+	}
+
+	// And relativising must not have been mistaken for an error: the fact was
+	// written, so there is nothing to warn about on a clean inside-the-root path.
+	if strings.Contains(stderr, "outside the project root") {
+		t.Errorf("an inside-the-root -path was reported as dropped:\n%s", stderr)
+	}
+}
+
+// TestProjectLearnMixedPathsWriteTheFactAndNameTheDroppedOne is the case that has
+// to be honest rather than silent: one address inside the project and one
+// outside. The fact IS a fact about the project, so it is recorded (exit 0) with
+// the mappable address, and the unmappable one is named on stderr together with
+// the root it is outside — a facet that quietly disappeared would leave the
+// caller believing the learning would surface on /etc/passwd's file tab.
+func TestProjectLearnMixedPathsWriteTheFactAndNameTheDroppedOne(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "learn",
+		"-path", "Makefile", "-path", "/etc/passwd",
+		"make test must run inside the container or .late is written as root")
+	if code != 0 {
+		t.Fatalf("a partially unmappable --path exit code = %d, want 0 (the fact is about this project): stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// The learning is written, and with only the mappable address on it.
+	records := projectLogRecords(t, root)
+	if len(records) != 1 {
+		t.Fatalf("the mixed-path learn wrote %d records, want 1", len(records))
+	}
+	if got := strings.Join(records[0].Paths, ","); got != "Makefile" {
+		t.Errorf("stored Paths = %q, want only the mappable %q", got, "Makefile")
+	}
+	if !strings.Contains(stdout, "recorded 1 learning") || !strings.Contains(stdout, "paths=Makefile") {
+		t.Errorf("the write line does not report the surviving facet:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "/etc/passwd") {
+		t.Errorf("stdout claims the outside-the-root path was recorded:\n%s", stdout)
+	}
+
+	// The dropped value is said, on stderr, and said with the root so the caller
+	// can see WHICH project it is outside.
+	if !strings.Contains(stderr, "/etc/passwd") {
+		t.Errorf("stderr does not name the dropped -path value:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, root) {
+		t.Errorf("stderr does not name the project root the path is outside:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "outside the project root") {
+		t.Errorf("stderr does not use the outside-the-root wording:\n%s", stderr)
+	}
+}
+
+// TestProjectLearnAllPathsOutsideRootExitsTwoAndWritesNothing: every address the
+// caller named lies outside this project, which is a typo rather than a fact
+// about the repository. Recording it would append a facet-free learning the
+// caller believes is file-scoped, so the verb refuses with the same wording (and
+// exit code 2) `search -path /etc/passwd` uses, and creates NOTHING — not even
+// `.late`, which is committed by default and would show up in a diff for a
+// command line that wrote no memory.
+func TestProjectLearnAllPathsOutsideRootExitsTwoAndWritesNothing(t *testing.T) {
+	root := t.TempDir()
+
+	code, stdout, stderr := runProject(t, root, "", "learn", "-path", "/etc/passwd",
+		"a fact about something that is not in this repository at all")
+	if code != 2 {
+		t.Fatalf("an all-outside-the-root --path exit code = %d, want 2: stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("a refused learn printed on stdout (a %q line there would claim a write):\n%s", "recorded 1 learning", stdout)
+	}
+	for _, want := range []string{"/etc/passwd", "outside the project root", root, "nothing was written"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the refusal omits %q:\n%s", want, stderr)
+		}
+	}
+	if _, err := os.Stat(projectmem.Dir(root)); !os.IsNotExist(err) {
+		t.Errorf("a refused learn still created %s: stat err = %v", projectmem.Dir(root), err)
+	}
+}

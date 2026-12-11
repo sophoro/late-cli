@@ -3893,22 +3893,42 @@ func resolveProjectMemoryRoot(enabled bool) (string, bool) {
 // focus path even on a run started without -prompt.
 const planFileName = "implementation_plan.md"
 
+// memoryDirtyPathCap is how many dirty files runMemoryFocus asks git for.
+//
+// It is small on purpose, because it is a cap on a HINT. projectmem keeps the
+// FIRST retrieveMaxFocusPaths (32) focus paths, so this budget plus the plan
+// file's has to leave room for it — asking for 32 here would let a big working
+// tree push the one artifact a planning run is guaranteed to be about out of the
+// set that ranks the injected block. Appending dirty paths AFTER the plan-file
+// candidate (rather than before) is the other half of the same protection: the
+// order, not just the number, is what keeps the plan file in.
+const memoryDirtyPathCap = 16
+
 // runMemoryFocus derives this run's ambient retrieval focus from what is
 // cheaply available at the injection point in main():
 //
 //   - the plan file's NAME (never its body) when it exists — one os.Stat, no
 //     read, so no plan-sized blob of prose is tokenised into the query;
+//   - the dirty files of the project, from git (see memoryDirtyPaths): the
+//     working tree's own statement of what is in play, which the plan file and
+//     the prompt cannot make up for on a run started without either;
 //   - the user's initial prompt, when the process was handed one by -prompt.
 //
-// WHAT IT DELIBERATELY DOES NOT DO is ask git for the dirty paths. internal/git
-// exposes RepoRoot, CurrentBranch, worktree and log helpers and NO
-// `status --porcelain` helper, and this call site sits on the startup path
-// before the TUI paints: inventing a subprocess here would tax EVERY launch
-// (including the `late config` / `late session` style paths that share main())
-// with a git round trip for a signal the plan file and the prompt already carry
-// in the common case. The right fix is a helper in internal/git with its own
-// tests, in a step that owns that package — not a one-off exec.Command buried in
-// an injection site. Until then the plan file IS the "files in play" signal.
+// WHAT IT COSTS: at most ONE `git status` subprocess, bounded by internal/git's
+// own deadline (750 ms plus a 250 ms pipe grace), and it is not spent on a
+// project that cannot answer anything — memoryDirtyPaths skips the spawn
+// entirely when the memory log is missing or empty, so a fresh project pays no
+// git at all. Everything else here is a single os.Stat per candidate.
+//
+// Every failure path lands on the same place: the zero `FocusSet`. git.DirtyPaths
+// returns nil for any failure (not a repo, no git binary, git erroring, a status
+// that ran out of time), memoryFocusPaths returns nil for a missing plan, and the
+// recover below catches anything else. A zero FocusSet is
+// projectmem.RenderBlockForFocus' documented no-focus path, which renders
+// BYTE-IDENTICALLY to the block from before this tier existed — so the prompt
+// cache of a run that got no focus is exactly the cache it would have had with
+// the tier removed. Focus can only ever improve the injected block; it cannot
+// block, error, or change the bytes of a run project memory was off for.
 //
 // It is a function rather than inline for the same reason
 // resolveProjectMemoryRoot is: the injection site must not be able to fail, so
@@ -3918,7 +3938,8 @@ const planFileName = "implementation_plan.md"
 // site): that is what lets an ABSOLUTE candidate become repo-relative instead of
 // being silently dropped by projectmem.NormalizePaths, so a focus path computed
 // from a cwd is usable even when memoryFocusPaths could not build a relative
-// form itself. It adds no IO: no git, no new startup read.
+// form itself. (Dirty paths need no such help — git already reports them
+// repo-relative, from wherever it was asked.)
 func runMemoryFocus(root, cwd, prompt string) (f projectmem.FocusSet) {
 	defer func() {
 		// Focus is an enrichment of the injected block. Any panic (a nil path,
@@ -3934,11 +3955,42 @@ func runMemoryFocus(root, cwd, prompt string) (f projectmem.FocusSet) {
 	if strings.TrimSpace(prompt) != "" {
 		texts = []string{prompt}
 	}
+	// Order is load-bearing: the plan file FIRST, dirty paths appended.
+	// projectmem keeps the first retrieveMaxFocusPaths candidates, so a working
+	// tree with dozens of dirty files must not be able to crowd out the one
+	// artifact a planning run is guaranteed to be about.
+	paths := memoryFocusPaths(root, cwd)
+	paths = append(paths, memoryDirtyPaths(root)...)
 	return projectmem.DeriveFocusSet(projectmem.FocusOptions{
 		Root:  root, // == pmRootForRun: the only root this run knows
-		Paths: memoryFocusPaths(root, cwd),
+		Paths: paths,
 		Texts: texts,
 	})
+}
+
+// memoryDirtyPaths returns the working tree's own answer to "what is in play?",
+// asked of the PROJECT ROOT rather than the process cwd: git reports repo-relative
+// paths from anywhere inside the repository, but the root is the only directory
+// this function is certain is the repository the memory log describes, and
+// pmRootForRun is exactly that (projectmem.Root walks up to it).
+//
+// The one os.Stat below is the whole cost of a project with nothing to rank. A
+// missing or zero-length learnings.jsonl means the log holds no learning, so no
+// dirty path could match anything, so spawning git to compute a signal nobody can
+// consume is pure startup tax — and it is the common case for exactly the fresh
+// projects that have the least use for it. Anything else (a real log of any size)
+// pays the single bounded `git status` internal/git promises.
+//
+// An empty root is the documented project-memory-off switch, and it must not
+// reach git at all: LearningsPath("") would stat a relative ".late" in the cwd.
+func memoryDirtyPaths(root string) []string {
+	if root == "" {
+		return nil
+	}
+	if info, err := os.Stat(projectmem.LearningsPath(root)); err != nil || info.Size() == 0 {
+		return nil
+	}
+	return git.DirtyPaths(root, memoryDirtyPathCap)
 }
 
 // memoryFocusPaths returns the repo-relative focus paths available at startup:

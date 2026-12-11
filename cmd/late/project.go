@@ -413,11 +413,31 @@ func (l *projectStringList) Set(value string) error {
 // later: -key names a logical slot so a later record supersedes this one at
 // read time without rewriting the log, -kind says how the fact should be used,
 // and -path/-tag are the addresses a search and the injected prompt block match
-// against. They are passed RAW to AppendFact, which owns normalisation
-// (NormalizeKey / ValidKind / NormalizePaths / NormalizeTags); the only value
-// validated here first is -kind, because AppendFact DISCARDS an unknown kind
-// silently and a human typing "--kind contrain" deserves the vocabulary rather
-// than a facet that quietly vanished.
+// against. Apart from the -path relativisation below they are passed RAW to
+// AppendFact, which owns normalisation (NormalizeKey / ValidKind /
+// NormalizePaths / NormalizeTags); the only value validated here first is -kind,
+// because AppendFact DISCARDS an unknown kind silently and a human typing
+// "--kind contrain" deserves the vocabulary rather than a facet that quietly
+// vanished.
+//
+// THE -path VALUES ARE RELATIVISED BEFORE THE RECORD IS BUILT, which is the
+// write-side mirror of what projectSearch already does to a -path filter, and of
+// internal/tool's relativizePaths for project_memory action "append". Storage
+// keys a fact by its repo-relative form — NormalizePaths refuses to store an
+// absolute one, because a committed memory file must not leak a home layout —
+// while the path a human actually has at a shell is the absolute one the
+// terminal just printed. RelativizePath converts an absolute path inside the
+// root, returns a relative path untouched, and returns "" for anything it cannot
+// map. This is one step on the RAW values, not a second normalisation:
+// NormalizePaths still owns the stored form.
+//
+// A -path that maps to nothing is OUTSIDE this project. When EVERY supplied
+// -path is unmappable that is a typo and not a fact about the repository, so the
+// whole learn is refused (exit 2, the same wording projectSearch uses) and
+// NOTHING is written — not even the .late directory. When only some of them are,
+// the learning IS recorded with the mappable addresses and every dropped value
+// is named on stderr with the root, because a facet that silently disappeared is
+// a fact that will never surface on the file it claimed to be about.
 //
 // Flags come BEFORE the text. Go's flag package stops parsing at the first
 // non-flag argument, and the alternative — pre-scanning the arguments for
@@ -476,11 +496,35 @@ func projectLearn(stdout, stderr io.Writer, args []string) int {
 	if !ok {
 		return 1
 	}
+	// The -path decision needs the root, so — exactly as in projectSearch — it is
+	// made immediately after the root is resolved and still before anything is
+	// written.
+	pathsWanted, pathsDropped := relativizeProjectPaths(root, paths)
+	if len(paths) > 0 && len(pathsWanted) == 0 {
+		// Every address the caller named lies outside this project: nothing can
+		// be recorded honestly about it, and a record whose only facet was
+		// thrown away would teach the reader to trust a path facet the log does
+		// not carry. Refused with no write and no directory.
+		for _, raw := range pathsDropped {
+			fmt.Fprintf(stderr, "Error: -path %q is outside the project root %s, so no learning in it can name that file — pass a path inside the project (repo-relative form works too)\n", raw, root)
+		}
+		fmt.Fprintln(stderr, "Error: every --path on this learning is outside the project root — nothing was written")
+		projectUsage(stderr)
+		return 2
+	}
+	if len(pathsDropped) > 0 {
+		// Partial: the fact is written and the mappable addresses ride with it,
+		// but each dropped value is named — the alternative is a learning whose
+		// facet list quietly differs from the one the caller typed.
+		for _, raw := range pathsDropped {
+			fmt.Fprintf(stderr, "warning: -path %q is outside the project root %s, so it is NOT recorded on this learning — pass a path inside the project (repo-relative form works too)\n", raw, root)
+		}
+	}
 	stored, written, err := projectmem.AppendFact(root, projectCLISource, projectmem.Fact{
 		Text:  text,
 		Key:   *key,
 		Kind:  kindWanted,
-		Paths: paths,
+		Paths: pathsWanted,
 		Tags:  tags,
 	})
 	if err != nil {
@@ -500,6 +544,29 @@ func projectLearn(stdout, stderr io.Writer, args []string) int {
 	fmt.Fprintf(stdout, "recorded 1 learning (append-only) in %s%s\n",
 		projectmem.LearningsPath(root), projectFacetSuffix(stored))
 	return 0
+}
+
+// relativizeProjectPaths maps `learn`'s raw -path values into the repo-relative
+// form a stored fact is keyed by, and reports the ones that could not be mapped.
+// It is the CLI's copy of internal/tool's relativizePaths (project_memory action
+// "append") for the same reason: an absolute path reaches NormalizePaths as a
+// value it refuses, so relativising first is the only way the most common shape
+// of a pasted path records a facet at all instead of losing it silently.
+//
+// Deliberately not a normalisation: it runs once over the RAW caller values, and
+// NormalizePaths still owns the stored form (truncation, ".." rejection, the
+// MaxPaths cap, de-dup). An empty input returns a nil `kept`, which keeps the
+// nil-vs-empty distinction the read path cares about exactly as it was before
+// this step existed.
+func relativizeProjectPaths(root string, in []string) (kept, dropped []string) {
+	for _, raw := range in {
+		if rel := projectmem.RelativizePath(root, raw); rel != "" {
+			kept = append(kept, rel)
+		} else {
+			dropped = append(dropped, raw)
+		}
+	}
+	return kept, dropped
 }
 
 // projectFacetSuffix renders the facets a record survived with, for the line
