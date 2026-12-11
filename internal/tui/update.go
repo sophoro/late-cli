@@ -103,15 +103,23 @@ func historyGenFor(orch common.Orchestrator) (uint64, bool) {
 // ever cleans: the same reason FindOrchestrator (state.go) walks the tree with a
 // non-creating lookup. Not found means the transcript it would have annotated no
 // longer exists, so the notice has nowhere to go and is dropped.
-func (m *Model) compactionNoticeTarget(agentID string) (*AppState, bool) {
+//
+// The RESOLVED id comes back too because the caller needs it for a second
+// lookup: the /expand affordance has to be derived from the same agent's
+// history as its notice, and "" arriving for the root means the caller does not
+// hold that id itself.
+func (m *Model) compactionNoticeTarget(agentID string) (string, *AppState, bool) {
 	if agentID == "" {
 		if m.Root == nil {
-			return nil, false
+			return "", nil, false
 		}
 		agentID = m.Root.ID()
 	}
 	s, ok := m.AgentStates[agentID]
-	return s, ok && s != nil
+	if !ok || s == nil {
+		return "", nil, false
+	}
+	return agentID, s, true
 }
 
 // compactionNoticeFromReport builds the transcript notice for a run the TUI
@@ -209,9 +217,24 @@ func (m *Model) cancelCompaction() {
 		m.compactionCancel()
 		m.compactionCancel = nil
 	}
-	m.CompactionRunning = false
+	m.endCompactionRun()
 	m.activeCompactionEpoch = 0
 	m.compactionEpoch++
+}
+
+// beginCompactionRun arms the shared in-flight guard and records WHICH agent
+// the run belongs to for display, so the "jev compacting…" badge and the
+// "compacting context…" status text always describe the same tab.
+func (m *Model) beginCompactionRun(ownerID string) {
+	m.CompactionRunning = true
+	m.compactionOwnerID = ownerID
+}
+
+// endCompactionRun clears the guard and the display owner together, so a
+// stale owner can never keep painting a badge on a tab that is idle again.
+func (m *Model) endCompactionRun() {
+	m.CompactionRunning = false
+	m.compactionOwnerID = ""
 }
 
 // compactionEditResultMsg carries the outcome of one /compaction editor commit
@@ -733,7 +756,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		// very cost the pass was judged against — and charge every later request
 		// for its tokens (D9). This is the transcript's copy of a fact the run
 		// already reported, not a new record.
-		if s, ok := m.compactionNoticeTarget(msg.Notice.AgentID); ok {
+		if id, s, ok := m.compactionNoticeTarget(msg.Notice.AgentID); ok {
 			at := msg.At
 			if at == "" {
 				at = time.Now().Format(time.RFC3339)
@@ -742,10 +765,15 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			m.updateViewport()
 			// A pass that elided something just changed what the transcript
 			// points at, so this is the moment to re-derive the /expand
-			// affordance. Done here rather than in compactionBarView because
-			// the scan is over the whole history and the render path must not
-			// do that work per frame.
-			m.ExpandHint = pointerExpandHint(m.expandTranscriptText())
+			// affordance. It is derived from the NOTICE'S OWN agent, not the
+			// focused one: the pointers live in the history of the session that
+			// was compacted, so a hint read off m.Focused would advertise
+			// /expand on a tab that has nothing elided in view. Done here rather
+			// than in compactionBarView because the scan is over the whole
+			// history and the render path must not do that work per frame.
+			if o := m.FindOrchestrator(id); o != nil {
+				s.ExpandHint = pointerExpandHint(expandTranscriptTextFor(o))
+			}
 		}
 		return m, nil
 	}
@@ -764,8 +792,10 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 		// Exactly one compaction run may be in flight (Model.CompactionRunning
-		// guards both the manual command and the auto-trigger); it just ended.
-		m.CompactionRunning = false
+		// guards both the manual command and the auto-trigger); it just ended,
+		// and with it the run's display owner (the tab that showed
+		// "jev compacting…").
+		m.endCompactionRun()
 		m.compactionCancel = nil
 		m.activeCompactionEpoch = 0
 		stale := msg.epoch != 0 && msg.epoch != m.compactionEpoch
@@ -821,8 +851,19 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		// (the status text above deliberately goes to the FOCUSED state; this does
 		// not, because "your context just got smaller" belongs to the session that
 		// shrank, and the auto-trigger watches root too, D8).
-		if root, ok := m.compactionNoticeTarget(""); ok {
+		if rootID, root, ok := m.compactionNoticeTarget(""); ok {
 			appendCompactionNotice(root, m.compactionNoticeFromReport(msg.report, msg.err, window, minFreedPct), time.Now().Format(time.RFC3339))
+			// A pass the TUI itself ran now also refreshes the /expand
+			// affordance — previously only the executor-notice path did, so a
+			// manual /jev-compact-context could leave the bar silent about the
+			// pointers its own walk had just created. Root's history is what
+			// this pass rewrote, so root's hint is what changes. Same shape and
+			// same cost as the notice path: on the Update goroutine, once per
+			// completed pass, never on the render path, which must not do this
+			// whole-history walk per frame.
+			if o := m.FindOrchestrator(rootID); o != nil {
+				root.ExpandHint = pointerExpandHint(expandTranscriptTextFor(o))
+			}
 		}
 		switch {
 		case errors.Is(msg.err, context.Canceled):
@@ -856,7 +897,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			// the decision. Two lines for this run is right — the pass, then the
 			// refusal to pay for another one — and the ⇢ glyph keeps the second
 			// from being read as just another compaction.
-			if root, ok := m.compactionNoticeTarget(""); ok {
+			if _, root, ok := m.compactionNoticeTarget(""); ok {
 				escalated := m.compactionNoticeFromReport(msg.report, msg.err, window, minFreedPct)
 				escalated.Kind = common.CompactionNoticeEscalated
 				appendCompactionNotice(root, escalated, time.Now().Format(time.RFC3339))
@@ -1890,7 +1931,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					m.updateViewport()
 					return m, nil
 				}
-				m.CompactionRunning = true
+				m.beginCompactionRun(m.Focused.ID())
 				focusedState.StatusText = "compacting context..."
 				m.updateViewport()
 				return m, m.startCompaction()
@@ -2093,6 +2134,11 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					state.AutocompactDisarmed = false
 					// ...and the one-shot 413 payload-recovery compaction.
 					state.PayloadRecoveryUsed = false
+					// ...and with them the per-agent /expand affordance: the
+					// archived pointers it advertises left with the history, so
+					// the hint has to go or a fresh session would keep offering
+					// /expand for output it no longer references.
+					state.ExpandHint = ""
 				}
 				m.LastFocusedID = ""
 				m.Viewport.GotoTop()
@@ -3341,9 +3387,19 @@ func (m *Model) commitModelPickerSelection(commit *stagedModelPickerCommit, focu
 
 // startCompaction returns the tea.Cmd that runs one full-history compaction
 // pass off the TUI update loop (network scoring can take seconds) and
-// delivers the outcome as a compactionResultMsg. The caller must have set
-// Model.CompactionRunning — the shared in-flight guard — beforehand; a nil
-// Compactor (compaction unavailable) yields a nil command.
+// delivers the outcome as a compactionResultMsg. The caller must have armed the
+// run with beginCompactionRun(ownerID) beforehand — which sets the shared
+// in-flight guard AND records the tab that shows "jev compacting…" — and must
+// clear it with endCompactionRun() in the result handler; setting
+// Model.CompactionRunning directly is no longer correct, because it would leave
+// the run with no owner and the badge with no tab to paint. A nil Compactor
+// (compaction unavailable) yields a nil command.
+//
+// startCompactionWithContext stamps the run's epoch (compactionEpoch /
+// activeCompactionEpoch), which is what lets the compactionResultMsg handler
+// ignore a result belonging to an already cancelled or superseded run — the
+// conversation that run walked is not the one on screen any more, so its report
+// must not be applied, counted, or announced.
 func (m *Model) startCompaction() tea.Cmd {
 	return m.startCompactionWithContext(context.Background())
 }
@@ -3428,7 +3484,7 @@ func (m *Model) maybeJevAutoCompact(s *AppState) tea.Cmd {
 	if s.CumulativeTokenCount < maxTokens*percent/100 {
 		return nil
 	}
-	m.CompactionRunning = true
+	m.beginCompactionRun(m.Root.ID())
 	s.AutocompactDisarmed = true
 	s.StatusText = "compacting context..."
 	usagePercent := s.CumulativeTokenCount * 100 / maxTokens
@@ -3471,7 +3527,7 @@ func (m *Model) maybePayloadRecoveryCompaction(s *AppState) tea.Cmd {
 		return nil
 	}
 	s.PayloadRecoveryUsed = true
-	m.CompactionRunning = true
+	m.beginCompactionRun(m.Root.ID())
 	s.StatusText = payloadRecoveryStatus
 	return m.startCompaction()
 }

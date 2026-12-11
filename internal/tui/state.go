@@ -211,7 +211,9 @@ type AppState struct {
 	// fires always rewrites the root session's history). It re-arms (clears)
 	// once root usage falls below (percent-9)% of the context window —
 	// typically right after a compaction shrank the history — or when /new
-	// starts a fresh conversation.
+	// starts a fresh conversation. The footer badge, though, is read PER AGENT
+	// (the focused agent), so a disarmed root never advertises
+	// "jev ⚠ disarmed" on another agent's tab.
 	AutocompactDisarmed bool
 
 	// PayloadRecoveryUsed records that the one-shot 413 payload-recovery
@@ -221,6 +223,16 @@ type AppState struct {
 	// next turn) rather than spinning a compact→retry→413 loop. /new clears
 	// it together with AutocompactDisarmed.
 	PayloadRecoveryUsed bool
+
+	// ExpandHint is this agent's one-line "N archived runs · /expand to list
+	// them" affordance, shown on the compaction bar while its tab is focused.
+	// It is per-agent because the pointers it advertises live in THIS agent's
+	// history: a hint derived from the root's transcript would offer /expand on
+	// a subagent tab that has nothing elided in view. Refreshed on the Update
+	// goroutine when a compaction notice lands for this agent, cleared by /new;
+	// never computed on the render path (this package's law: View does no IO and
+	// no history scans).
+	ExpandHint string
 
 	// ToggledTools holds the tool calls whose expansion differs from the
 	// global ShowToolOutput setting; a click on a call's row flips its entry.
@@ -363,7 +375,16 @@ type Model struct {
 	// CompactionRunning is the shared in-flight guard: exactly one
 	// CompactContext run (manual command or auto-trigger) may execute at a
 	// time. Set when the run is dispatched, cleared by compactionResultMsg.
-	CompactionRunning     bool
+	CompactionRunning bool
+
+	// compactionOwnerID names the agent a TUI-dispatched compaction run belongs
+	// to for DISPLAY: it is the tab that shows "jev compacting…", and it is
+	// always the agent whose StatusText says so (the focused agent for
+	// /jev-compact-context, root for the auto-trigger and the 413 recovery).
+	// It is NOT a second in-flight guard — CompactionRunning above stays the
+	// single guard every gate reads. Set via beginCompactionRun, cleared via
+	// endCompactionRun (update.go).
+	compactionOwnerID     string
 	compactionCancel      context.CancelFunc
 	compactionEpoch       uint64
 	activeCompactionEpoch uint64
@@ -404,14 +425,6 @@ type Model struct {
 	ExpandEntries     []ExpandEntry
 	ExpandSelected    int
 	ExpandStatus      string
-
-	// ExpandHint is the one-line "N archived runs · /expand to list them"
-	// affordance the compaction bar shows. It is refreshed from the transcript
-	// text when a compaction notice lands (the CompactionNoticeMsg handler in
-	// update.go), NOT computed on the render path: compactionBarView reads this
-	// field and never scans history, per this package's rule that View does no
-	// IO and no history scans.
-	ExpandHint string
 
 	// Info bar (toggled via /infobar, persisted as config show-info-bar).
 	// A view-level setting, not per-agent. PermissionMode is the resolved
@@ -907,8 +920,13 @@ type CompactionNoticeMsg struct {
 	At string
 }
 
-// FindOrchestrator recursively searches for an orchestrator by ID.
+// FindOrchestrator recursively searches for an orchestrator by ID. It is a
+// NON-CREATING lookup and returns nil when there is no root or no id — callers
+// must handle nil, exactly like compactionNoticeTarget does.
 func (m *Model) FindOrchestrator(id string) common.Orchestrator {
+	if m.Root == nil || id == "" {
+		return nil
+	}
 	var search func(curr common.Orchestrator) common.Orchestrator
 	search = func(curr common.Orchestrator) common.Orchestrator {
 		if curr.ID() == id {

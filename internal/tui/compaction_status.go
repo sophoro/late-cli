@@ -55,10 +55,75 @@ func (f CompactionFacts) visible() bool {
 	return f.Mode != "" && f.Mode != appconfig.CompactionModeOff
 }
 
+// compactionAgentView is the slice of JEV state that belongs to ONE agent and
+// therefore follows the tab: what is running, what is disarmed, and what its
+// own transcript still points at. Everything else the bar renders — mode,
+// backend health, threshold, savings, store, runs, frozen prefix, tripwires,
+// the auto/handoff percentages — is session-wide by design: one pipeline, one
+// resolved mode, one record store, one config file.
+type compactionAgentView struct {
+	Running    bool   // a compaction pass is in flight for THIS agent
+	Disarmed   bool   // ITS jev-autocompact trigger fired and has not re-armed
+	ExpandHint string // pointers still visible in ITS transcript
+}
+
+// compactionRunAgentID is the agent whose tab owns the in-flight badge.
+// An empty owner falls back to the ROOT: the root session is what every TUI
+// pass rewrites, so a run with no recorded owner is read as the root's —
+// never as every agent's.
+func (m *Model) compactionRunAgentID() string {
+	if !m.CompactionRunning {
+		return ""
+	}
+	if m.compactionOwnerID != "" {
+		return m.compactionOwnerID
+	}
+	if m.Root != nil {
+		return m.Root.ID()
+	}
+	return ""
+}
+
+// compactionViewFor resolves the footer's per-agent state for id. It is a
+// READ-ONLY lookup: compactionBarView runs on the render path, and
+// GetAgentState CREATES an entry in m.AgentStates, so the view must go
+// through the map directly — the same reason compactionNoticeTarget refuses
+// to create states.
+func (m *Model) compactionViewFor(id string) compactionAgentView {
+	var v compactionAgentView
+	// Both-empty must NOT light the badge: a model with no recorded owner and
+	// no focused agent (startup, tests, a torn-down tab) would otherwise match
+	// "" == "" and paint "jev compacting…" on nothing.
+	owner := m.compactionRunAgentID()
+	v.Running = owner != "" && id != "" && owner == id
+	if s, ok := m.AgentStates[id]; ok && s != nil {
+		v.Disarmed = s.AutocompactDisarmed
+		v.ExpandHint = s.ExpandHint
+	}
+	return v
+}
+
 // compactionBarView renders the dedicated third sub-nav line below the info bar
 // carrying all JEV compaction, auto-compact, and subagent-handoff state. It is
 // tied to m.ShowInfoBar && !m.ShowFilePicker (matching compactionBarHeight) so
 // footer height stays fixed at 3 lines while ShowInfoBar is on.
+//
+// The line mixes two scopes, and the split is the rule: the in-flight run badge
+// and the disarm badge, plus the /expand affordance, are read PER AGENT — the
+// focused one, through compactionViewFor — because a pass runs for one agent, a
+// trigger disarms for one agent, and the pointers /expand hands back live in one
+// agent's transcript. Mode, backend health, the threshold and every counter
+// segment stay session-wide: they describe the pipeline and the record store,
+// not a conversation, so they must read identically on every tab.
+//
+// The per-agent lookup must stay READ-ONLY. View must not call GetAgentState (it
+// inserts map entries) nor scan history or the store; the hint it renders is a
+// field the Update goroutine refreshed.
+//
+// Concretely: per-agent is ONLY the badge pair (in-flight run + disarm) and the
+// /expand affordance; mode, backend health, threshold, savings, store, runs,
+// frozen prefix, tripwires and the auto/handoff percentages read m.Compaction
+// and m's own settings, never an AppState.
 func (m *Model) compactionBarView() string {
 	if !m.ShowInfoBar || m.ShowFilePicker {
 		return ""
@@ -83,6 +148,11 @@ func (m *Model) compactionBarView() string {
 	}
 
 	f := m.Compaction
+	focusedID := ""
+	if m.Focused != nil {
+		focusedID = m.Focused.ID()
+	}
+	agent := m.compactionViewFor(focusedID)
 	type barSeg struct {
 		seg  infoBarSegment
 		keep int
@@ -100,7 +170,7 @@ func (m *Model) compactionBarView() string {
 	} else {
 		var badge string
 		switch {
-		case m.CompactionRunning:
+		case agent.Running:
 			badge = accent.Render("jev compacting…")
 		case m.Compactor == nil:
 			badge = warn.Render("jev ⚠ no backend")
@@ -108,7 +178,7 @@ func (m *Model) compactionBarView() string {
 			badge = warn.Render("jev ⚠ fail-open")
 		case f.LastErr != "":
 			badge = warn.Render("jev ⚠ error")
-		case m.JevAutocompact && m.Root != nil && m.GetAgentState(m.Root.ID()).AutocompactDisarmed:
+		case m.JevAutocompact && agent.Disarmed:
 			badge = warn.Render("jev ⚠ disarmed")
 		case f.Mode == appconfig.CompactionModeShadow:
 			badge = dim.Render("jev shadow")
@@ -171,9 +241,11 @@ func (m *Model) compactionBarView() string {
 		// sacrifices the right-hand threshold segment before any candidate, so a
 		// second always-on segment costs the user their threshold), and a pointer
 		// nobody can see is an affordance with no target. The hint text already
-		// names /expand, so no extra suffix is needed here.
-		if m.ExpandHint != "" {
-			candidates = append(candidates, barSeg{newInfoBarSegment(dim.Render(m.ExpandHint)), 2})
+		// names /expand, so no extra suffix is needed here. The hint is resolved
+		// for the FOCUSED agent (agent.ExpandHint), so a subagent tab is never
+		// advertised an /expand target that lives in another agent's transcript.
+		if agent.ExpandHint != "" {
+			candidates = append(candidates, barSeg{newInfoBarSegment(dim.Render(agent.ExpandHint)), 2})
 		}
 		if f.FrozenPrefix > 0 {
 			candidates = append(candidates, barSeg{

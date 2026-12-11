@@ -29,6 +29,27 @@ func plainCompactionBar(m Model) string {
 	return ansi.Strip(m.compactionBarView())
 }
 
+// twoTabCompactionModel is the two-tab fixture for the state that follows the
+// tab (in-flight badge, disarm badge, /expand affordance): an orchestrator and
+// one coder subagent, with a healthy enabled pipeline so the badge switch is
+// decided by the per-agent state alone. It starts focused on the CHILD, because
+// that is the case the bug got wrong — a fresh subagent tab must not wear the
+// orchestrator's state.
+func twoTabCompactionModel(t *testing.T) (m Model, root, child *focusTestOrchestrator) {
+	t.Helper()
+	root = &focusTestOrchestrator{id: common.MainAgentID}
+	child = &focusTestOrchestrator{id: "coder-subagent-0", parent: root}
+	m = newStatusBarModel(t, root)
+	m.ShowInfoBar = true
+	m.Width = 120
+	m.Compactor = okRunner(session.CompactionReport{})
+	m.JevAutocompact = true
+	m.JevAutocompactPercent = 90
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled}
+	m.Focused = child
+	return m, root, child
+}
+
 func TestCompactionBarStatusAndInfoBarsStayClean(t *testing.T) {
 	m := newCompactionBarModel(t)
 	m.Width = 175
@@ -119,27 +140,104 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 		}
 	})
 
-	t.Run("disarmed checks root agent only", func(t *testing.T) {
-		root := &focusTestOrchestrator{id: common.MainAgentID}
-		child := &focusTestOrchestrator{id: "coder-subagent-0", parent: root}
-		m := newStatusBarModel(t, root)
-		m.ShowInfoBar = true
-		m.Width = 120
-		m.Compactor = okRunner(session.CompactionReport{})
-		m.JevAutocompact = true
-		m.JevAutocompactPercent = 90
-		m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled}
-		m.Focused = child
-
+	// The disarm badge is read off the FOCUSED agent's own state. The trigger
+	// itself still only watches (and only ever rewrites) the root session, so a
+	// new subagent tab has nothing disarmed on it: it must read "jev enabled"
+	// until its own trigger fires, and the orchestrator's disarm must stay on
+	// the orchestrator's own tab.
+	t.Run("disarmed follows the focused agent", func(t *testing.T) {
+		m, root, child := twoTabCompactionModel(t)
 		m.GetAgentState(root.ID()).AutocompactDisarmed = true
+
+		if got := plainCompactionBar(m); strings.Contains(got, "disarmed") || !strings.Contains(got, "jev enabled") {
+			t.Fatalf("subagent tab must not inherit the orchestrator's disarmed trigger: %q", got)
+		}
+
+		m.Focused = root
 		if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
-			t.Fatalf("expected root disarmed badge while subagent focused: %q", got)
+			t.Fatalf("expected the root's own disarmed badge while the root is focused: %q", got)
 		}
 
 		m.GetAgentState(root.ID()).AutocompactDisarmed = false
 		m.GetAgentState(child.ID()).AutocompactDisarmed = true
-		if got := plainCompactionBar(m); strings.Contains(got, "disarmed") || !strings.Contains(got, "jev enabled") {
-			t.Fatalf("subagent disarmed state must not raise session disarmed badge: %q", got)
+		m.Focused = child
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
+			t.Fatalf("each agent reports its own arm, so a disarmed subagent must badge its own tab: %q", got)
+		}
+	})
+
+	// The in-flight badge belongs to the agent the run is rewriting, not to
+	// every tab: CompactionRunning stays the single global in-flight guard, and
+	// compactionOwnerID only says which tab wears the badge.
+	t.Run("compacting badge belongs to the run's owner", func(t *testing.T) {
+		m, root, child := twoTabCompactionModel(t)
+
+		m.beginCompactionRun(root.ID())
+		m.Focused = root
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+			t.Fatalf("the run's own tab must show the in-flight badge: %q", got)
+		}
+		m.Focused = child
+		if got := plainCompactionBar(m); strings.Contains(got, "compacting") || !strings.Contains(got, "jev enabled") {
+			t.Fatalf("a tab with no run must not show the in-flight badge: %q", got)
+		}
+
+		m.beginCompactionRun(child.ID())
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+			t.Fatalf("the badge must move to the new owner's tab: %q", got)
+		}
+		m.Focused = root
+		if got := plainCompactionBar(m); strings.Contains(got, "compacting") || !strings.Contains(got, "jev enabled") {
+			t.Fatalf("the previous owner must drop the badge once it no longer owns the run: %q", got)
+		}
+
+		m.endCompactionRun()
+		if m.CompactionRunning {
+			t.Error("endCompactionRun must clear the in-flight guard")
+		}
+		for _, o := range []common.Orchestrator{root, child} {
+			m.Focused = o
+			if got := plainCompactionBar(m); strings.Contains(got, "compacting") {
+				t.Errorf("a finished run must leave no badge on %q: %q", o.ID(), got)
+			}
+		}
+	})
+
+	// A run with NO recorded owner is read as the ROOT's, never as every
+	// agent's: this fallback is what the line-count and width-invariant tests
+	// (which set CompactionRunning directly and focus the root) rely on.
+	t.Run("blank owner falls back to the root tab", func(t *testing.T) {
+		m, root, child := twoTabCompactionModel(t)
+		m.CompactionRunning = true // no beginCompactionRun: compactionOwnerID stays empty
+
+		m.Focused = root
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+			t.Fatalf("an ownerless run must badge the root tab: %q", got)
+		}
+		m.Focused = child
+		if got := plainCompactionBar(m); strings.Contains(got, "compacting") {
+			t.Fatalf("an ownerless run must not badge a subagent tab: %q", got)
+		}
+	})
+
+	// The /expand affordance points at pointers in ONE transcript, so it is
+	// stored per agent and rendered only while that agent is focused.
+	t.Run("expand hint is per agent", func(t *testing.T) {
+		m, root, child := twoTabCompactionModel(t)
+		m.GetAgentState(root.ID()).ExpandHint = "3 archived runs · /expand to list them"
+
+		m.Focused = root
+		if got := plainCompactionBar(m); !strings.Contains(got, "archived") {
+			t.Fatalf("the root tab must advertise its own /expand targets: %q", got)
+		}
+		m.Focused = child
+		if got := plainCompactionBar(m); strings.Contains(got, "archived") {
+			t.Fatalf("a subagent tab must not advertise pointers from another agent's transcript: %q", got)
+		}
+
+		m.GetAgentState(child.ID()).ExpandHint = "1 archived run · /expand to list them"
+		if got := plainCompactionBar(m); !strings.Contains(got, "archived") {
+			t.Fatalf("the child's own hint must render on the child's tab: %q", got)
 		}
 	})
 

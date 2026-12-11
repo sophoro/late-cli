@@ -26,6 +26,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"late/internal/client"
+	"late/internal/common"
 	"late/internal/compaction"
 	"late/internal/pathutil"
 	"late/internal/session"
@@ -402,18 +403,24 @@ func expandMessageText(msg client.ChatMessage) string {
 	return b.String()
 }
 
-// expandTranscriptText returns everything the reader can currently see.
+// expandTranscriptTextFor returns everything the given orchestrator's history
+// currently shows. It takes the orchestrator as a parameter rather than reading
+// m.Focused because the /expand affordance is PER AGENT: a compaction notice
+// belongs to the agent whose transcript got elided, and that agent need not be
+// the tab the reader happens to be on. o == nil yields "" instead of panicking,
+// since the caller resolves the orchestrator by id and that lookup legitimately
+// misses (a finished subagent, a hint refreshed before focus exists).
 //
 // Transcript text, not a store listing, is what proves a pointer is still
 // VISIBLE: the store knows what it holds, but only the rendered history knows
 // what the user is looking at. A pointer whose record has been purged is
 // invisible to every store query and plainly visible on screen, and it is the
 // one case /expand must not answer with an empty table.
-func (m *Model) expandTranscriptText() string {
-	if m.Focused == nil {
+func expandTranscriptTextFor(o common.Orchestrator) string {
+	if o == nil {
 		return ""
 	}
-	history := m.Focused.History()
+	history := o.History()
 	if len(history) == 0 {
 		return ""
 	}
@@ -424,6 +431,15 @@ func (m *Model) expandTranscriptText() string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// expandTranscriptText is the "everything the reader can currently see"
+// convenience form of the walk above: it reads the FOCUSED agent's history,
+// which is what the /expand report opens on — the pointers on screen are the
+// ones the user can act on. For any other agent (the one a notice belongs to)
+// call expandTranscriptTextFor directly.
+func (m *Model) expandTranscriptText() string {
+	return expandTranscriptTextFor(m.Focused)
 }
 
 // expandRestore writes one archived original out as a file and returns the
