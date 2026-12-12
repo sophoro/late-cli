@@ -1045,7 +1045,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand {
+	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand || m.Mode == ViewStatus {
 		forwardToInput = false
 	}
 
@@ -1636,6 +1636,23 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Status glossary view key handling (/status). The page is a report, so
+		// it owns exactly the esc/q pair the /config report uses and swallows
+		// every other key instead of letting it type into the prompt or reach a
+		// pending tool approval (forwardToInput is already off for this mode).
+		// Dismissing restores ViewChat and drops the transcript cache, like every
+		// other full-screen view, so input works again from the next keystroke.
+		if m.Mode == ViewStatus {
+			switch msg.String() {
+			case "esc", "q":
+				m.Mode = ViewChat
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
+				return m, nil
+			}
+			return m, nil
+		}
+
 		// /expand: the archive listing is read-only, but its `enter` writes a
 		// restore file, so the mode keeps its own key set for the same reason
 		// /config does — and because a stray keystroke here would be a prompt
@@ -1834,6 +1851,25 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.AutocompleteItems = nil
 				m.AutocompleteIndex = 0
 				m.Mode = ViewConfig
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
+				return m, nil
+			}
+			// /status — the read-only footer glossary. Like /config it opens a
+			// view and reads NOTHING: the text is a static []string in
+			// status_view.go, so a keypress here cannot touch the record store,
+			// the config file or the compaction pipeline. The arm is load-
+			// bearing for a second reason: an unrecognised slash command does
+			// not error here, it falls through to submitMessage and becomes a
+			// prompt to the model, so /status without this arm would be sent to
+			// the agent as a message.
+			if cmd == "/status" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowAutocomplete = false
+				m.AutocompleteItems = nil
+				m.AutocompleteIndex = 0
+				m.Mode = ViewStatus
 				focusedState.RenderedHistory = nil
 				m.updateViewport()
 				return m, nil

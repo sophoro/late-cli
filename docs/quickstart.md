@@ -152,6 +152,7 @@ The essentials:
 | `/rewind`           | Rewind to an earlier point in the conversation       |
 | `/themes`           | Change the TUI theme                                 |
 | `/compose`          | Draft a longer instruction in your `$EDITOR`         |
+| `/status`           | Explain every segment of the footer, and how they relate |
 | `Ctrl+C`            | Quit — press twice within ~2 seconds                 |
 | `Ctrl+D`            | Quit — press twice; with a draft, deletes forward    |
 
@@ -177,6 +178,7 @@ Every finished tool call shows its outcome on the same row: `✓ +3 -1` for an e
 * A single-line info row sits under the status bar (shown by default; `/infobar` toggles it). Left to right: the focused agent's endpoint host and model (`localhost:9931 · qwen3.5-4b`), the approval mode (`approval ask`, or `approval off` when running unsupervised), todo progress (`todos 3/7`), and the subagents that are running or waiting for your approval (shown only while there are any).
 * On the right, `turn 1m42s` times the current turn: it starts when you send a message, runs while any agent is working, and freezes when they are all idle, so it keeps showing how long the last turn took until you send the next message.
 * On a narrow terminal whole segments are dropped (the host first, then turn time, todos, subagents, approval) rather than cut in half; very long hosts and model names are clipped with an ellipsis.
+* A third row sits under this one whenever it is shown: the compaction row, whose leading badge is one of `jev compacting…`, `jev ⚠ no backend`, `jev ⚠ fail-open`, `jev ⚠ error`, `jev ⚠ disarmed`, `jev shadow`, `jev enabled`, `jev off`, followed by the figures (`−Nk·M` freed, `store N` / `retained <size>`, `runs N`, `frozen N`, `tripped N`, `cand N (P%)` with `· exp N`, `handoffs N`) and the right-aligned `thr <floor> · /compaction`. `/status` explains every entry on all three rows from inside the app, including what the context bar triggers and why one firing disarms it; the deep reference is [docs/jev-compaction.md](jev-compaction.md#compaction-status-in-the-footer).
 * The toggle persists to `config.json` (`show-info-bar`).
 
 ---

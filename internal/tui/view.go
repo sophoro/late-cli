@@ -902,6 +902,14 @@ func (m *Model) updateViewport() {
 		return
 	}
 
+	if m.Mode == ViewStatus {
+		// The renderer is status_view.go's, for the same reason renderConfigView
+		// is config_view.go's: a full-screen surface belongs beside its own data,
+		// not in the file that renders the transcript.
+		m.renderStatusView()
+		return
+	}
+
 	if m.Mode == ViewCompactionEdit {
 		// The renderer is compaction_edit_view.go's, for the same reason
 		// renderConfigView is config_view.go's: a full-screen surface belongs
@@ -981,6 +989,7 @@ func (m *Model) updateViewport() {
   **/new**            Start fresh conversation session
   **/quit**           Exit Late
   **/rewind**         Time-travel back to previous prompt
+  **/status**         Explain the footer rows: what each segment means and how they relate
   **/themes**         List and switch themes
 `
 

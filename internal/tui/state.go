@@ -74,6 +74,18 @@ const (
 	// Appended last for the same reason as the two above: this iota's values
 	// are positional and existing ones must not move.
 	ViewExpand
+	// ViewStatus is the read-only /status report: what every segment of the
+	// three footer rows means and how the segments relate to each other. It is
+	// a report in the /config sense, not an editor in the /compaction sense —
+	// it reads nothing and changes nothing, so a keypress on this page cannot
+	// reach the record store, the config file or the compaction pipeline — and
+	// it owns its whole key set like the other full-screen reports do, because
+	// a keystroke that leaked out of here could submit a prompt or answer a
+	// pending tool approval while the user was reading.
+	//
+	// Appended last for the same reason as the three above: this iota's values
+	// are positional and existing ones must not move.
+	ViewStatus
 )
 
 // Fixed layout heights
@@ -116,6 +128,7 @@ var AvailableCommands = []CommandDef{
 	{Name: "/new", Description: "Start fresh conversation"},
 	{Name: "/quit", Description: "Exit the application"},
 	{Name: "/rewind", Description: "Rewind conversation history"},
+	{Name: "/status", Description: "Explain the status bar and compaction row"},
 	{Name: "/themes", Description: "List and switch themes"},
 	{Name: "/timestamps", Description: "Toggle message timestamps"},
 	{Name: "/todos", Description: "Toggle live todo progress pane"},
