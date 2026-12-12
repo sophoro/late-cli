@@ -260,3 +260,44 @@ func TestScoreTask_DerivedTaskShape(t *testing.T) {
 		t.Errorf("scoreTask = %q, want it to name the tool and the ongoing task", task)
 	}
 }
+
+// TestPipeline_ScoreToolOutputIsNeverDeclined pins the split that the
+// declined-measure feature had to introduce without moving the public door:
+// ScoreToolOutput keeps its signature AND keeps meaning "this decision
+// applies", even once relocation is armed — the decline marker belongs only to
+// MeasureToolResult's internal call. Otherwise an armed session's ordinary
+// shadow lines would start claiming to be would-have-beens.
+func TestPipeline_ScoreToolOutputIsNeverDeclined(t *testing.T) {
+	d := newDecisionsServer(t, fixedScoresHandler(boundaryScores(0.35)))
+	shadow, err := NewShadowLogAt(filepath.Join(t.TempDir(), "shadow.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPipeline(ResolvedBackend{Backend: Backend{Name: "test", URL: d.srv.URL, Model: "jev-latest"}, APIKey: "k"}, "k", shadow, PipelineOptions{})
+	applyTestGate(p, 0.35, 0.7)
+	p.EnableRelocation(NewStore(), 0.35)
+
+	if _, err := p.ScoreToolOutput(context.Background(), "Bash", relocationOutputForTest()); err != nil {
+		t.Fatalf("ScoreToolOutput() error = %v", err)
+	}
+	snap, err := shadow.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	if len(snap.Entries) == 0 {
+		t.Fatal("no shadow entries were written")
+	}
+	for _, e := range snap.Entries {
+		if e.Declined != "" {
+			t.Errorf("entry %s Declined = %q, want empty on an applying decision", e.SegmentID, e.Declined)
+		}
+	}
+}
+
+// relocationOutputForTest is the three-paragraph fixture used above, spelled
+// out here so pipeline_test.go stays independent of relocate_test.go's helper.
+func relocationOutputForTest() string {
+	return strings.Repeat("k", 100) + "KEEPER-ONE-MARK" + strings.Repeat("1", 40) +
+		"\n\n" + strings.Repeat("f", 100) + "FILLER-SECRET-MARK" + strings.Repeat("2", 40) +
+		"\n\n" + strings.Repeat("j", 100) + "KEEPER-TWO-MARK" + strings.Repeat("3", 40)
+}

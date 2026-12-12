@@ -694,3 +694,226 @@ func TestSubagentLocalDigestFallbackWhenStreamFails(t *testing.T) {
 		t.Fatalf("unexpected fallback digest:\n%s", res)
 	}
 }
+
+// --- local handoff digest: honest ids, honest provenance --------------------
+//
+// Two things are load-bearing on the mechanical digest, and both were broken
+// live in one session: every id it printed had to be a pointer the parent can
+// actually expand (it listed `id=…)"` and a literal `id=%s`, scraped out of
+// SOURCE CODE the subagent had merely read, and the parent paid expand calls for
+// pointers that never existed), and the parent must never mistake a
+// string-concatenation dump for a model's account of the run (one such handoff
+// asserted a file was fine; that file had never been compiled).
+
+const (
+	// handoffJunkPointerText is that live garbage as it appears inside a tool
+	// result: a Go format string from the pointer renderer, plus prose naming
+	// expand-id syntax with no [[elided …]] wrapper anywhere near it.
+	handoffJunkPointerText = "internal/compaction/pointer_render.go:44:  fmt.Fprintf(&b, \"- id=%s (%s)\\n\", a.id, role)\n" +
+		`reading a file is not archiving a record: id=…)", expand id= and id=%s appear in source` + "\n"
+
+	// handoffRealPointer is a pointer the expand tool can actually resolve.
+	handoffRealPointer = `see [[elided id=r:1a2b3c4d lines=12-40 tokens=310 "x"]] for the run`
+)
+
+// handoffDigestSession builds a subagent session for the digest's pure-content
+// tests and installs the process-wide elide store the harvest consults (nil =
+// "no store wired", the grammar-only case).
+func handoffDigestSession(t *testing.T, store session.ElideStore, msgs ...client.ChatMessage) *session.Session {
+	t.Helper()
+	installElideStore(t, store)
+	return session.NewSubagentSession(mustContextClient(t, "http://127.0.0.1:1", 1000), "", msgs, "sys")
+}
+
+// readableElideStore is fakeElideStore plus the read side the harvest asks for —
+// the store the expand tool could really answer from.
+type readableElideStore struct {
+	fakeElideStore
+}
+
+func (s *readableElideStore) Get(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	text, ok := s.texts[id]
+	return text, ok
+}
+
+//  1. The exact live garbage is rejected: none of it is a pointer, so none of it
+//     may be listed for the parent to expand.
+func TestLocalHandoffDigestRejectsLiveJunkPointerIDs(t *testing.T) {
+	sess := handoffDigestSession(t, nil,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "tool", ToolCallID: "c1", Content: client.TextContent(handoffJunkPointerText)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if strings.Contains(d, "- id=") {
+		t.Errorf("junk was listed as an archived record:\n%s", d)
+	}
+	// Zero archived ids, but the section still appears to carry the drop count:
+	// a silent drop would hide a bug in the harvest.
+	if !strings.Contains(d, "## Archived Records (recoverable via expand)") {
+		t.Errorf("the drop report lost its section:\n%s", d)
+	}
+	// The two DISTINCT junk tokens are `%s` and `…)"`. `expand id=` with nothing
+	// after it names no id at all, so it is not even a candidate.
+	if !strings.Contains(d, "Dropped 2 malformed pointer(s) during harvest.") {
+		t.Errorf("missing or wrong drop count:\n%s", d)
+	}
+}
+
+// 2. A well-formed pointer is listed, exactly once, as its id and nothing else.
+func TestLocalHandoffDigestListsRealPointerID(t *testing.T) {
+	sess := handoffDigestSession(t, nil,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "assistant", Content: client.TextContent(handoffRealPointer)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if !strings.Contains(d, "- id=r:1a2b3c4d\n") {
+		t.Errorf("a well-formed pointer was not listed:\n%s", d)
+	}
+	if n := strings.Count(d, "- id="); n != 1 {
+		t.Errorf("archived id lines = %d, want 1:\n%s", n, d)
+	}
+	if strings.Contains(d, "Dropped") {
+		t.Errorf("a clean harvest reported a drop count:\n%s", d)
+	}
+}
+
+// 3. Mixed input: the good id survives verbatim, the junk is dropped AND said.
+func TestLocalHandoffDigestKeepsGoodIDAndReportsDroppedJunk(t *testing.T) {
+	sess := handoffDigestSession(t, nil,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "tool", ToolCallID: "c1", Content: client.TextContent(handoffJunkPointerText)},
+		client.ChatMessage{Role: "assistant", Content: client.TextContent(handoffRealPointer)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if !strings.Contains(d, "- id=r:1a2b3c4d\n") {
+		t.Errorf("validation removed a well-formed id (it must be removal-only for junk):\n%s", d)
+	}
+	if strings.Contains(d, "- id=%s") || strings.Contains(d, "- id=…)") {
+		t.Errorf("junk survived next to the real id:\n%s", d)
+	}
+	if !strings.Contains(d, "Dropped 2 malformed pointer(s) during harvest.") {
+		t.Errorf("missing drop count:\n%s", d)
+	}
+}
+
+//  4. A well-formed id the store cannot read back is still a dead pointer: it is
+//     dropped, and counted separately from the malformed ones.
+func TestLocalHandoffDigestDropsIDsTheStoreCannotReadBack(t *testing.T) {
+	store := &readableElideStore{fakeElideStore: fakeElideStore{texts: map[string]string{}}}
+	store.Put("r:1a2b3c4d", "the archived original")
+	sess := handoffDigestSession(t, store,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "assistant", Content: client.TextContent(handoffRealPointer + " and " +
+			`[[elided id=r:deadbeef lines=1-2 tokens=9 "y"]]`)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if !strings.Contains(d, "- id=r:1a2b3c4d\n") {
+		t.Errorf("an id the store can serve was dropped:\n%s", d)
+	}
+	if strings.Contains(d, "r:deadbeef") {
+		t.Errorf("an id with no stored record was offered to the parent:\n%s", d)
+	}
+	if !strings.Contains(d, "Dropped 1 pointer(s) absent from the archive store during harvest.") {
+		t.Errorf("missing the store-miss drop count:\n%s", d)
+	}
+}
+
+// 4b. A write-only store (session.ElideStore has no Get) must NEVER veto an id:
+//
+//	"cannot check" is not "nothing stored".
+func TestLocalHandoffDigestKeepsIDsForWriteOnlyStore(t *testing.T) {
+	sess := handoffDigestSession(t, &fakeElideStore{texts: map[string]string{}},
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "assistant", Content: client.TextContent(handoffRealPointer)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if !strings.Contains(d, "- id=r:1a2b3c4d\n") {
+		t.Errorf("a store that cannot answer dropped a well-formed id:\n%s", d)
+	}
+	if strings.Contains(d, "Dropped") {
+		t.Errorf("write-only store produced a drop count:\n%s", d)
+	}
+}
+
+//  5. Provenance: the mechanical digest says so before the parent reads a claim,
+//     and the two labels use summarise.go's Authored vocabulary, not a third.
+func TestHandoffDigestProvenanceLabel(t *testing.T) {
+	sess := handoffDigestSession(t, nil,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+	)
+	d := buildLocalHandoffDigest(sess)
+	if !strings.HasPrefix(d, "Digest authored: local digest") {
+		t.Errorf("mechanical digest must OPEN with its provenance, got:\n%s", d)
+	}
+	if !strings.Contains(handoffProvenanceLine(AuthoredLocal), "local digest") {
+		t.Errorf("local label does not use AuthoredLocal: %q", handoffProvenanceLine(AuthoredLocal))
+	}
+	line := handoffProvenanceLine(AuthoredModel)
+	if !strings.Contains(line, "Digest authored: model") {
+		t.Errorf("model label does not use AuthoredModel: %q", line)
+	}
+	if strings.Contains(line, "local") {
+		t.Errorf("the two authorships must not share a spelling: %q", line)
+	}
+}
+
+// 5b. And the model path labels itself too — content only; the one-call-per-run
+//
+//	guard and the stored transcript are untouched.
+func TestStreamedHandoffLabelsModelProvenance(t *testing.T) {
+	rs, requests := captureServer(t, func(w http.ResponseWriter, rec recordedRequest) {
+		serveHandoffSummary(w)
+	})
+	installCompactor(t, nil)
+	subSess := session.NewSubagentSession(mustContextClient(t, rs.server.URL, 1000), "",
+		[]client.ChatMessage{{Role: "user", Content: client.TextContent("analyze codebase")}}, "sys")
+	ctx := context.WithValue(noRetryCtx(t), common.OrchestratorIDKey, "sub-1")
+
+	got := performSubagentHandoff(ctx, subSess, nil, 1000, inputBudgetFor(1000))
+	if !strings.HasPrefix(got, "Digest authored: model") {
+		t.Errorf("streamed handoff lost its provenance label:\n%s", got)
+	}
+	if !strings.Contains(got, "Inspected auth.go") {
+		t.Errorf("the model's own text must still be there:\n%s", got)
+	}
+	if n := len(requests()); n != 1 {
+		t.Errorf("server saw %d POSTs, want 1", n)
+	}
+}
+
+//  6. Section contract. The four headings handoffPromptText demands of a model are
+//     what the orchestrator parses, so both authors must produce the same four:
+//     pinned at the prompt's source AND on the mechanical digest, so no future
+//     edit can rename the contract on one side only.
+func TestHandoffDigestSectionContract(t *testing.T) {
+	four := []string{"## Completed Work", "## Files Modified", "## Key Findings", "## Remaining Work & Next Steps"}
+	for _, h := range four {
+		if !strings.Contains(handoffPromptText, h) {
+			t.Errorf("handoffPromptText lost the required section %q", h)
+		}
+	}
+	sess := handoffDigestSession(t, nil,
+		client.ChatMessage{Role: "user", Content: client.TextContent("task")},
+		client.ChatMessage{Role: "assistant", Content: client.TextContent("wrote the fix"),
+			ToolCalls: []client.ToolCall{{ID: "c1", Function: client.FunctionCall{
+				Name: "write_file", Arguments: `{"path":"/workspace/internal/executor/executor.go"}`}}}},
+		client.ChatMessage{Role: "tool", ToolCallID: "c1", Content: client.TextContent(handoffRealPointer)},
+	)
+	d := buildLocalHandoffDigest(sess)
+	for _, h := range four {
+		if !strings.Contains(d, h) {
+			t.Errorf("mechanical digest lost the required section %q:\n%s", h, d)
+		}
+	}
+	// The two sections only the mechanical path carries must keep their names too.
+	for _, h := range []string{"## Recent Tool Activity", "## Archived Records (recoverable via expand)"} {
+		if !strings.Contains(d, h) {
+			t.Errorf("mechanical digest lost %q:\n%s", h, d)
+		}
+	}
+	if !strings.Contains(d, "executor.go") {
+		t.Errorf("Files Modified does not list the path the harness read off the write call:\n%s", d)
+	}
+}

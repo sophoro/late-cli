@@ -467,6 +467,17 @@ func scoreTask(toolName string) string {
 // pipeline's scoring for the rest of the session — one warning is logged,
 // and CompactToolOutput stops calling the backend entirely.
 func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string) (SegmentScores, error) {
+	return p.scoreToolOutput(ctx, toolName, output, "")
+}
+
+// scoreToolOutput is ScoreToolOutput's body with one extra piece of context:
+// the decline reason stamped on every entry it logs ("" when the decisions
+// actually apply). It exists because armedness cannot proxy "we only
+// measured": once relocation is armed for subagents, a report-only agent
+// still runs through this same armed pipeline, so "the rewrite was withheld"
+// has to be carried explicitly rather than inferred from relocStore == nil.
+// See MeasureToolResult.
+func (p *Pipeline) scoreToolOutput(ctx context.Context, toolName, output string, decline string) (SegmentScores, error) {
 	var out SegmentScores
 	if p.IsStaleOnly() {
 		return out, nil
@@ -588,6 +599,7 @@ func (p *Pipeline) ScoreToolOutput(ctx context.Context, toolName, output string)
 				Kind:      DecisionKindAdmit,
 				Source:    source,
 				SegKind:   string(s.Kind),
+				Declined:  decline,
 			}
 			if prof, ok := out.Profiles[s.ID]; ok {
 				profCopy := prof

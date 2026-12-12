@@ -127,7 +127,11 @@ type Candidate struct {
 	Kept      int `json:"kept"`
 	Relocated int `json:"relocated"`
 	// RelocatedShare is Relocated/(Kept+Relocated) — Step 3.4's denominator
-	// — or 0 when nothing was replayed (never a divide-by-zero).
+	// — or 0 when nothing was replayed (never a divide-by-zero). A 0 here is
+	// AMBIGUOUS by design, because a JSON number cannot say "not measured":
+	// callers that render it must go through FormatShare, which prints
+	// n/a (0 decisions replayed at this threshold) whenever Kept+Relocated is 0,
+	// so the text surfaces never show a structural zero as 0.0%.
 	RelocatedShare float64 `json:"relocated_share"`
 	// TokensSaved and StillMissed come straight from the replay row.
 	TokensSaved int `json:"tokens_saved"`
@@ -135,6 +139,135 @@ type Candidate struct {
 	// InBand is true when RelocatedShare sits inside the band documented for
 	// the resolved backend (hosted vs local, see bandFor).
 	InBand bool `json:"in_band"`
+}
+
+// FitPopulation is the population the threshold fit ACTUALLY ran on, set
+// against everything the log adjudicated. It exists because an adjudicated
+// shadow log is mostly non-candidates: a `skipped` retrieval decision records a
+// record that fell below the retrieval floor and was never a relocation
+// prospect, yet it still carries score fields. A recommendation drawn from such
+// a log reads like a recommendation about candidates unless the report says
+// which fraction of the log the fit saw at all.
+//
+// The exclusion itself is NOT a policy of this type: SamplesFromEntries already
+// hands FitThresholds only admit decisions (shadow.go's isAdmitSample requires an
+// empty Action, and isElideDecision drops every retrieve decision from the
+// replay table and the false-negative ledger). FitPopulation MEASURES what that
+// exclusion left out so a reader can judge the sample — it changes no count.
+type FitPopulation struct {
+	// Adjudicated is every per-segment decision line read from the log: admit
+	// decisions plus the store read side's `injected`/`skipped` retrieval
+	// decisions. Outcome lines (expand/hit), tripwire overrides and history-run
+	// summaries are not adjudications of a segment and are not counted.
+	Adjudicated int `json:"adjudicated"`
+	// Fitted is how many lines FitThresholds was actually handed — the admit
+	// decisions, i.e. the same count as Assessment.Decisions, restated here
+	// because it is the denominator of every claim the fit makes.
+	Fitted int `json:"fitted"`
+	// Skipped is how many adjudicated lines are `skipped` retrieval decisions:
+	// below the retrieval floor, never injected, never a relocation candidate.
+	Skipped int `json:"skipped"`
+	// Injected is how many are `injected` retrieval decisions: the read side
+	// putting a stored record into a request. That is the retrieval axis, not the
+	// elide axis this log is replayed on.
+	Injected int `json:"injected"`
+	// Other is Adjudicated minus Fitted, Skipped and Injected: decision lines the
+	// fitter could not use for any other reason (an admit line with no segment
+	// id, a retrieval line with an unrecognised action). Computed by subtraction,
+	// so the four counts always reconcile to Adjudicated.
+	Other int `json:"other"`
+	// Share is Fitted/Adjudicated, or 0 when Adjudicated is 0. JSON carries it as
+	// a number because JSON has no n/a; PopulationLine renders a zero denominator
+	// as n/a and never as a numeric zero.
+	Share float64 `json:"share"`
+}
+
+// PopulationLine states in one line the population the fit ran on and what was
+// left out of it, so a reader can see for themselves that a threshold fitted on
+// a thin slice of the log is a thin-slice threshold. The share follows the same
+// honesty rule as every other ratio here: with nothing fitted there is no
+// percentage, only n/a and the reason.
+func (p FitPopulation) PopulationLine() string {
+	// FormatShare's n/a branch already carries its reason in parentheses, so
+	// nesting it in a second pair would print "n/a (0 admit decisions to fit on))"
+	// and make the missing measurement look like a typo. A real percentage keeps
+	// the tidy parenthetical it always had.
+	share := FormatShare(p.Share, p.Fitted, NARreasonNothingFitted)
+	if strings.HasPrefix(share, RateNotApplicable) {
+		share = " " + share
+	} else {
+		share = " (" + share + ")"
+	}
+	head := fmt.Sprintf("%d admit decisions of %d adjudicated records%s", p.Fitted, p.Adjudicated, share)
+	if p.Adjudicated == 0 {
+		return head + " — the log holds no adjudicated records, so no threshold was fitted at all"
+	}
+	return fmt.Sprintf("%s; excluded from the fit: %d below-floor `skipped` and %d `injected` retrieval decisions plus %d other non-candidate lines — none of them is a relocation prospect, so counting them would fit a threshold to the admission floor rather than to candidates",
+		head, p.Skipped, p.Injected, p.Other)
+}
+
+// FalseNegativeReading is the false-negative rate together with the two counts
+// that decide whether it measured anything at all.
+//
+// It exists because the rate alone cannot tell a measurement from the absence
+// of one: FalseNegativeRateFromEntries returns 0 both when nothing was elided
+// (zero denominator) and when segments were elided but NO expand/hit outcome
+// line exists yet — the shadow-mode case, where the numerator is 0 by
+// construction because relocating nothing means nothing could be fetched back.
+// Printing that second 0 as "0.0%" tells a reader "we tested this and it never
+// fires", which is precisely the number someone then tunes a threshold on
+// (Step 3.4).
+type FalseNegativeReading struct {
+	// Rate is FalseNegativeRateFromEntries over the same entries — literally the
+	// same call, so the printed number can never differ from the ledger's.
+	Rate float64 `json:"rate"`
+	// ElidedSegments is the denominator: distinct segment ids elided at their own
+	// recorded threshold, counted with the very elidedAtOwnThreshold predicate
+	// the rate runs on (no parallel tally that can drift from it).
+	ElidedSegments int `json:"elided_segments"`
+	// Outcomes is the ledger the numerator needs: the same Expands+Hits the
+	// assessment prints as "used outcomes". Zero of them means the numerator
+	// cannot be anything but 0, so the rate is not a measurement.
+	Outcomes int `json:"outcomes"`
+}
+
+// FalseNegativeReadingFromEntries builds the reading over entries the caller
+// already holds (the same Snapshot the replay rows come from). It reuses
+// FalseNegativeRateFromEntries for the number itself and StatsFromEntries for
+// the outcome count, so all three figures share one source of truth.
+func FalseNegativeReadingFromEntries(entries []ShadowEntry) FalseNegativeReading {
+	r := FalseNegativeReading{Rate: FalseNegativeRateFromEntries(entries)}
+	elided := make(map[string]bool)
+	for _, e := range entries {
+		if e.isElideDecision() && e.SegmentID != "" && elidedAtOwnThreshold(e) {
+			elided[e.SegmentID] = true
+		}
+	}
+	r.ElidedSegments = len(elided)
+	st := StatsFromEntries(entries)
+	r.Outcomes = st.Expands + st.Hits
+	return r
+}
+
+// RateLine renders the rate as a percentage, or as n/a plus the reason it is
+// not a measurement. Nothing here waits on a flag: the reason is part of the
+// number, because a reader who cannot see the denominator cannot use the ratio.
+func (r FalseNegativeReading) RateLine() string {
+	switch {
+	case r.ElidedSegments <= 0:
+		// No denominator at all: nothing was ever elided at its own recorded
+		// threshold, so there was no population this threshold could be wrong
+		// about — which is not the same as having been right.
+		return rateLabel + FormatShare(0, r.ElidedSegments, NARreasonNothingElided)
+	case r.Outcomes <= 0:
+		// A denominator with an impossible numerator: with no expand/hit outcome
+		// line in the log the rate cannot be non-zero, which is exactly what a
+		// shadow-mode log looks like (Step 3.4: 0.0% is not evidence of a
+		// lossless threshold), and the fix is named with it.
+		return rateLabel + RateNotApplicable + " (" + NARreasonNoOutcomeLines + ")"
+	default:
+		return fmt.Sprintf("%s%.1f%%", rateLabel, r.Rate*100)
+	}
 }
 
 // Recommendation is the threshold to write, with the reason — the thing a
@@ -162,6 +295,35 @@ type Recommendation struct {
 	OverridesDropped []string `json:"overrides_dropped,omitempty"`
 }
 
+// AgentCounts is ONE AGENT's slice of the shadow log — the same counters the
+// blended Assessment reports above, restricted to the entries that agent
+// wrote. It exists because the resolved compaction mode is per agent: the root
+// can be report-only while child agents apply real relocations through the
+// same process-wide pipeline, so decisions from the two modes are different
+// measurements and blending them answers a question nobody asked.
+type AgentCounts struct {
+	// Agent is the writer as recorded on the entry (common.MainAgentID,
+	// "sub-N"). Empty together with Unattributed set is the bucket of entries
+	// written before per-agent attribution existed.
+	Agent string `json:"agent"`
+	// Unattributed marks the bucket of lines with no agent id — a BLEND of
+	// whatever modes were in force when they were written, never one agent.
+	Unattributed bool `json:"unattributed,omitempty"`
+	// Decisions is the admit-decision count of this group (the same
+	// population Assessment.Decisions counts, per agent).
+	Decisions int `json:"decisions"`
+	// DistinctSegments is how many distinct segments those decisions cover.
+	DistinctSegments int `json:"distinct_segments"`
+	// ElidedDecisions counts decisions below their own recorded floor —
+	// "would have been" for a report-only agent, applied for an armed one.
+	ElidedDecisions int `json:"elided_decisions"`
+	// Expands and Hits are the distinct item ids carrying each outcome in
+	// this group. Outcomes are attributed to the agent that WROTE them, so a
+	// group's ledger is its own, not the whole log's.
+	Expands int `json:"expands"`
+	Hits    int `json:"hits"`
+}
+
 // Assessment is one shadow log judged against the documented rollout
 // criteria. Produced by a single log read; safe to marshal for a status
 // endpoint or a diagnostic dump.
@@ -178,6 +340,22 @@ type Assessment struct {
 	// DistinctSegments is how many DISTINCT segments those decisions cover
 	// (DistinctDecisionSegments): N decisions is not N segments.
 	DistinctSegments int `json:"distinct_segments"`
+	// Agents is the per-agent split of the same populations, one row per agent
+	// id found in the log plus the unattributed bucket, ordered with the
+	// unattributed bucket last. It is EMPTY when no entry carries an agent id —
+	// every shadow log written before per-agent attribution existed — which is
+	// precisely when the blended fields above are the whole story and this
+	// assessment reads exactly as it always did.
+	//
+	// The candidate table, the spread and the recommendation stay BLENDED across
+	// agents: they are computed over the whole log, and with more than one agent
+	// in the sample they describe no single agent's mode. AttributionLines says
+	// both of those out loud; never quote a blended figure as one agent's.
+	Agents []AgentCounts `json:"agents,omitempty"`
+	// Unattributed is how many entries carry no agent id at all — lines written
+	// before per-agent attribution existed, and therefore a blend of whatever
+	// modes were in force when they were written.
+	Unattributed int `json:"unattributed,omitempty"`
 	// Expands and Hits are the distinct item ids carrying each outcome type.
 	Expands int `json:"expands"`
 	Hits    int `json:"hits"`
@@ -207,6 +385,10 @@ type Assessment struct {
 	// is its error text (single line) when it did not.
 	FitPossible bool   `json:"fit_possible"`
 	FitReason   string `json:"fit_reason,omitempty"`
+	// Population is the sample the fit above actually ran on, beside everything
+	// the log adjudicated, so a recommendation fitted on a few percent of the log
+	// cannot be read as a judgement of the whole of it.
+	Population FitPopulation `json:"population"`
 	// Recommendation is the threshold to write, and why.
 	Recommendation Recommendation `json:"recommendation"`
 	// SuggestedMode is the next mode for the rollout ("shadow"/"enabled"), or
@@ -314,6 +496,11 @@ const (
 	// warnEnableRefused is the WHY behind staying in shadow when a scorer
 	// signature — not thin data — is what blocks enabling.
 	warnEnableRefused = "not suggesting \"enabled\": the score spread still carries a scorer signature (Step 3.3), so enabling now would relocate real content on scores that measure nothing — fix the scorer first"
+	// warnPartialAttribution is the honesty line for a partially attributed
+	// sample: %d = entries with no agent id. It fires only when a per-agent
+	// split is actually being shown, because a log with NO attribution at all has
+	// no split to call incomplete and keeps the single-mode report unchanged.
+	warnPartialAttribution = "part of this sample predates per-agent attribution: %d entries carry no agent id, so the per-agent split is INCOMPLETE and the blended decisions, spread, candidates and recommendation above are not any single agent's — with the mode resolved per agent (report-only root, applying subagents) they mix decisions from different modes and must not be quoted as one"
 )
 
 // zeroThresholdReason is the per-value justification carried inside every
@@ -398,9 +585,24 @@ func Assess(shadowPath, backendName, currentMode string, candidates []float64, m
 	samples := SamplesFromEntries(entries)
 	a.Decisions = len(samples)
 	a.DistinctSegments = DistinctDecisionSegments(entries)
+	// The fit's own population, measured beside the totals it is drawn from:
+	// Fitted is the very sample slice FitThresholds is handed below, so the
+	// disclosure can never disagree with the fit (rule 3 again — one read, one
+	// set of counts, no second tally).
+	a.Population = fitPopulation(entries, len(samples))
 	st := StatsFromEntries(entries)
 	a.Expands, a.Hits = st.Expands, st.Hits
 	a.UsedOutcomes = a.Expands + a.Hits
+
+	// --- per-agent attribution ---
+	// The mode is resolved PER AGENT, so the blended counts above are only one
+	// agent's story when the log holds one agent's decisions. Split them; and
+	// when part of the sample carries no agent id at all, say the split is
+	// incomplete rather than let a blended total read as a per-agent one.
+	a.Agents, a.Unattributed = agentSplit(entries)
+	if len(a.Agents) > 0 && a.Unattributed > 0 {
+		warns.addf(warnPartialAttribution, a.Unattributed)
+	}
 
 	// --- Step 3.3 score spread (rule 4) ---
 	a.Spread = spreadOf(samples)
@@ -554,6 +756,98 @@ func Assess(shadowPath, backendName, currentMode string, candidates []float64, m
 	return a, nil
 }
 
+// agentSplit groups the log by ShadowEntry.Agent and counts, per group, the
+// same populations the blended Assessment counts. It returns the rows (the
+// unattributed bucket last, so the readable agent ids come first) and the
+// number of entries that carry no agent id at all.
+//
+// Two cases are deliberately NOT rows: an empty log (no rows, 0 unattributed),
+// and a log in which NO entry carries an agent id — every shadow log on disk
+// today. Returning no rows for the second case is what keeps today's single-mode
+// assessment byte-for-byte available: there is no split to show, so the blended
+// counts stay the whole story and no half-truth about "the main agent" is
+// printed over a corpus that is not one agent's.
+//
+// An outcome line is attributed to the agent that WROTE it, exactly like a
+// decision, so a group's expand/hit ledger is its own. That also means a log
+// whose decisions are attributed while its outcomes are not shows those outcomes
+// under the unattributed row and nothing under the agents' — the honest shape of
+// a partially attributed sample, not a bug to smooth over.
+func agentSplit(entries []ShadowEntry) (agents []AgentCounts, unattributed int) {
+	if len(entries) == 0 {
+		return nil, 0
+	}
+	grouped := make(map[string][]ShadowEntry, 4)
+	for _, e := range entries {
+		if e.Agent == "" {
+			unattributed++
+		}
+		grouped[e.Agent] = append(grouped[e.Agent], e)
+	}
+	if len(grouped) == 1 && unattributed == len(entries) {
+		return nil, unattributed
+	}
+	keys := make([]string, 0, len(grouped))
+	for k := range grouped {
+		if k == "" {
+			continue // emitted last, after the real ids
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	build := func(key string) AgentCounts {
+		st := StatsFromEntries(grouped[key])
+		return AgentCounts{
+			Agent:            key,
+			Unattributed:     key == "",
+			Decisions:        st.Decisions,
+			DistinctSegments: DistinctDecisionSegments(grouped[key]),
+			ElidedDecisions:  st.ElidedDecisions,
+			Expands:          st.Expands,
+			Hits:             st.Hits,
+		}
+	}
+	for _, k := range keys {
+		agents = append(agents, build(k))
+	}
+	if _, ok := grouped[""]; ok {
+		agents = append(agents, build(""))
+	}
+	return agents, unattributed
+}
+
+// AttributionLine renders the per-agent split side by side for a caller that
+// prints an assessment (cmd/late, a status endpoint), and "" when there is
+// nothing to split — the all-unattributed and empty-log cases, where today's
+// single-mode output is the whole output.
+//
+// When part of the sample predates attribution the line says so itself, so a
+// reader cannot take the split as complete even if only the line is printed.
+func (a Assessment) AttributionLine() string {
+	if len(a.Agents) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(a.Agents))
+	for _, g := range a.Agents {
+		parts = append(parts, fmt.Sprintf("%s dec %d seg %d el %d exp %d hit %d",
+			g.Label(), g.Decisions, g.DistinctSegments, g.ElidedDecisions, g.Expands, g.Hits))
+	}
+	line := "per-agent: " + strings.Join(parts, " | ")
+	if a.Unattributed > 0 {
+		line += fmt.Sprintf(" — split INCOMPLETE: %d entries predate per-agent attribution", a.Unattributed)
+	}
+	return line
+}
+
+// Label names the group for a report: the agent id, or a phrase that refuses to
+// pretend the pre-attribution bucket is an agent.
+func (c AgentCounts) Label() string {
+	if c.Agent == "" {
+		return "unattributed"
+	}
+	return c.Agent
+}
+
 // logExists reports whether the shadow log file is there. A missing file is
 // (false, nil) — "nothing scored yet" is the normal state of a fresh install.
 // Assess stats before reading so a missing log never even reaches
@@ -682,6 +976,81 @@ func bandFor(backendName string) (low, high float64, label string) {
 	default:
 		return RelocatedShareLocalLow, RelocatedShareLocalHigh, "local jev-gateway"
 	}
+}
+
+// --- honest ratios ----------------------------------------------------------
+//
+// Every percentage this package's output can print goes through FormatShare.
+// A ratio whose denominator is zero has not measured anything, and a numeric
+// zero printed in its place claims the opposite: "we looked, and it never
+// happens". The docs' own trap (Step 3.4: in shadow mode `still missed` and the
+// false-negative rate are ALWAYS 0 because nothing was relocated) is the case
+// this exists for, so a zero denominator renders as n/a plus the reason, and the
+// reason names what would produce a number.
+const (
+	// RateNotApplicable is the single spelling of "no measurement here".
+	RateNotApplicable = "n/a"
+	// rateLabel is the rate line's prefix, kept here so the replay table and
+	// any other surface that prints a rate use one wording.
+	rateLabel = "false-negative rate: "
+	// NARreasonNothingElided: the false-negative denominator is empty.
+	NARreasonNothingElided = "0 elided segments at their recorded threshold"
+	// NARreasonNoOutcomeLines: the rate's numerator can only be 0 because the
+	// log holds no expand/hit outcome line — shadow mode. The reason says what
+	// to do about it, because "n/a" alone invites a second look at the wrong
+	// knob.
+	NARreasonNoOutcomeLines = "0 outcome lines; switch to enabled to collect them"
+	// NARreasonNothingReplayed: a candidate row with no decision population, so
+	// its relocated share is 0/0, not 0%.
+	NARreasonNothingReplayed = "0 decisions replayed at this threshold"
+	// NARreasonNothingFitted: no admit decision exists, so the fitted-population
+	// share has nothing in its numerator.
+	NARreasonNothingFitted = "0 admit decisions to fit on"
+)
+
+// FormatShare renders a share as a one-decimal percentage, or as
+// "n/a (reason)" when the denominator says no division ever happened. value is
+// taken as given (the caller already computed it from the same counts); the
+// denominator is what decides whether it is a measurement.
+//
+// Note what this does NOT do: it never recomputes a share, so it cannot drift
+// from the counts a row already carries, and it never rounds a genuine 0% of a
+// real population into n/a — 0 of 400 replayed decisions is a measurement.
+func FormatShare(value float64, denominator int, reason string) string {
+	if denominator <= 0 {
+		return RateNotApplicable + " (" + reason + ")"
+	}
+	return fmt.Sprintf("%.1f%%", value*100)
+}
+
+// fitPopulation counts the population the fit ran on beside everything the log
+// adjudicated. fitted MUST be the length of the very sample slice handed to
+// FitThresholds — it is passed in rather than recounted here for exactly that
+// reason: the two can never disagree.
+//
+// Only decision lines are adjudications (shadow.go's isDecision: Type
+// "decision", or the legacy empty Type). Outcomes, tripwire overrides and
+// history-run summaries are events, not judgements of a segment, so they do not
+// dilute the share either way.
+func fitPopulation(entries []ShadowEntry, fitted int) FitPopulation {
+	p := FitPopulation{Fitted: fitted}
+	for _, e := range entries {
+		if !e.isDecision() {
+			continue
+		}
+		p.Adjudicated++
+		switch {
+		case e.Kind == DecisionKindRetrieve && e.Action == RetrieveActionSkipped:
+			p.Skipped++
+		case e.Kind == DecisionKindRetrieve && e.Action == RetrieveActionInjected:
+			p.Injected++
+		}
+	}
+	p.Other = p.Adjudicated - p.Fitted - p.Skipped - p.Injected
+	if p.Adjudicated > 0 {
+		p.Share = float64(p.Fitted) / float64(p.Adjudicated)
+	}
+	return p
 }
 
 // pickByRelocatedShare implements Step 3.4's threshold choice: prefer the

@@ -16,12 +16,16 @@ func pad(s string, w int) string {
 
 // TestFormatReplayTable pins the exact rendering of the -replay-shadow
 // output: five aligned columns plus the false-negative rate line.
+//
+// This is the HEALTHY pin: the rate has a denominator (2 elided segments) and a
+// possible numerator (1 outcome line), so it is a measurement and renders as one,
+// byte for byte as it always did — "n/a" work must never touch a measured rate.
 func TestFormatReplayTable(t *testing.T) {
 	rows := []compaction.ReplayRow{
 		{Threshold: 0.35, Kept: 2, Relocated: 1, TokensSaved: 120, StillMissed: 1},
 		{Threshold: 0.10, Kept: 4, Relocated: 0, TokensSaved: 0, StillMissed: 0},
 	}
-	got := formatReplayTable(rows, 0.5)
+	got := formatReplayTable(rows, compaction.FalseNegativeReading{Rate: 0.5, ElidedSegments: 2, Outcomes: 1})
 	wantLines := []string{
 		// Column widths: max cell width per column + 2 padding; the last
 		// column is never padded.
@@ -39,16 +43,48 @@ func TestFormatReplayTable(t *testing.T) {
 
 // TestFormatReplayTableEmpty: no rows still renders the header and the rate
 // line — an empty log must not print a bare number with no context.
+//
+// THE PINNED LINE THIS REPLACES was, verbatim:
+//
+//	"false-negative rate: 0.0%"
+//
+// Justification: the test's own name and comment say an empty log must not print
+// a bare number with no context, yet that expectation pinned precisely that — a
+// structurally-zero rate for a log holding nothing, which reads as "tested and it
+// never fires". The table, the blank line and the rate line's position are
+// unchanged; only the number becomes the absence of one. The measurement pin
+// above (50.0% over a real denominator) is untouched.
 func TestFormatReplayTableEmpty(t *testing.T) {
-	got := formatReplayTable(nil, 0)
+	got := formatReplayTable(nil, compaction.FalseNegativeReading{})
 	wantLines := []string{
 		pad("threshold", 11) + pad("kept", 6) + pad("relocated", 11) + pad("tokens saved", 14) + "still missed",
 		"",
-		"false-negative rate: 0.0%",
+		"false-negative rate: n/a (0 elided segments at their recorded threshold)",
 	}
 	want := strings.Join(wantLines, "\n") + "\n"
 	if got != want {
 		t.Errorf("formatReplayTable(nil) =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestFormatReplayTableShadowModeIsNotAMeasurement is the Step 3.4 trap on the
+// shadow-log surface: a shadow run elides nothing, so no expand outcome can ever
+// exist, so the rate's numerator is 0 by construction. The segments ARE recorded
+// below their own floor, so the denominator is real — the worst possible shape
+// for a "0.0%", because it looks like a tested-and-lossless threshold.
+func TestFormatReplayTableShadowModeIsNotAMeasurement(t *testing.T) {
+	rows := []compaction.ReplayRow{{Threshold: 0.65, Kept: 900, Relocated: 100, TokensSaved: 5000}}
+	got := formatReplayTable(rows, compaction.FalseNegativeReading{Rate: 0, ElidedSegments: 100, Outcomes: 0})
+	if strings.Contains(got, "0.0%") {
+		t.Errorf("an unmeasurable rate printed a numeric zero:\n%q", got)
+	}
+	want := "false-negative rate: n/a (0 outcome lines; switch to enabled to collect them)"
+	if !strings.Contains(got, want) {
+		t.Errorf("rate line =\n%q\nwant it to contain\n%q", got, want)
+	}
+	// The table itself is untouched by the rate's honesty: same header, same row.
+	if !strings.Contains(got, pad("0.65", 11)+pad("900", 6)+pad("100", 11)+pad("5000", 14)+"0") {
+		t.Errorf("the replay row changed shape:\n%q", got)
 	}
 }
 

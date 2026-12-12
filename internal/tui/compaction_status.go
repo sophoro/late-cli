@@ -18,11 +18,17 @@ import (
 // (see CompactionStatusMsg): it is copied in wholesale as a value, so it
 // carries no locks and View() can read it without synchronising with anything.
 type CompactionFacts struct {
-	Mode      string  // appconfig.CompactionModeOff|Shadow|Enabled; "" = compaction not wired
-	Backend   string  // "stale"|"typesafe"|"openrouter"|"gateway"|"offline"; "" = none resolved
-	Degraded  bool    // auth-poison / backend down: scoring is fail-open for the session
-	Reason    string  // short degrade reason
-	Threshold float64 // score floor in force
+	Mode string // appconfig.CompactionModeOff|Shadow|Enabled; "" = compaction not wired
+	// SubagentMode is the mode the CHILD agents resolved, when it differs from
+	// what the root runs. The resolved compaction mode is PER AGENT, not one
+	// value for the process: the root can be report-only (shadow) while every
+	// subagent applies real relocations through the same shared pipeline. ""
+	// means the children follow the root, i.e. there is one mode to show.
+	SubagentMode string
+	Backend      string  // "stale"|"typesafe"|"openrouter"|"gateway"|"offline"; "" = none resolved
+	Degraded     bool    // auth-poison / backend down: scoring is fail-open for the session
+	Reason       string  // short degrade reason
+	Threshold    float64 // score floor in force
 
 	Runs           int // history runs completed since launch
 	TokensSaved    int // cumulative, applied runs only (shadow never adds)
@@ -55,12 +61,58 @@ func (f CompactionFacts) visible() bool {
 	return f.Mode != "" && f.Mode != appconfig.CompactionModeOff
 }
 
+// compactionModeWord is the badge's reading of a resolved mode. Shadow is
+// named, enabled reads "enabled" — exactly what the badge's two mode branches
+// have always printed — and off reads "off", which matters only so that an
+// off root and an enabled child are NOT compared as the same word.
+func compactionModeWord(mode string) string {
+	switch mode {
+	case appconfig.CompactionModeShadow:
+		return "shadow"
+	case appconfig.CompactionModeOff, "":
+		return "off"
+	default:
+		return "enabled"
+	}
+}
+
+// compactionModeStyle pairs a mode with the badge colour it has always worn:
+// an applying mode is green, a mode that removes nothing (shadow, off) is
+// muted.
+func compactionModeStyle(mode string, dim, good lipgloss.Style) lipgloss.Style {
+	if compactionModeWord(mode) == "enabled" {
+		return good
+	}
+	return dim
+}
+
+// subagentModeWord returns the child agents' mode word when the children
+// resolved a mode DIFFERENT from the root's, and "" when there is effectively
+// one mode to show: SubagentMode empty (the children follow the root) or
+// resolving to the same word. "" is the case every pre-existing badge string
+// belongs to, and the caller renders those byte for byte.
+func (f CompactionFacts) subagentModeWord() string {
+	if f.SubagentMode == "" || f.SubagentMode == f.Mode {
+		return ""
+	}
+	word := compactionModeWord(f.SubagentMode)
+	if word == compactionModeWord(f.Mode) {
+		return ""
+	}
+	return word
+}
+
 // compactionAgentView is the slice of JEV state that belongs to ONE agent and
 // therefore follows the tab: what is running, what is disarmed, and what its
-// own transcript still points at. Everything else the bar renders — mode,
-// backend health, threshold, savings, store, runs, frozen prefix, tripwires,
-// the auto/handoff percentages — is session-wide by design: one pipeline, one
-// resolved mode, one record store, one config file.
+// own transcript still points at.
+//
+// The resolved compaction MODE also belongs to one agent — it is resolved per
+// agent, and the root's and a child's can differ (report-only root, applying
+// children) — which is why CompactionFacts carries SubagentMode and the badge
+// prints both. What stays session-wide by design is what really is shared:
+// one pipeline instance, one record store, one config file, so backend health,
+// threshold, savings, store, runs, frozen prefix, tripwires and the auto/handoff
+// percentages must read identically on every tab.
 type compactionAgentView struct {
 	Running    bool   // a compaction pass is in flight for THIS agent
 	Disarmed   bool   // ITS jev-autocompact trigger fired and has not re-armed
@@ -112,18 +164,25 @@ func (m *Model) compactionViewFor(id string) compactionAgentView {
 // and the disarm badge, plus the /expand affordance, are read PER AGENT — the
 // focused one, through compactionViewFor — because a pass runs for one agent, a
 // trigger disarms for one agent, and the pointers /expand hands back live in one
-// agent's transcript. Mode, backend health, the threshold and every counter
-// segment stay session-wide: they describe the pipeline and the record store,
+// agent's transcript. Backend health, the threshold and every counter segment
+// stay session-wide: they describe the shared pipeline and the one record store,
 // not a conversation, so they must read identically on every tab.
+//
+// The mode badge is the exception that proves the rule: the resolved mode is PER
+// AGENT, not one value for the process, so m.Compaction carries the root's Mode
+// AND (when they differ) SubagentMode, and the badge names both rather than
+// picking one. It is still read from m.Compaction, never from an AppState — the
+// per-agent mode is resolved once at startup, not per tab.
 //
 // The per-agent lookup must stay READ-ONLY. View must not call GetAgentState (it
 // inserts map entries) nor scan history or the store; the hint it renders is a
 // field the Update goroutine refreshed.
 //
-// Concretely: per-agent is ONLY the badge pair (in-flight run + disarm) and the
-// /expand affordance; mode, backend health, threshold, savings, store, runs,
-// frozen prefix, tripwires and the auto/handoff percentages read m.Compaction
-// and m's own settings, never an AppState.
+// Concretely: per-agent is ONLY the badge pair (in-flight run + disarm), the
+// /expand affordance, and the per-agent mode pair (Mode/SubagentMode); backend
+// health, threshold, savings, store, runs, frozen prefix, tripwires and the
+// auto/handoff percentages read m.Compaction and m's own settings, never an
+// AppState.
 func (m *Model) compactionBarView() string {
 	if !m.ShowInfoBar || m.ShowFilePicker {
 		return ""
@@ -153,6 +212,25 @@ func (m *Model) compactionBarView() string {
 		focusedID = m.Focused.ID()
 	}
 	agent := m.compactionViewFor(focusedID)
+
+	// The mode badge is per agent. When the children resolved a DIFFERENT mode
+	// from the root, both are named — `jev shadow (main) · enabled (subagents)`
+	// — because printing one mode for the whole process would misreport at
+	// least one agent, and the difference (report-only root, applying children)
+	// is exactly what a user needs to see before trusting a token-savings
+	// figure. With one mode there is no suffix and no "(main)": the badge is the
+	// historical string, byte for byte.
+	subWord := f.subagentModeWord()
+	subBadge := ""
+	if subWord != "" {
+		subBadge = dim.Render(" · ") + compactionModeStyle(f.SubagentMode, dim, good).Render(subWord+" (subagents)")
+	}
+	modeBadge := func(word string, style lipgloss.Style) string {
+		if subBadge == "" {
+			return style.Render("jev " + word)
+		}
+		return style.Render("jev "+word+" (main)") + subBadge
+	}
 	type barSeg struct {
 		seg  infoBarSegment
 		keep int
@@ -161,7 +239,7 @@ func (m *Model) compactionBarView() string {
 	var rightText string
 
 	if !f.visible() {
-		candidates = append(candidates, barSeg{newInfoBarSegment(dim.Render("jev off")), 0})
+		candidates = append(candidates, barSeg{newInfoBarSegment(modeBadge("off", dim)), 0})
 		candidates = append(candidates, barSeg{newInfoBarSegment(dim.Render(fmt.Sprintf("handoff %d%%", hp))), 3})
 		if f.Handoffs > 0 {
 			candidates = append(candidates, barSeg{newInfoBarSegment(warn.Render(fmt.Sprintf("handoffs %d", f.Handoffs))), 5})
@@ -180,10 +258,12 @@ func (m *Model) compactionBarView() string {
 			badge = warn.Render("jev ⚠ error")
 		case m.JevAutocompact && agent.Disarmed:
 			badge = warn.Render("jev ⚠ disarmed")
-		case f.Mode == appconfig.CompactionModeShadow:
-			badge = dim.Render("jev shadow")
 		default:
-			badge = good.Render("jev enabled")
+			// One branch for both modes: compactionModeWord/Style reproduce the
+			// two historical renderings exactly ("jev shadow" muted, "jev enabled"
+			// green) and add "(main) · <subagent mode> (subagents)" only when the
+			// children resolved a different mode.
+			badge = modeBadge(compactionModeWord(f.Mode), compactionModeStyle(f.Mode, dim, good))
 		}
 		candidates = append(candidates, barSeg{newInfoBarSegment(badge), 0})
 

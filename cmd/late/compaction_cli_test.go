@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"late/internal/common"
 	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
@@ -1164,6 +1165,270 @@ func TestRenderAssessReportNoShadowLog(t *testing.T) {
 	}
 	if strings.Contains(out, "\t") {
 		t.Errorf("report contains a literal tab:\n%q", out)
+	}
+}
+
+// --- honest ratios: no percentage without a denominator ---------------------
+//
+// assessHealthyReportGolden is the COMPLETE human report for
+// assessFullReportFixture(), every byte of it including the tabwriter's padding,
+// captured from a healthy assessment: 128 measured samples, five candidate rows
+// that each replayed decisions, an outcome ledger that filled. It is the pin that
+// the n/a work cannot perturb a report whose numbers are real — the fix adds a
+// branch for a zero denominator, so a healthy report must come out of it
+// unchanged, down to the last space.
+var assessHealthyReportGolden = []string{
+	"WHAT WAS READ",
+	"shadow log: /home/u/.config/late/compaction-shadow.jsonl",
+	"",
+	"POPULATION",
+	"admit decisions (scored samples)          128",
+	"distinct segments behind those decisions  41",
+	"expand outcomes (distinct item ids)       5",
+	"hit outcomes (distinct item ids)          3",
+	"used outcomes (expands + hits)            8",
+	"malformed lines (would not decode)        1",
+	"",
+	"SCORER HEALTH",
+	"score spread: 128 samples, min 0.02, max 0.91, mean 0.44",
+	"flat-half   the scorer returned ~0.5 for everything: the gateway is answering with a constant (--mode static), so the candidate table measures nothing and no threshold read from it is a measurement — fix the wiring first",
+	"clamped     clear: no score is pinned to the 0.05/0.95 no-logprobs clamp, so the scores came from real logprobs",
+	"degenerate  max-min is under 0.01 across the samples: the scorer returns one number, so no threshold can separate essential from noise and the candidate table cannot be used to pick one (Step 3.3)",
+	"",
+	"CANDIDATES",
+	"threshold  kept  relocated  share saved  still missed  in band",
+	"0.10       40    88         68.8%        0             no",
+	"0.20       60    68         53.1%        0             no",
+	"0.35       90    38         29.7%        1             yes",
+	"0.50       100   28         21.9%        1             yes",
+	"0.65       120   8          6.2%         0             no",
+	"share saved = relocated / (kept + relocated); in band = that share sits inside the band documented for the resolved backend.",
+	"still missed counts segments a threshold would have removed that an expand later asked back; the false-negative RATE is not carried by an assessment — late -replay-shadow prints it.",
+	"",
+	"VERDICTS",
+	"sufficiency      blocked",
+	"calibratability  thin",
+	"fit              not possible: not enough used samples: 8 used, 10 needed (Step 4.4)",
+	"",
+	"RECOMMENDATION",
+	"threshold            0.3",
+	"source               relocated-share",
+	"rationale            0.3 is the highest candidate whose relocated share stays inside the 20-35% band documented for a local jev-gateway row (Step 3.4)",
+	"override bash        0.3",
+	"override tools:read  0.55",
+	"dropped              tool:bash=0 (a fitted 0 means \"never elide\"; config reads 0 as unset and rejects it in compaction-thresholds)",
+	"",
+	"NEXT MODE",
+	"shadow",
+	"a suggestion only — an assessment never writes; -compaction-setup-apply is what commits a mode.",
+	"",
+	"WARNINGS",
+	"score spread is flat at 0.5 — the gateway is running --mode static, which answers with a constant: this is a wiring check only and says nothing about relevance (Step 3.3)",
+	"in shadow mode `still missed` and `false-negative rate` are always 0 because NOTHING was relocated — 0.0% is not evidence that a high threshold like 0.65 is lossless (Step 3.4)",
+	"",
+}
+
+// assessReportText renders a report or fails the test.
+func assessReportText(t *testing.T, a compaction.Assessment) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := renderAssessReport(&buf, a); err != nil {
+		t.Fatalf("renderAssessReport() error = %v", err)
+	}
+	return buf.String()
+}
+
+// numericPercents lists every "N%" reading in s — each one a number a reader can
+// take for a measurement. compaction.FormatShare's not-measured branch carries no
+// '%' sign at all, so a ratio surface that admitted it measured nothing yields
+// nothing here.
+func numericPercents(s string) []string {
+	var out []string
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		j := i - 1
+		for j >= 0 && (s[j] >= '0' && s[j] <= '9' || s[j] == '.') {
+			j--
+		}
+		if j+1 < i {
+			out = append(out, s[j+1:i+1])
+		}
+	}
+	return out
+}
+
+// TestRenderAssessReportHealthyBytesUnchanged is the byte-identical rule: the
+// n/a work is a branch on a zero denominator, so a healthy log must come out of
+// it unchanged. The second half states the same claim in the shape that survives
+// an intentional layout change: nothing in a measured report is n/a.
+func TestRenderAssessReportHealthyBytesUnchanged(t *testing.T) {
+	got := assessReportText(t, assessFullReportFixture())
+	if want := strings.Join(assessHealthyReportGolden, "\n"); got != want {
+		t.Errorf("the healthy report changed byte-for-byte:\n got %q\nwant %q", got, want)
+	}
+	if strings.Contains(got, compaction.RateNotApplicable) {
+		t.Errorf("a healthy report printed %q — the not-measured path fired on measured data:\n%s",
+			compaction.RateNotApplicable, got)
+	}
+}
+
+// TestRenderAssessReportFittedPopulationIsAdditiveOnly: the fitted-population
+// disclosure is the ONE thing a healthy report gains, and it gains it as exactly
+// one line beside the recommendation — every other byte stays where it was.
+func TestRenderAssessReportFittedPopulationIsAdditiveOnly(t *testing.T) {
+	a := assessFullReportFixture()
+	a.Population = compaction.FitPopulation{
+		Adjudicated: 110646, Fitted: 3906, Skipped: 80000, Injected: 1000, Other: 25740,
+		Share: 3906.0 / 110646.0,
+	}
+	got := assessReportText(t, a)
+
+	var fitted, kept []string
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "fitted on") {
+			fitted = append(fitted, line)
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if len(fitted) != 1 {
+		t.Fatalf("the report must state its fitted population on exactly one line, got %d:\n%s", len(fitted), got)
+	}
+	if rest := strings.Join(kept, "\n"); rest != strings.Join(assessHealthyReportGolden, "\n") {
+		t.Errorf("the fitted-population line is not additive — every other byte must be untouched:\n got %q\nwant %q", rest, assessHealthyReportGolden)
+	}
+	for _, want := range []string{
+		"3906 admit decisions of 110646 adjudicated records (3.5%)",
+		"80000 below-floor `skipped`",
+		"fit a threshold to the admission floor",
+	} {
+		if !strings.Contains(fitted[0], want) {
+			t.Errorf("the fitted-population line must say %q, got:\n%s", want, fitted[0])
+		}
+	}
+}
+
+// writeAssessRatioLog writes entries as the shadow log JSONL and returns the path.
+func writeAssessRatioLog(t *testing.T, entries ...compaction.ShadowEntry) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "compaction-shadow.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	enc := json.NewEncoder(f)
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			f.Close()
+			t.Fatalf("encode shadow entry: %v", err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+	return path
+}
+
+// assessSkippedLine is one below-floor `skipped` retrieval decision: a scored
+// record the read side never injected, so it is adjudicated but never a
+// relocation prospect.
+func assessSkippedLine(i int) compaction.ShadowEntry {
+	return compaction.ShadowEntry{
+		SegmentID: fmt.Sprintf("r:s%02d", i), Source: "tool:bash",
+		Score: 0.05, Tokens: 900, Type: compaction.EntryTypeDecision,
+		Kind: compaction.DecisionKindRetrieve, Action: compaction.RetrieveActionSkipped,
+	}
+}
+
+// TestAssessReportAllSkippedLogYieldsNAAndRecommendsNothing is both defects on
+// the corpus they were found on, end to end: a log of nothing but `skipped`
+// retrieval decisions. Nothing in it was ever relocatable, so every ratio is
+// 0/0, the fit has no population, and no threshold may be recommended from it.
+func TestAssessReportAllSkippedLogYieldsNAAndRecommendsNothing(t *testing.T) {
+	const skippedRecords = 60
+	entries := make([]compaction.ShadowEntry, 0, skippedRecords)
+	for i := 0; i < skippedRecords; i++ {
+		entries = append(entries, assessSkippedLine(i))
+	}
+	path := writeAssessRatioLog(t, entries...)
+
+	a, err := compaction.Assess(path, "gateway", "shadow", []float64{0.10, 0.35, 0.65}, -1, 0)
+	if err != nil {
+		t.Fatalf("Assess() error = %v", err)
+	}
+	if a.Sufficiency != compaction.VerdictEmpty || a.Decisions != 0 || a.FitPossible {
+		t.Errorf("an all-skipped log must be empty for the fitter, got sufficiency %q decisions %d fit %v",
+			a.Sufficiency, a.Decisions, a.FitPossible)
+	}
+	// The population is stated, and `skipped` is outside the fit: adjudicated,
+	// counted, and excluded.
+	if a.Population.Adjudicated != skippedRecords || a.Population.Fitted != 0 || a.Population.Skipped != skippedRecords {
+		t.Errorf("population = %+v, want %d adjudicated, 0 fitted, %d skipped excluded",
+			a.Population, skippedRecords, skippedRecords)
+	}
+	// "Recommends nothing" in the operative sense: the documented nothing-to-judge
+	// tier, whose rationale says no candidate had a single scored decision, with
+	// no per-group overrides, and a sufficiency verdict the plan refuses to write
+	// (planNothingScoredRefusal).
+	if a.Recommendation.Source != "reference-default" || a.Recommendation.Overrides != nil {
+		t.Errorf("nothing may be recommended from an all-skipped log, got %+v", a.Recommendation)
+	}
+
+	out := assessReportText(t, a)
+
+	// (1) every candidate row: n/a in share saved AND in band, no number.
+	rows := 0
+	for _, line := range strings.Split(assessSection(t, out, "CANDIDATES"), "\n") {
+		if !strings.HasPrefix(line, "0.") {
+			continue
+		}
+		rows++
+		if !strings.Contains(line, compaction.NARreasonNothingReplayed) {
+			t.Errorf("candidate row %q must print %q", line, compaction.NARreasonNothingReplayed)
+		}
+		if n := strings.Count(line, compaction.RateNotApplicable); n != 2 {
+			t.Errorf("candidate row %q must be n/a in share saved and in band, found %d", line, n)
+		}
+		if got := numericPercents(line); len(got) != 0 {
+			t.Errorf("candidate row %q prints a numeric percentage %v for a 0/0 share", line, got)
+		}
+	}
+	if rows != 3 {
+		t.Fatalf("expected the 3 replayed thresholds as rows, found %d in:\n%s", rows, out)
+	}
+
+	// (2) the score spread over zero samples, and (3) the fitted population: both
+	// n/a rather than the zeros their accumulators start at.
+	if health := assessSection(t, out, "SCORER HEALTH"); !strings.Contains(health, "mean "+compaction.RateNotApplicable) || strings.Contains(health, "mean 0.00") {
+		t.Errorf("the spread mean over 0 samples must be n/a, got:\n%s", health)
+	}
+	popLine := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "fitted on") {
+			popLine = line
+		}
+	}
+	if popLine == "" || !strings.Contains(popLine, compaction.NARreasonNothingFitted) {
+		t.Errorf("the fitted population must report n/a (0 admit decisions to fit on), got %q", popLine)
+	}
+	if got := numericPercents(popLine); len(got) != 0 {
+		t.Errorf("the fitted-population line prints %v for a fit with no population:\n%s", got, popLine)
+	}
+
+	// (4) Across the whole report, the only numeric percentage left is the one the
+	// shadow-mode warning QUOTES to explain why it is not evidence — no ratio line
+	// prints a number anywhere.
+	before, warnBody, found := strings.Cut(out, "\nWARNINGS\n")
+	if !found {
+		t.Fatalf("the report must have a WARNINGS section:\n%s", out)
+	}
+	if got := numericPercents(before); len(got) != 0 {
+		t.Errorf("a ratio printed %v where nothing was measured:\n%s", got, out)
+	}
+	if !strings.Contains(warnBody, "0.0% is not evidence") {
+		t.Errorf("WARNINGS must still quote the shadow-mode 0.0%% trap it explains, got:\n%s", warnBody)
 	}
 }
 
@@ -4246,6 +4511,266 @@ func TestCompactionSetupDispatchOrderInMain(t *testing.T) {
 			if isCompactionSetupFlagName(name) != slices.Contains(compactionSetupFlagNames, name) {
 				t.Errorf("flag -%s is registered in main.go but the setup/knob classification disagrees: isCompactionSetupFlagName says %t, compactionSetupFlagNames says %t",
 					name, isCompactionSetupFlagName(name), slices.Contains(compactionSetupFlagNames, name))
+			}
+		}
+	}
+}
+
+// TestCompactionApplyPolicyFor pins the per-agent "may this agent's oversized
+// tool results be rewritten?" answer for every (root, child) mode pair a
+// config.json can express. It is the pure-helper seam for
+// executor.SetCompactionApplyPolicy: main() builds the policy once from the
+// resolved modes, so the whole split-mode behaviour is checkable without a
+// pipeline, a backend or a session.
+func TestCompactionApplyPolicyFor(t *testing.T) {
+	const sub = "sub-1"
+	for _, tc := range []struct {
+		name      string
+		rootMode  string
+		childMode string
+		wantRoot  bool
+		wantSub   bool
+	}{
+		// NO-REGRESSION PIN: a config that names no child knob resolves
+		// subagent-compaction-mode to the root's own mode, so root == child has
+		// to behave exactly as it did before the knob existed — one shared
+		// answer, and for shadow (the default) that answer is "deny" for the
+		// main agent AND for every child.
+		{
+			name:      "shadow/shadow denies both (a config naming no child knob)",
+			rootMode:  appconfig.CompactionModeShadow,
+			childMode: appconfig.CompactionModeShadow,
+			wantRoot:  false,
+			wantSub:   false,
+		},
+		{
+			name:      "enabled/enabled allows both",
+			rootMode:  appconfig.CompactionModeEnabled,
+			childMode: appconfig.CompactionModeEnabled,
+			wantRoot:  true,
+			wantSub:   true,
+		},
+		{
+			name:      "off/off denies both",
+			rootMode:  appconfig.CompactionModeOff,
+			childMode: appconfig.CompactionModeOff,
+			wantRoot:  false,
+			wantSub:   false,
+		},
+		{
+			name:      "shadow root with enabled children",
+			rootMode:  appconfig.CompactionModeShadow,
+			childMode: appconfig.CompactionModeEnabled,
+			wantRoot:  false,
+			wantSub:   true,
+		},
+		{
+			name:      "enabled root with shadow children",
+			rootMode:  appconfig.CompactionModeEnabled,
+			childMode: appconfig.CompactionModeShadow,
+			wantRoot:  true,
+			wantSub:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := compactionApplyPolicyFor(tc.rootMode, tc.childMode)
+			if policy == nil {
+				t.Fatalf("compactionApplyPolicyFor(%q, %q) returned a nil policy", tc.rootMode, tc.childMode)
+			}
+			if got := policy(common.MainAgentID); got != tc.wantRoot {
+				t.Errorf("compactionApplyPolicyFor(%q, %q)(%q) = %t, want %t",
+					tc.rootMode, tc.childMode, common.MainAgentID, got, tc.wantRoot)
+			}
+			if got := policy(sub); got != tc.wantSub {
+				t.Errorf("compactionApplyPolicyFor(%q, %q)(%q) = %t, want %t",
+					tc.rootMode, tc.childMode, sub, got, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestCompactionTier pins the compaction degrade ladder over its FULL truth
+// table: {lossy, off, invalid-falls-back-to-lossy} x {enabled, shadow, off} x
+// {scorer resolved, scorer unreachable}. Two properties are checked in all 18
+// cells: the tier is exactly what the ladder promises, and no cell emits a
+// notice unless it is the rules-only one. Inside that, every `off` cell must
+// reproduce today's tier with an EMPTY notice — the no-regression pin, because
+// compaction-degrade "off" means "behave exactly as before this key existed".
+func TestCompactionTier(t *testing.T) {
+	invalidDegrade, _ := appconfig.ResolveCompactionDegrade(&appconfig.Config{CompactionDegrade: "aggressive"})
+	if invalidDegrade != appconfig.CompactionDegradeLossy {
+		t.Fatalf("an invalid compaction-degrade must resolve to %q, got %q",
+			appconfig.CompactionDegradeLossy, invalidDegrade)
+	}
+
+	const backendFailure = "no System One backend: dial tcp 127.0.0.1:9931: connect: connection refused"
+
+	cases := []struct {
+		name    string
+		degrade string
+		// isLossy is true when the resolved value keeps freeing space on the
+		// built-in rules scorer, which is the only route to rules-only.
+		isLossy bool
+	}{
+		{"lossy", appconfig.CompactionDegradeLossy, true},
+		{"off", appconfig.CompactionDegradeOff, false},
+		{"invalid-resolves-to-lossy", invalidDegrade, true},
+	}
+	modes := []string{
+		appconfig.CompactionModeEnabled,
+		appconfig.CompactionModeShadow,
+		appconfig.CompactionModeOff,
+	}
+
+	for _, tc := range cases {
+		for _, mode := range modes {
+			for _, scoringOK := range []bool{true, false} {
+				name := tc.name + "/" + mode + "/scoringOK=" + strconv.FormatBool(scoringOK)
+				t.Run(name, func(t *testing.T) {
+					// The ladder spelled out, independently of the function:
+					// off and shadow have nothing to degrade; a resolved
+					// scorer is the full pipeline; without one, the config
+					// key decides between the rules scorer and report-only.
+					want := compactionTierFull
+					switch {
+					case mode == appconfig.CompactionModeOff:
+						want = compactionTierDisabled
+					case mode == appconfig.CompactionModeShadow:
+						want = compactionTierReportOnly
+					case !scoringOK && !tc.isLossy:
+						want = compactionTierReportOnly
+					case !scoringOK:
+						want = compactionTierRulesOnly
+					}
+
+					tier, notice := compactionTier(tc.degrade, mode, scoringOK, backendFailure)
+					if tier != want {
+						t.Fatalf("compactionTier(%q, %q, %v) tier = %q, want %q",
+							tc.degrade, mode, scoringOK, tier, want)
+					}
+
+					// rules-only is produced by exactly one combination:
+					// (lossy, enabled, scorer unreachable).
+					isRulesOnly := tier == compactionTierRulesOnly
+					wantRulesOnly := tc.isLossy && mode == appconfig.CompactionModeEnabled && !scoringOK
+					if isRulesOnly != wantRulesOnly {
+						t.Fatalf("rules-only = %v, want %v (degrade %q, mode %q, scoringOK %v)",
+							isRulesOnly, wantRulesOnly, tc.degrade, mode, scoringOK)
+					}
+
+					if !isRulesOnly {
+						// Includes every degrade:"off" cell: no new words on
+						// the pre-ladder path.
+						if notice != "" {
+							t.Fatalf("notice = %q, want empty for tier %q", notice, tier)
+						}
+						return
+					}
+					if !strings.HasPrefix(notice, "Warning: ") {
+						t.Fatalf("notice must use the startup Warning style, got %q", notice)
+					}
+					for _, substring := range []string{
+						backendFailure,          // the actual error
+						"built-in rules scorer", // what is running instead
+						"compaction may free",   // the cost it carries
+						"compaction-degrade",    // the key that opts out
+						"compaction-backend",    // how to fix the backend
+					} {
+						if !strings.Contains(notice, substring) {
+							t.Fatalf("notice must mention %q, got:\n%s", substring, notice)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestCompactionTierKeepsRelocationArmed pins the crux the ladder exists for:
+// the tier is a SEPARATE answer from compaction-mode, so the rules-only rung
+// never downgrades the mode. Arming reads the mode
+// (compactionRelocationArmed), so a "shadow" downgrade would not just cost
+// relocation — it would skip registering the record store and the expand and
+// recall tools, losing retrieval together with it.
+func TestCompactionTierKeepsRelocationArmed(t *testing.T) {
+	mode := appconfig.CompactionModeEnabled
+	tier, _ := compactionTier(appconfig.CompactionDegradeLossy, mode, false, "backend down")
+	if tier != compactionTierRulesOnly {
+		t.Fatalf("tier = %q, want %q", tier, compactionTierRulesOnly)
+	}
+	// The wiring keeps the mode as configured, so the one pipeline stays armed
+	// for both agents and the retrieval tools get registered.
+	if !compactionRelocationArmed(mode, mode) {
+		t.Fatal("rules-only must leave the mode armed: the store and expand/recall hang off it")
+	}
+
+	// degrade "off" answers report-only, which is the run that today downgrades
+	// the mode — and that downgrade is precisely what disarms everything. That
+	// is the behaviour the key preserves, so pin it too.
+	offTier, offNotice := compactionTier(appconfig.CompactionDegradeOff, mode, false, "backend down")
+	if offTier != compactionTierReportOnly || offNotice != "" {
+		t.Fatalf("degrade off must reproduce today's report-only with no notice, got %q %q", offTier, offNotice)
+	}
+	if compactionRelocationArmed(appconfig.CompactionModeShadow, appconfig.CompactionModeShadow) {
+		t.Fatal("the downgraded mode must stay disarmed — that is what degrade \"off\" keeps")
+	}
+}
+
+// TestCompactionRelocationArmed pins when the ONE pipeline's relocation state
+// is armed. There is one pipeline and therefore one armed state, so it is
+// armed whenever EITHER agent may apply — disarming on the root alone would
+// silently cost children the store, the expand tool and the recall tool they
+// asked for.
+func TestCompactionRelocationArmed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rootMode  string
+		childMode string
+		want      bool
+	}{
+		{"shadow root, enabled children arms for the children", appconfig.CompactionModeShadow, appconfig.CompactionModeEnabled, true},
+		{"enabled root, shadow children arms for the root", appconfig.CompactionModeEnabled, appconfig.CompactionModeShadow, true},
+		{"enabled both arms", appconfig.CompactionModeEnabled, appconfig.CompactionModeEnabled, true},
+		{"shadow both arms nothing", appconfig.CompactionModeShadow, appconfig.CompactionModeShadow, false},
+		{"off both arms nothing", appconfig.CompactionModeOff, appconfig.CompactionModeOff, false},
+		{"off root, shadow children arm nothing", appconfig.CompactionModeOff, appconfig.CompactionModeShadow, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactionRelocationArmed(tc.rootMode, tc.childMode); got != tc.want {
+				t.Errorf("compactionRelocationArmed(%q, %q) = %t, want %t", tc.rootMode, tc.childMode, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCompactionApplyPolicyRootInvariant is the INVARIANT that keeps the split
+// modes from breaking the context-exhaustion path: for EVERY (root, child)
+// pair, the policy's answer for the main agent depends on the ROOT mode alone,
+// and is exactly the value model.CompactionApplies is assigned from in main().
+//
+// Why it matters: CompactionApplies' only behavioural consumer is the TUI's
+// one-shot 413 payload recovery, and that recovery compacts the ROOT agent's
+// history. If a CHILD mode ever drove model.CompactionApplies, the gate could
+// fire a history-compaction pass on the root that the apply policy refuses —
+// an enabled-child/shadow-root run would start rewriting a history that was
+// configured report-only.
+func TestCompactionApplyPolicyRootInvariant(t *testing.T) {
+	modes := []string{
+		appconfig.CompactionModeOff,
+		appconfig.CompactionModeShadow,
+		appconfig.CompactionModeEnabled,
+	}
+	for _, rootMode := range modes {
+		for _, childMode := range modes {
+			policy := compactionApplyPolicyFor(rootMode, childMode)
+			if policy == nil {
+				t.Fatalf("compactionApplyPolicyFor(%q, %q) returned a nil policy", rootMode, childMode)
+			}
+			got := policy(common.MainAgentID)
+			want := rootMode == appconfig.CompactionModeEnabled
+			if got != want {
+				t.Errorf("INVARIANT VIOLATED: compactionApplyPolicyFor(%q, %q)(%q) = %t, want %t (the root's answer is rootMode == %q and must never depend on the child mode). model.CompactionApplies is set to policy(common.MainAgentID), and its only behavioural consumer is the one-shot 413 recovery that compacts the ROOT agent's history — so if the child mode ever drove model.CompactionApplies, that gate could fire a compaction pass the apply policy refuses.",
+					rootMode, childMode, common.MainAgentID, got, want, appconfig.CompactionModeEnabled)
 			}
 		}
 	}

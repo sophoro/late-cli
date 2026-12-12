@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -1177,4 +1179,328 @@ func TestNewSubagentOrchestrator_ChildFocusRendersRelevanceTier(t *testing.T) {
 			t.Errorf("two identical child renders differ, busting the prompt-cache contract:\n--- first ---\n%s\n--- second ---\n%s", first, second)
 		}
 	})
+}
+
+// --- Per-child retrieval tools (SubagentOptions) ---
+
+// stubExpandStore is a minimal tool.ExpandStore for registry-wiring tests. The
+// `name` field exists so a failure can say WHICH handle answered: the whole
+// point of the no-duplicate pin is telling the parent's store from the one the
+// spawn brought, and a test that cannot tell them apart cannot fail usefully.
+type stubExpandStore struct {
+	name string
+	text string
+}
+
+func (s *stubExpandStore) Get(string) (string, bool) {
+	if s.text == "" {
+		return "", false
+	}
+	return s.text, true
+}
+
+// stubExpandNotes is a minimal tool.ExpandNotes.
+type stubExpandNotes struct{ note string }
+
+func (s *stubExpandNotes) SupersedeNote(string) string { return s.note }
+
+// stubRecallBackend is a minimal tool.RecallBackend that answers with its own
+// name, for the same reason as stubExpandStore.name.
+type stubRecallBackend struct{ name string }
+
+func (s *stubRecallBackend) RecallForAgent(_ context.Context, _, _, _, _, _ string) (string, error) {
+	return s.name, nil
+}
+
+// retrievalParent builds a parent whose registry holds NOTHING but a plain read
+// tool: no expand, no recall. That absence is the point of every test below —
+// once root is report-only it registers neither tool, so a child that has to be
+// able to expand its own elisions cannot get the tools from inheritance at all.
+// The sessions dir is redirected because every spawn reserves the parent's next
+// child ID through the .meta.json sidecar.
+func retrievalParent(t *testing.T) (common.Orchestrator, *client.Client) {
+	t.Helper()
+	tmp := t.TempDir()
+	setSessionDirForTest(t, tmp)
+
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+	mockSession.Registry.Register(tool.NewReadFileTool())
+	return orchestrator.NewBaseOrchestrator(common.MainAgentID, mockSession, nil, 10), c
+}
+
+// registryNames returns a registry's tool names sorted, so a test can compare
+// two children's registries as SETS. The registry stores tools in a map, so a
+// "duplicate" is not two entries — it is a silent REPLACEMENT (Register is a
+// bare map assignment), which only a wiring/identity check can catch.
+func registryNames(t *testing.T, reg *tool.Registry) []string {
+	t.Helper()
+	names := make([]string, 0, len(reg.All()))
+	for _, tl := range reg.All() {
+		names = append(names, tl.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+// TestNewSubagentOrchestratorWith_RegistersRetrievalTheParentLacks is the reason
+// SubagentOptions exists: with a parent that has NEITHER expand NOR recall, the
+// child's own registry must still carry both, wired to the handles the spawn
+// brought.
+func TestNewSubagentOrchestratorWith_RegistersRetrievalTheParentLacks(t *testing.T) {
+	const goal = "make the retrieval tools per-child"
+
+	parent, c := retrievalParent(t)
+	// The premise. If a future parent grows these tools by inheritance again,
+	// this test stops testing anything unless it says so out loud.
+	for _, name := range []string{tool.ExpandToolName, tool.RecallToolName} {
+		if parent.Registry().Get(name) != nil {
+			t.Fatalf("test premise broken: the parent registry already has %s", name)
+		}
+	}
+
+	store := &stubExpandStore{name: "child-store", text: "the relocated original"}
+	notes := &stubExpandNotes{note: "superseded"}
+	backend := &stubRecallBackend{name: "child-backend"}
+
+	child, err := NewSubagentOrchestratorWith(
+		SubagentOptions{Store: store, Notes: notes, Recall: backend},
+		c,
+		goal,
+		nil,
+		"coder",
+		map[string]bool{"read_file": true},
+		false,
+		false,
+		10,
+		"",
+		false,
+		parent,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
+	}
+
+	childReg := child.Registry()
+	expandT := childReg.Get(tool.ExpandToolName)
+	recallT := childReg.Get(tool.RecallToolName)
+	if expandT == nil {
+		t.Errorf("child registry has no %q although the spawn brought a store: %v", tool.ExpandToolName, registryNames(t, childReg))
+	}
+	if recallT == nil {
+		t.Errorf("child registry has no %q although the spawn brought a backend: %v", tool.RecallToolName, registryNames(t, childReg))
+	}
+
+	// The tools land on the CHILD's registry and nowhere else: registration must
+	// not reach back into the parent's (or any other agent's) tool set.
+	for _, name := range []string{tool.ExpandToolName, tool.RecallToolName} {
+		if parent.Registry().Get(name) != nil {
+			t.Errorf("registering retrieval for the child put %q on the PARENT registry too", name)
+		}
+	}
+
+	// Wiring, not just presence: a registered-but-unwired expand is the same
+	// silent loss as no expand at all.
+	et, ok := expandT.(tool.ExpandTool)
+	if !ok {
+		t.Fatalf("child %q is %T, want tool.ExpandTool", tool.ExpandToolName, expandT)
+	}
+	if et.Store != tool.ExpandStore(store) {
+		t.Errorf("child expand Store = %v, want the store the options carried", et.Store)
+	}
+	if et.Notes != tool.ExpandNotes(notes) {
+		t.Errorf("child expand Notes = %v, want the notes the options carried", et.Notes)
+	}
+	got, err := expandT.Execute(context.Background(), json.RawMessage(`{"id":"r:1a2b3c4d"}`))
+	if err != nil {
+		t.Fatalf("child expand Execute() error = %v", err)
+	}
+	if got != "the relocated original" {
+		t.Errorf("child expand returned %q, want the store's text", got)
+	}
+
+	rt, ok := recallT.(*tool.RecallTool)
+	if !ok {
+		t.Fatalf("child %q is %T, want *tool.RecallTool", tool.RecallToolName, recallT)
+	}
+	if rt.Backend != tool.RecallBackend(backend) {
+		t.Errorf("child recall Backend = %v, want the backend the options carried", rt.Backend)
+	}
+	// The task digest is the CHILD's own session, mirroring what root wires for
+	// itself: a child's recall must rerank against the job it was spawned for.
+	if rt.Task == nil {
+		t.Fatal("child recall Task = nil, want the child session's own task digest")
+	}
+	if task := rt.Task(); !strings.Contains(task, goal) {
+		t.Errorf("child recall task digest = %q, want it to carry the child goal %q", task, goal)
+	}
+}
+
+// TestNewSubagentOrchestratorWith_PartialOptionsRegistersOnlyWhatIsWired pins
+// the per-field independence: a caller holding a store but no scoring backend
+// gets a working `expand` (the half its own pointer lines strictly require) and
+// NO `recall` — a recall tool whose Backend is nil can only answer "nothing to
+// recall", and advertising it would lie to the model.
+func TestNewSubagentOrchestratorWith_PartialOptionsRegistersOnlyWhatIsWired(t *testing.T) {
+	parent, c := retrievalParent(t)
+
+	store := &stubExpandStore{name: "store-only", text: "original"}
+	child, err := NewSubagentOrchestratorWith(
+		SubagentOptions{Store: store}, // no Recall, no Notes
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
+	}
+
+	childReg := child.Registry()
+	if childReg.Get(tool.ExpandToolName) == nil {
+		t.Errorf("child registry has no %q although the options carried a store: %v", tool.ExpandToolName, registryNames(t, childReg))
+	}
+	if childReg.Get(tool.RecallToolName) != nil {
+		t.Errorf("child registry has a %q with no backend behind it", tool.RecallToolName)
+	}
+
+	// And the other way round: a backend with no store yields recall only, since
+	// a nil-store expand would be an error-returning tool too.
+	other, err := NewSubagentOrchestratorWith(
+		SubagentOptions{Recall: &stubRecallBackend{name: "backend-only"}},
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
+	}
+	otherReg := other.Registry()
+	if otherReg.Get(tool.ExpandToolName) != nil {
+		t.Errorf("child registry has a %q with no store behind it", tool.ExpandToolName)
+	}
+	if otherReg.Get(tool.RecallToolName) == nil {
+		t.Errorf("child registry has no %q although the options carried a backend: %v", tool.RecallToolName, registryNames(t, otherReg))
+	}
+}
+
+// TestNewSubagentOrchestrator_ZeroOptionsReproduceToday is the no-regression
+// pin: the zero SubagentOptions registers NOTHING. Both the untouched 13-param
+// constructor and the new one handed a zero struct must produce exactly the
+// registry inheritance alone produces — no expand, no recall, and no other
+// difference either.
+func TestNewSubagentOrchestrator_ZeroOptionsReproduceToday(t *testing.T) {
+	parent, c := retrievalParent(t)
+
+	plain, err := NewSubagentOrchestrator(
+		c, "goal", nil, "coder", map[string]bool{"read_file": true},
+		false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+	}
+	withZero, err := NewSubagentOrchestratorWith(
+		SubagentOptions{},
+		c, "goal", nil, "coder", map[string]bool{"read_file": true},
+		false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestratorWith(zero) error = %v", err)
+	}
+
+	for _, name := range []string{tool.ExpandToolName, tool.RecallToolName} {
+		if plain.Registry().Get(name) != nil {
+			t.Errorf("the 13-param spawn registered %q; inheritance alone must not", name)
+		}
+		if withZero.Registry().Get(name) != nil {
+			t.Errorf("NewSubagentOrchestratorWith(zero) registered %q; the zero options must register nothing", name)
+		}
+	}
+
+	// The stronger claim: the two constructors yield the SAME tool set, so the
+	// options parameter is inert when it is empty rather than merely invisible to
+	// these two names.
+	want := registryNames(t, plain.Registry())
+	got := registryNames(t, withZero.Registry())
+	if strings.Join(want, ",") != strings.Join(got, ",") {
+		t.Errorf("zero options changed the child registry:\n 13-param: %v\n with zero: %v", want, got)
+	}
+	if len(got) == 0 {
+		t.Fatalf("both registries are empty; this comparison proves nothing (%v)", got)
+	}
+}
+
+// TestNewSubagentOrchestratorWith_KeepsTheInheritedRetrievalTools covers the
+// idempotence half. Registry.Register is a bare map assignment, so registering
+// the child's own pair over an inherited one would SILENTLY REPLACE the parent's
+// wiring under the same name — no error, and no way for a later run to tell
+// which handles served the call. The inherited instance must win.
+func TestNewSubagentOrchestratorWith_KeepsTheInheritedRetrievalTools(t *testing.T) {
+	tmp := t.TempDir()
+	setSessionDirForTest(t, tmp)
+
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+
+	parentStore := &stubExpandStore{name: "parent-store", text: "the original the parent wired"}
+	parentRecall := &tool.RecallTool{Backend: &stubRecallBackend{name: "parent-backend"}}
+	mockSession.Registry.Register(tool.ExpandTool{Store: parentStore})
+	mockSession.Registry.Register(parentRecall)
+	parent := orchestrator.NewBaseOrchestrator(common.MainAgentID, mockSession, nil, 10)
+
+	// Deliberately DIFFERENT handles: if the child's registration replaced the
+	// inherited ones, these are what would answer.
+	childStore := &stubExpandStore{name: "child-store", text: "the handle the spawn brought"}
+
+	child, err := NewSubagentOrchestratorWith(
+		SubagentOptions{Store: childStore, Recall: &stubRecallBackend{name: "child-backend"}},
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
+	}
+
+	childReg := child.Registry()
+	inheritedExpand, ok := childReg.Get(tool.ExpandToolName).(tool.ExpandTool)
+	if !ok {
+		t.Fatalf("child %q is %T, want the inherited tool.ExpandTool", tool.ExpandToolName, childReg.Get(tool.ExpandToolName))
+	}
+	if inheritedExpand.Store != tool.ExpandStore(parentStore) {
+		t.Errorf("the child's %q was replaced by the spawn's own store: got %v, want the inherited %v",
+			tool.ExpandToolName, inheritedExpand.Store, parentStore)
+	}
+	got, err := childReg.Get(tool.ExpandToolName).Execute(context.Background(), json.RawMessage(`{"id":"r:1a2b3c4d"}`))
+	if err != nil {
+		t.Fatalf("child expand Execute() error = %v", err)
+	}
+	if got != "the original the parent wired" {
+		t.Errorf("child expand answered %q — the spawn's handle replaced the inherited one", got)
+	}
+
+	gotRecall, ok := childReg.Get(tool.RecallToolName).(*tool.RecallTool)
+	if !ok {
+		t.Fatalf("child %q is %T, want the inherited *tool.RecallTool", tool.RecallToolName, childReg.Get(tool.RecallToolName))
+	}
+	if gotRecall != parentRecall {
+		t.Errorf("the child's %q was replaced by the spawn's own backend instance", tool.RecallToolName)
+	}
+
+	// Nothing was ADDED alongside them either: the registry stores tools by name,
+	// so a second registration cannot show up as a duplicate entry — the way to
+	// see it is that the options must leave the tool SET untouched when the
+	// parent already supplied both names.
+	baseline, err := NewSubagentOrchestrator(
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	if err != nil {
+		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+	}
+	want := registryNames(t, baseline.Registry())
+	withOpts := registryNames(t, childReg)
+	if strings.Join(want, ",") != strings.Join(withOpts, ",") {
+		t.Errorf("options changed the tool set of a child that already inherited both tools:\n baseline: %v\n with opts: %v", want, withOpts)
+	}
+	if !containsName(withOpts, tool.ExpandToolName) || !containsName(withOpts, tool.RecallToolName) {
+		t.Errorf("the inherited tools vanished from the child registry: %v", withOpts)
+	}
+}
+
+// containsName reports whether names includes name.
+func containsName(names []string, name string) bool {
+	for _, s := range names {
+		if s == name {
+			return true
+		}
+	}
+	return false
 }

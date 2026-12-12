@@ -638,6 +638,88 @@ func TestConfig_GetModelForAgent(t *testing.T) {
 	}
 }
 
+func TestConfig_CompactionModeFor(t *testing.T) {
+	tests := []struct {
+		name         string
+		cfg          *Config
+		subagentMode string
+		globalMode   string
+		want         string
+		// wantWarning: empty means the warning must be empty; otherwise the
+		// warning must contain each substring.
+		wantWarning []string
+	}{
+		{
+			name:         "unset subagent key follows the global",
+			cfg:          &Config{},
+			subagentMode: "",
+			globalMode:   CompactionModeShadow,
+			want:         CompactionModeShadow,
+		},
+		{
+			name:         "nil config with unset key follows the global",
+			cfg:          nil,
+			subagentMode: "",
+			globalMode:   CompactionModeEnabled,
+			want:         CompactionModeEnabled,
+		},
+		{
+			name:         "valid value wins over the global",
+			cfg:          &Config{SubagentCompactionMode: CompactionModeEnabled},
+			subagentMode: CompactionModeEnabled,
+			globalMode:   CompactionModeShadow,
+			want:         CompactionModeEnabled,
+		},
+		{
+			name:         "off wins over the global",
+			cfg:          &Config{SubagentCompactionMode: CompactionModeOff},
+			subagentMode: CompactionModeOff,
+			globalMode:   CompactionModeEnabled,
+			want:         CompactionModeOff,
+		},
+		{
+			name:         "same value as the global is not a warning",
+			cfg:          &Config{SubagentCompactionMode: CompactionModeShadow},
+			subagentMode: CompactionModeShadow,
+			globalMode:   CompactionModeShadow,
+			want:         CompactionModeShadow,
+		},
+		{
+			name:         "invalid value falls back to the global with a warning",
+			cfg:          &Config{SubagentCompactionMode: "aggressive"},
+			subagentMode: "aggressive",
+			globalMode:   CompactionModeShadow,
+			want:         CompactionModeShadow,
+			wantWarning: []string{"invalid", "subagent-compaction-mode", "aggressive",
+				CompactionModeOff, CompactionModeShadow, CompactionModeEnabled},
+		},
+		{
+			name:         "global off with the key unset stays off",
+			cfg:          &Config{CompactionMode: CompactionModeOff},
+			subagentMode: "",
+			globalMode:   CompactionModeOff,
+			want:         CompactionModeOff,
+		},
+		{
+			name:         "global shadow with the key enabled is enabled (documented default intent)",
+			cfg:          &Config{CompactionMode: CompactionModeShadow, SubagentCompactionMode: CompactionModeEnabled},
+			subagentMode: CompactionModeEnabled,
+			globalMode:   CompactionModeShadow,
+			want:         CompactionModeEnabled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, warning := CompactionModeFor(tt.cfg, tt.subagentMode, tt.globalMode)
+			if got != tt.want {
+				t.Fatalf("CompactionModeFor() = %q, want %q", got, tt.want)
+			}
+			assertResolverWarning(t, warning, tt.wantWarning)
+		})
+	}
+}
+
 func TestConfig_ResolveShowTodoPane(t *testing.T) {
 	closed := false
 	open := true
@@ -989,6 +1071,80 @@ func TestResolveCompactionMode(t *testing.T) {
 	for _, invalid := range []string{"", "Aggressive", "shadow ", "elided"} {
 		if IsValidCompactionMode(invalid) {
 			t.Errorf("IsValidCompactionMode(%q) = true, want false", invalid)
+		}
+	}
+}
+
+// TestResolveCompactionDegrade mirrors TestResolveCompactionMode: the degrade
+// ladder validates to lossy|off, empty means the default (lossy), and anything
+// else warns and falls back — with the warning naming the rejected value and
+// the key to fix.
+func TestResolveCompactionDegrade(t *testing.T) {
+	cases := []struct {
+		name        string
+		cfg         *Config
+		want        string
+		wantWarning []string
+	}{
+		{
+			name: "nil config uses default",
+			cfg:  nil,
+			want: DefaultCompactionDegrade,
+		},
+		{
+			name: "unset uses default",
+			cfg:  &Config{},
+			want: DefaultCompactionDegrade,
+		},
+		{
+			name: "lossy honored",
+			cfg:  &Config{CompactionDegrade: CompactionDegradeLossy},
+			want: CompactionDegradeLossy,
+		},
+		{
+			name: "off honored",
+			cfg:  &Config{CompactionDegrade: CompactionDegradeOff},
+			want: CompactionDegradeOff,
+		},
+		{
+			name:        "invalid value warns and falls back",
+			cfg:         &Config{CompactionDegrade: "aggressive"},
+			want:        DefaultCompactionDegrade,
+			wantWarning: []string{"invalid", "compaction-degrade", "aggressive", CompactionDegradeLossy},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, warning := ResolveCompactionDegrade(tc.cfg)
+			if got != tc.want {
+				t.Fatalf("ResolveCompactionDegrade() = %q, want %q", got, tc.want)
+			}
+			if len(tc.wantWarning) == 0 {
+				if warning != "" {
+					t.Fatalf("warning = %q, want empty", warning)
+				}
+				return
+			}
+			if warning == "" {
+				t.Fatal("warning is empty, want a warning")
+			}
+			for _, substring := range tc.wantWarning {
+				if !strings.Contains(warning, substring) {
+					t.Fatalf("warning = %q, want it to contain %q", warning, substring)
+				}
+			}
+		})
+	}
+
+	for _, valid := range []string{CompactionDegradeLossy, CompactionDegradeOff} {
+		if !IsValidCompactionDegrade(valid) {
+			t.Errorf("IsValidCompactionDegrade(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", "Lossy", "lossy ", "rules", "OFF"} {
+		if IsValidCompactionDegrade(invalid) {
+			t.Errorf("IsValidCompactionDegrade(%q) = true, want false", invalid)
 		}
 	}
 }
@@ -2052,5 +2208,157 @@ func TestConfig_AutocompactWarnings(t *testing.T) {
 	}
 	if got := (*Config)(nil).AutocompactWarnings(); got != nil {
 		t.Fatalf("nil config = %#v, want nil", got)
+	}
+}
+
+// TestConfig_SubagentSummaryEnabled pins the three states of the *bool: a nil
+// config and an unset entry both mean true (summarise-and-continue is what a
+// subagent gets out of the box, so the default must not need configuring),
+// and only an explicit false asks for the terminating handoff instead.
+func TestConfig_SubagentSummaryEnabled(t *testing.T) {
+	yes, no := true, false
+
+	tests := []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{"nil config", nil, true},
+		{"unset entry", &Config{}, true},
+		{"explicit true", &Config{SubagentSummary: &yes}, true},
+		{"explicit false", &Config{SubagentSummary: &no}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.SubagentSummaryEnabled(); got != tt.want {
+				t.Errorf("SubagentSummaryEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfig_ResolveSubagentSummaryPercent pins the accessor: unset means 70,
+// an in-band value is honored (both ends inclusive), and out-of-band values
+// are CLAMPED to the nearest end rather than falling back to 70 — an
+// overshoot states a direction, and restoring the default would undo the
+// user's intent silently.
+func TestConfig_ResolveSubagentSummaryPercent(t *testing.T) {
+	tests := []struct {
+		name  string
+		cfg   *Config
+		value int
+		want  int
+	}{
+		{"nil config", nil, 0, DefaultSubagentSummaryPercent},
+		{"unset", &Config{}, 0, DefaultSubagentSummaryPercent},
+		{"explicit value honoured", &Config{}, 55, 55},
+		{"band floor honoured", &Config{}, MinSubagentSummaryPercent, MinSubagentSummaryPercent},
+		{"band ceiling honoured", &Config{}, MaxSubagentSummaryPercent, MaxSubagentSummaryPercent},
+		{"default sits under the handoff threshold", &Config{}, DefaultSubagentSummaryPercent, 70},
+		{"just under the band clamped up", &Config{}, MinSubagentSummaryPercent - 1, MinSubagentSummaryPercent},
+		{"way below the band clamped up", &Config{}, -25, MinSubagentSummaryPercent},
+		{"just over the band clamped down", &Config{}, MaxSubagentSummaryPercent + 1, MaxSubagentSummaryPercent},
+		{"way over the band clamped down", &Config{}, 1000, MaxSubagentSummaryPercent},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			if cfg != nil {
+				cfg.SubagentSummaryPercent = tt.value
+			}
+			if got := cfg.ResolveSubagentSummaryPercent(); got != tt.want {
+				t.Errorf("ResolveSubagentSummaryPercent() with %d = %d, want %d", tt.value, got, tt.want)
+			}
+		})
+	}
+
+	// The whole point of the key: the condensing pass has to start before the
+	// threshold that terminates the subagent, or the summariser request has no
+	// room inside the window it is summarising.
+	if DefaultSubagentSummaryPercent >= DefaultCompactionHandoffPercent {
+		t.Errorf("DefaultSubagentSummaryPercent = %d, must stay under the %d termination threshold",
+			DefaultSubagentSummaryPercent, DefaultCompactionHandoffPercent)
+	}
+}
+
+// TestConfig_SubagentSummaryKeysJSON pins the marshalling contract for the
+// three new keys. SaveConfig rewrites the whole file from the struct, so a
+// key that marshalled while unset would become an explicit value the user
+// never wrote — which for subagent-summary would silently turn off the
+// default behaviour on the first /infobar. Conversely an explicit false must
+// survive, or the user's opt-out evaporates.
+func TestConfig_SubagentSummaryKeysJSON(t *testing.T) {
+	t.Run("unset keys are omitted", func(t *testing.T) {
+		data, err := json.Marshal(&Config{})
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		for _, key := range []string{`"subagent-summary"`, `"subagent-summary-percent"`, `"summary-model"`} {
+			if strings.Contains(string(data), key) {
+				t.Errorf("unset key %s appears in %s; omitempty must drop it", key, data)
+			}
+		}
+	})
+
+	yes, no := true, false
+	tests := []struct {
+		name    string
+		cfg     *Config
+		wantSub string
+	}{
+		{
+			name:    "all three set",
+			cfg:     &Config{SubagentSummary: &yes, SubagentSummaryPercent: 55, SummaryModel: "cheap-model"},
+			wantSub: `"subagent-summary":true`,
+		},
+		{
+			name:    "explicit false survives",
+			cfg:     &Config{SubagentSummary: &no},
+			wantSub: `"subagent-summary":false`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.cfg)
+			if err != nil {
+				t.Fatalf("Marshal() error = %v", err)
+			}
+			if !strings.Contains(string(data), tt.wantSub) {
+				t.Fatalf("marshalled config %s does not contain %s", data, tt.wantSub)
+			}
+
+			var back Config
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatalf("Unmarshal(%s) error = %v", data, err)
+			}
+			if back.SubagentSummary == nil {
+				t.Fatalf("subagent-summary unmarshalled to nil; the explicit value is lost")
+			}
+			if *back.SubagentSummary != *tt.cfg.SubagentSummary {
+				t.Errorf("subagent-summary = %v, want %v", *back.SubagentSummary, *tt.cfg.SubagentSummary)
+			}
+			if back.SubagentSummaryPercent != tt.cfg.SubagentSummaryPercent {
+				t.Errorf("subagent-summary-percent = %d, want %d", back.SubagentSummaryPercent, tt.cfg.SubagentSummaryPercent)
+			}
+			if back.SummaryModel != tt.cfg.SummaryModel {
+				t.Errorf("summary-model = %q, want %q", back.SummaryModel, tt.cfg.SummaryModel)
+			}
+		})
+	}
+
+	// A key read back from a file must reach the accessors with the same
+	// meaning it had on the way out.
+	var back Config
+	if err := json.Unmarshal([]byte(`{"subagent-summary":false,"subagent-summary-percent":45,"summary-model":"small"}`), &back); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if back.SubagentSummaryEnabled() {
+		t.Errorf("SubagentSummaryEnabled() = true, want false for an explicit false")
+	}
+	if got := back.ResolveSubagentSummaryPercent(); got != 45 {
+		t.Errorf("ResolveSubagentSummaryPercent() = %d, want the parsed 45", got)
 	}
 }

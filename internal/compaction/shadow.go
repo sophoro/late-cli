@@ -112,6 +112,36 @@ type ShadowEntry struct {
 	// for SAFETY (injection probability at/above the threshold, or the
 	// scorer firewall refused to read it) rather than for score. Additive.
 	Quarantined bool `json:"quarantined,omitempty"`
+	// Declined is non-empty when the REWRITE was withheld and this whole line
+	// is a *would-have-been* record: the agent's apply policy let us score its
+	// tool output but not mutate it (report-only), so the decisions were
+	// logged and nothing was elided. Decision keeps its armed meaning —
+	// "elide" here means "would have been elided", exactly as in shadow mode —
+	// and Stats/Replay keep counting such an entry as a would-have-been
+	// elision, which is precisely what replay wants. Empty on decisions that
+	// actually applied. Additive: pre-existing lines decode to "".
+	Declined string `json:"declined,omitempty"`
+	// Agent is WHICH agent produced this decision: common.MainAgentID ("main")
+	// for the root session, "sub-N" for a subagent. It exists because the
+	// resolved compaction mode is per agent — the root can be report-only
+	// (shadow) while child agents apply real relocations through the same
+	// process-wide pipeline — so a decision taken in one mode is indistinguishable
+	// from a decision taken in the other without this key, and every threshold
+	// derived by blending them would be fit to meaningless data.
+	//
+	// An EMPTY Agent means UNATTRIBUTED: the line was written before per-agent
+	// attribution existed. That is not a fourth agent and not "main" — the whole
+	// corpus of pre-attribution logs (every log on disk today) is a blend of
+	// whatever modes were in force, and a consumer must say so out loud rather
+	// than assign those entries to one agent or present a blended count as a
+	// per-agent one. See the assessment's per-agent split and its
+	// partial-attribution warning.
+	//
+	// Additive, and NOT yet stamped by the writer: the cmd/late side owns that.
+	// Keyed ShadowEntry literals compile unchanged, readEntries decodes with
+	// plain json.Unmarshal (no DisallowUnknownFields), so a line without the key
+	// decodes to "" and a line carrying it is ignored by an older reader.
+	Agent string `json:"agent,omitempty"`
 	// Run carries the run totals for Type "history-run" entries.
 	Run *RunSummary `json:"run,omitempty"`
 }

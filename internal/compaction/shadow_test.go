@@ -608,3 +608,174 @@ func TestHashTask(t *testing.T) {
 		t.Error("HashTask leaked raw task text")
 	}
 }
+
+// TestShadowEntry_DeclinedIsAdditive pins both directions of the declined
+// marker's compatibility. A hand-written legacy line — written before the
+// field existed, so it simply lacks the key — must decode with an empty
+// Declined and keep counting as the decision it is: report-only installs have
+// hundreds of thousands of those lines, and replaying them is the reason the
+// log exists. And an entry whose rewrite DID apply must not sprout the key,
+// so the log's byte shape does not change for every line that was written
+// before this field existed and is re-marshalled.
+func TestShadowEntry_DeclinedIsAdditive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shadow.jsonl")
+	// Hand-written legacy lines (no "declined" key anywhere): one would-have
+	// been elision below its recorded floor, one keep above it.
+	legacy := `{"ts":"2024-01-01T00:00:00Z","task_hash":"abcd","segment_id":"seg-old","tokens":20,"score":0.1,"decision":"keep","kind":"admit","threshold":0.35}` + "\n" +
+		`{"ts":"2024-01-01T00:00:01Z","task_hash":"abcd","segment_id":"seg-stay","tokens":30,"score":0.9,"decision":"keep","kind":"admit","threshold":0.35}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := NewShadowLogAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	if snap.Malformed != 0 || len(snap.Entries) != 2 {
+		t.Fatalf("got %d entries (%d malformed), want 2 clean lines", len(snap.Entries), snap.Malformed)
+	}
+	for _, e := range snap.Entries {
+		if e.Declined != "" {
+			t.Errorf("legacy entry %s decoded Declined = %q, want empty", e.SegmentID, e.Declined)
+		}
+	}
+
+	// Still counted: Stats reads its own recorded floor, Replay re-decides.
+	st, err := l.Stats()
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if st.Decisions != 2 || st.ElidedDecisions != 1 {
+		t.Errorf("Stats() on legacy lines = %+v, want 2 decisions with 1 elided", st)
+	}
+	report, err := l.Replay(0.35)
+	if err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if report.Entries != 2 || report.ElidedEntries != 1 || report.TokensElided != 20 {
+		t.Errorf("Replay(0.35) on legacy lines = %+v, want 2 entries, 1 elided, 20 tokens", report)
+	}
+
+	// Marshal side: an empty Declined omits the key, a set one writes it.
+	applied, err := json.Marshal(ShadowEntry{SegmentID: "seg-a", Score: 0.9, Threshold: 0.35})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(applied), "declined") {
+		t.Errorf("marshalled applying entry carries the key: %s", applied)
+	}
+	declined, err := json.Marshal(ShadowEntry{SegmentID: "seg-b", Score: 0.1, Threshold: 0.35, Declined: DeclineReasonApplyPolicy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(declined), `"declined":"apply-policy"`) {
+		t.Errorf("marshalled declined entry lost its marker: %s", declined)
+	}
+	// And it round-trips through the reader, so a declined line already on
+	// disk is re-readable by every accessor.
+	var back ShadowEntry
+	if err := json.Unmarshal(declined, &back); err != nil {
+		t.Fatalf("Unmarshal(declined entry) error = %v", err)
+	}
+	if back.Declined != DeclineReasonApplyPolicy {
+		t.Errorf("Declined round-trip = %q, want %q", back.Declined, DeclineReasonApplyPolicy)
+	}
+}
+
+// TestShadowEntry_AgentIsAdditive pins both directions of the per-agent
+// attribution key. A hand-written legacy line — every shadow log on disk today,
+// 110k+ segments on a long-lived install — simply lacks the key, so it must
+// decode to an empty Agent and keep counting as the decision it is; an entry
+// WITH a key must attribute to that agent and nothing else. The empty value is
+// UNATTRIBUTED, never "main": the writer plumbing lands after this field, and
+// until it does every line is a blend of whatever modes were in force.
+func TestShadowEntry_AgentIsAdditive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shadow.jsonl")
+	legacy := `{"ts":"2024-01-01T00:00:00Z","task_hash":"abcd","segment_id":"seg-old","tokens":20,"score":0.1,"decision":"keep","kind":"admit","threshold":0.35}` + "\n" +
+		// A line from a FUTURE writer: the new key plus one this reader has
+		// never heard of. readEntries decodes with plain json.Unmarshal (no
+		// DisallowUnknownFields), so unknown keys are ignored, not malformed.
+		`{"ts":"2024-01-01T00:00:01Z","task_hash":"abcd","segment_id":"seg-new","tokens":30,"score":0.9,"decision":"keep","kind":"admit","threshold":0.35,"agent":"sub-1","next_century_field":42}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := NewShadowLogAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	if snap.Malformed != 0 || len(snap.Entries) != 2 {
+		t.Fatalf("got %d entries (%d malformed), want 2 clean lines", len(snap.Entries), snap.Malformed)
+	}
+	byID := map[string]ShadowEntry{}
+	for _, e := range snap.Entries {
+		byID[e.SegmentID] = e
+	}
+	if got := byID["seg-old"].Agent; got != "" {
+		t.Errorf("legacy entry decoded Agent = %q, want empty (unattributed, NOT %q)", got, "main")
+	}
+	if got := byID["seg-new"].Agent; got != "sub-1" {
+		t.Errorf("attributed entry decoded Agent = %q, want %q", got, "sub-1")
+	}
+
+	// An unattributed line is still a decision: it must keep counting in every
+	// accessor, or adding attribution would silently shrink the evidence base.
+	st, err := l.Stats()
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if st.Decisions != 2 || st.ElidedDecisions != 1 {
+		t.Errorf("Stats() = %+v, want 2 decisions with 1 elided", st)
+	}
+	report, err := l.Replay(0.35)
+	if err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if report.Entries != 2 || report.ElidedEntries != 1 || report.TokensElided != 20 {
+		t.Errorf("Replay(0.35) = %+v, want 2 entries, 1 elided, 20 tokens", report)
+	}
+
+	// Marshal side: empty omits the key (so re-written old lines keep their
+	// byte shape), a set Agent writes it, and it round-trips.
+	untagged, err := json.Marshal(ShadowEntry{SegmentID: "seg-a", Score: 0.9, Threshold: 0.35})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(untagged), "agent") {
+		t.Errorf("marshalled unattributed entry carries the key: %s", untagged)
+	}
+	tagged, err := json.Marshal(ShadowEntry{SegmentID: "seg-b", Score: 0.1, Threshold: 0.35, Agent: "sub-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tagged), `"agent":"sub-1"`) {
+		t.Errorf("marshalled attributed entry lost its agent: %s", tagged)
+	}
+	var back ShadowEntry
+	if err := json.Unmarshal(tagged, &back); err != nil {
+		t.Fatalf("Unmarshal(attributed entry) error = %v", err)
+	}
+	if back.Agent != "sub-1" {
+		t.Errorf("Agent round-trip = %q, want %q", back.Agent, "sub-1")
+	}
+
+	// And an Append through a real handle keeps what it was given.
+	if err := l.Append(ShadowEntry{SegmentID: "seg-c", Score: 0.2, Threshold: 0.35, Agent: "sub-2"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = l.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Entries) != 3 || snap.Entries[2].Agent != "sub-2" || snap.Entries[0].Agent != "" {
+		t.Errorf("after Append: %+v, want seg-c attributed to sub-2 and seg-old still unattributed", snap.Entries)
+	}
+}

@@ -19,9 +19,12 @@ This guide walks you end-to-end through setting up, calibrating, and enabling JE
   - [Reference: Threshold Knobs, Config Keys, and CLI Flags](#reference-threshold-knobs-config-keys-and-cli-flags)
 - [Part 2: Theory — What and Why](#part-2-theory--what-and-why)
   - [Why Selective Relocation Beats Truncation and Summarization](#why-selective-relocation-beats-truncation-and-summarization)
+  - [Elision and Summarisation Are Different Jobs](#elision-and-summarisation-are-different-jobs)
   - [System One vs. System Two](#system-one-vs-system-two)
   - [Cache-Preserving Context Geometry (Frozen Prefix + Work Area)](#cache-preserving-context-geometry-frozen-prefix--work-area)
   - [Asymmetric Failure Semantics](#asymmetric-failure-semantics)
+  - [Per-Agent Mode Without a Second Pipeline](#per-agent-mode-without-a-second-pipeline)
+  - [The Degrade Ladder: Losing the Judge Is Not Losing Compaction](#the-degrade-ladder-losing-the-judge-is-not-losing-compaction)
   - [Profile-at-Admission & Presence vs. Mixture Aggregation](#profile-at-admission--presence-vs-mixture-aggregation)
   - [Empirical Calibration (Prior vs. Observed Outcome)](#empirical-calibration-prior-vs-observed-outcome)
   - [Action-Derived Supersession](#action-derived-supersession)
@@ -36,6 +39,7 @@ This guide walks you end-to-end through setting up, calibrating, and enabling JE
   - [Shadow Log, Replay, Calibration, and Preflight](#shadow-log-replay-calibration-and-preflight)
   - [Local Scoring Shim (`tools/jev-gateway`)](#local-scoring-shim-toolsjev-gateway)
   - [Operational Diagnostics and Common Gotchas](#operational-diagnostics-and-common-gotchas)
+  - [Floor Table](#floor-table)
 
 ---
 
@@ -738,6 +742,22 @@ JEV Compaction replaces low-value *runs of paragraphs* inside large tool outputs
 
 The original text is preserved verbatim in an append-only store (`compaction-store.jsonl`). If the agent later needs those exact bytes, `expand` or `recall` recovers them deterministically—`Reconstruct(compacted, store)` is the byte-for-byte inverse of compaction.
 
+### Elision and Summarisation Are Different Jobs
+
+Both shrink a conversation. They act on different material, with different guarantees, and the boundary between them is the design.
+
+**Elision (relocation) is per-segment, mechanical, and reversible by pointer.** A scoring pass selects segments, their text goes to a store, and the transcript keeps an `[[elided id=…]]` pointer where the bytes were; `expand` fetches the original back. Nothing is rewritten and no judgment is authored, so elision can only shrink the middle and the tail. It never reaches the frozen head (`CompactionHighWater`, see [Cache-Preserving Context Geometry](#cache-preserving-context-geometry-frozen-prefix--work-area)), and it never reaches pure-prose assistant turns, which are skipped outright.
+
+**Summarisation is per-history and lossy.** It exists precisely to shrink what elision cannot reach, and it inherits every risk of doing so: an authored digest cannot be expanded back byte for byte.
+
+**Facts are never the model's job.** That is the load-bearing rule of `internal/executor/summarise.go:15-25`. `ExtractFacts` (`summarise.go:124-129`) is pure and deterministic and makes no call at all. It computes `FilesModified` from write-shaped tools only, so a read never shows up as an edit; `RecentToolActivity` from the tail of the history, capped at 8; and `ArchivedIDs` from well-formed pointers only (`summarise.go:53-58`). Those live in fields separate from the three narrative fields (`:62-70`), so a weak or hallucinated summary cannot lose which files were edited: that list never passed through a model.
+
+**Provenance is labelled**, because a mechanical dump and an authored summary must not look equally trustworthy to whoever reads it next. The `AuthoredModel` / `AuthoredLocal` flag (`:88-92`) is rendered by `handoffProvenanceLine` (`internal/executor/executor.go:1258-1272`) as either `Digest authored: model (…) the harness verified none of it` or `Digest authored: local digest (mechanical: … every claim below is unverified)`.
+
+**Caps.** `maxSummaryChars = 4096` (about 1K tokens) bounds the narrative only and never truncates the facts (`:94-99`). `minSummaryTokens = 128` (`:101-104`). `TokensBefore` / `TokensAfter` are `len/4` estimates, not tokenizer output (`:119-122`).
+
+**Dead pointers are removed, never promoted** (`internal/executor/executor.go:1320-1343`). Only well-formed ids are listed, and when a readable store is wired the store vetoes every id it cannot serve. Validation is removal-only: nothing that was not a pointer becomes one, and no id the store cannot serve is left in the list. The rule is asymmetric because the failure is: a missing pointer costs nothing, a dead one costs the reader a turn spent trying to expand it.
+
 ### System One vs. System Two
 
 Compaction separates **judgment about relevance** from **reasoning and editing**:
@@ -769,6 +789,30 @@ Compaction never breaks an agent loop, because failure modes are tailored to the
 - **Proactive Retrieval → Fail-Closed (Abort Turn):** Returning `1.0` during an outage for retrieval would be catastrophic—it would inject arbitrary unranked records into the prompt. Therefore `Pipeline.Retrieve` and `Session.InjectRetrieved` abort retrieval for that turn on any error, clear any stale staged block, warn once, and retry on subsequent turns.
 - **Authentication Errors (`401`) → Session Poisoning:** Invalid credentials cannot heal mid-session. On the first `401`, `DecisionClient` poisons itself (`Unavailable() == true`) and `Pipeline` sets `authDead`, emitting a single warning and short-circuiting all future scoring calls for the session without retry storms.
 - **Safety Quarantine Overrides Score and Tripwire:** Segments flagged for prompt injection (`p.Injection >= InjectionThreshold`, default `0.80`) or refused by the scorer's edge firewall (`403` when `compaction-quarantine-rejected` is true) are relocated behind a fixed untrusted-data warning pointer *regardless* of their keep score and *even if* the `MaxElideFraction` tripwire vetoes score-based elisions.
+
+### Per-Agent Mode Without a Second Pipeline
+
+`subagent-compaction-mode` (`internal/config/config.go:322`, resolved by `CompactionModeFor` at `:882-901`) lets the root run report-only while subagents apply relocation. Two different answers for two kinds of agent tempts a reader into concluding there are two pipelines. There is one, and there must not be.
+
+The reason is supersession. The admission observer (`observeToolCall`) feeds **every** agent's tool calls into ONE shared `SupersessionIndex`; the comment at `cmd/late/main.go:116-125` states it and the wiring at `:127-172` enforces it. Two pipelines would mean two indexes, one of which receives nothing, and `IsSuperseded` would then answer from the instance that was not watching the calls. The index is a fact about the whole conversation, so it is built once, for everyone.
+
+What is per-agent is the decision to *apply*, not the machinery:
+
+- **One armed pipeline.** `compactionRelocationArmed` is true when **either** agent may apply, so the record store, `expand`/`recall`, and the supersession index exist whenever any agent will need them.
+- **A per-call apply decision.** `compactionApplyPolicyFor` (`cmd/late/main.go:~96-114`) maps an agent id to that agent's resolved mode, and the executor consults it per tool call.
+
+**The invariant: the root's answer is derived from the root's mode only.** `model.CompactionApplies == policy(MainAgentID)` (`cmd/late/main.go:1998`), pinned by `TestCompactionApplyPolicyRootInvariant`. This is not decoration: the only behavioural consumer of `CompactionApplies` is the one-shot HTTP-413 recovery, which compacts the **root's** history. A child's setting must never be able to trigger a pass over a history that child does not own.
+
+### The Degrade Ladder: Losing the Judge Is Not Losing Compaction
+
+`compaction-degrade` decides what happens when the scoring backend cannot be reached. Keys and values are at `internal/config/config.go:222-237`, resolved by `ResolveCompactionDegrade` (`:1145-1160`); the tier logic is `compactionTier` (`cmd/late/main.go:273-307`).
+
+- **`lossy`** *(default)*: keep relocating, using the compiled-in fallback judge.
+- **`off`**: reproduce the old downgrade to report-only. That frees nothing, so the history keeps growing and the session usually dies of context exhaustion a long way from the dead backend that caused it.
+
+**What the fallback judge actually is.** Calling it "less accurate" understates it. `rules-only` builds `compaction.NewOfflinePipeline(...)` (`cmd/late/main.go:1529-1537`), whose scorer is `ScriptedScorer`, whose own header (`internal/compaction/offline.go:11-21`) says its scores are a hash of the input and "measure nothing about essentiality". The trade is deliberate: an arbitrary but bounded judge that still frees space beats an accurate judge that is absent, because the alternative is the agent dying mid-task. The fallback still gates, still honours the tripwire, and still round-trips through `expand`, so nothing is destroyed; but *which* segments got relocated carries no signal. That is stated plainly so you can decide, per workload, whether to run it.
+
+**The concrete failure mode this fixes** (`cmd/late/main.go:1465-1472`): previously, the `enabled` → `shadow` downgrade did not only stop scoring. Because the record store and the `expand`/`recall` tools are wired from `enabled`, the downgrade also left them unregistered. One dead backend therefore destroyed relocation *and* retrieval together, and content that had already been relocated earlier in the same session became unreachable at the moment the pipeline degraded.
 
 ### Profile-at-Admission & Presence vs. Mixture Aggregation
 
@@ -858,7 +902,7 @@ When a later call re-runs the same command/search, re-reads overlapping/covering
 | `internal/compaction/supersede_index.go` | `SupersessionIndex`, `superseded`/`stale` `Relation` tracking, `NoteFor`. |
 | `internal/compaction/supersede_pipeline.go` | `Pipeline.ObserveToolCall`, `SupersedeNote`, `SupersedeRelations`. |
 | `internal/compaction/shadow.go` | `ShadowLog` (`compaction-shadow.jsonl`), `Replay`, `ReplayTable`, `FalseNegativeRate`, `AppendOutcome`/`AppendRun`. |
-| `internal/compaction/calibrate.go` | `BuildSamples`, `Curve`, `FitThresholds` hierarchical grid calibration. |
+| `internal/compaction/calibrate.go` | `(*ShadowLog).UsageSamples`, `LoadUsageSamples`, `Curve`, `FitThresholds` hierarchical grid calibration. |
 | `internal/compaction/check.go` | `RunPreflight`, `ProbeBackend`, `FormatCheckReport`. |
 | `internal/compaction/usage.go` | `ModelUsage`, `Prices`, `PricePerInputToken` (`$0.042 / 1M`). |
 | `internal/session/compact.go` | Full-history `CompactContext`, frozen prefix, sliding `RecencyWindow`, `EvictOldestTurns`, `CompactStore`. |
@@ -1005,6 +1049,12 @@ Inside `Pipeline.CompactToolOutput(ctx, toolName, output)`:
      - **The minimum-freed floor (`compaction-min-freed-percent`, `internal/executor.minEffectiveFreedTokens`):** The smallest percentage of the model's context window — default `12`, valid `1–50`, `0` = default, anything else warns and falls back (`config.ResolveCompactionMinFreedPercent`) — that a completed pass must reclaim for another pass or a retried request to be worth paying for at all. The reason is the frozen prefix: a mutating pass breaks the prompt-cache anchor, so the *next* request is a full, cache-write-priced re-prefill, and a pass that reclaimed a sliver can never pay that back — another pass or a retry charges it again for the same marginal gain. The numerator is the pass's own report (`TokensSaved`, history-only) and the denominator is the window, never the shrinking usage, because the overhead in `CalibratedEstimatedTokens()` (system prompt, tool definitions) belongs to no history pass; an undisclosed window (`ContextSize() <= 0`) yields a floor of 0 and the rule stays dark rather than escalating blind. The value is resolved once into the live holder (`cmd/late/compaction_live.go`, `minFreedPercentValue()`) and reaches the guard through `executor.SetMinFreedPercentProvider` — `internal/executor` must not import `internal/config`, so it mirrors the default and range as its own local constants. Like `compaction-cache-guard`, it is config-only: no row in the `/compaction` editor.
   4. **One-shot HTTP 413 recovery (`internal/tui/`) & dedicated 3-line footer (`compactionBarView`):** When a proxy rejects payload size with `413` and `Model.CompactionApplies` is true (`enabled` mode), runs one automatic compaction pass per conversation (until `/new`). All JEV status, savings/store/frozen/shadow telemetry, `auto`/`handoff` thresholds, and `handoffs` count render on a dedicated third sub-nav line (`compactionBarView`) below the info bar while `/infobar` is enabled — a bar that scopes the badge and the `/expand` affordance to the **focused** agent while its counters stay session-wide. That bar is a since-launch tally, never a log — what an individual run did is reported line by line in the transcript (see [Compaction Status in the Footer](#compaction-status-in-the-footer)).
 
+- **Stage 3A′: the continuation summary (`subagent-summary`)** — a subagent close to its ceiling may condense its own history and **keep working** instead of ending in a handoff. It sits between the pre-flight ladder and Stage 3A, and the thing it buys is the subagent's remaining work: the alternative at that point is a handoff envelope, which ends the subagent.
+  - `subagent-summary` (`internal/config/config.go:334`): tri-state, and `nil` means **on**; read through `SubagentSummaryEnabled` (`:977`).
+  - `subagent-summary-percent` (`:152-164`, resolver `:992`): default `70`, band `40–90`, and out-of-band values are **clamped, not discarded**. The default is deliberately below the `80` handoff threshold, because the summariser request itself needs room: firing at the handoff line would leave no space for the one call that is meant to create the space.
+  - `summary-model` (`:355`): the model the condensing call runs on. Empty reuses the agent's own model.
+  - Every refusal is decided **before the first write** (`internal/executor/context_guard.go:662+`): not a subagent, no summariser wired, no declared context window, already at `maxContinueSummaries = 2` (`:626-633`), no eligible range, no store, or a pass freeing less than `minEffectiveFreedTokens(window)` (`:680`, `:692`, `:729`). That last floor is the same one the ladder charges a re-prefill for, and it applies here for the same reason: one re-prefill is paid per summary, so a marginal summary is a net loss. `continueKeptTail = 4` (`:624`) messages are always kept verbatim.
+
 ### Shadow Log, Replay, Calibration, and Preflight
 
 - **Log path (`internal/compaction/shadow.go`):** `~/.local/share/late/compaction-shadow.jsonl` (single-`Write` `O_APPEND`, `0600`). Task text is hashed to 16 hex chars (`HashTask`), never stored raw.
@@ -1014,8 +1064,10 @@ Inside `Pipeline.CompactToolOutput(ctx, toolName, output)`:
   - `expand` / `hit`: `ItemID` attributing back to the expanded/hit record ID and each contributing `SegmentID`.
   - `history-run`: `RunSummary` totals from `CompactContext`.
 - **Replay (`-replay-shadow=0.10,0.35,0.50`):** `ReplayTable` re-evaluates `"admit"` decisions from recorded `score` vs. each candidate threshold and joins `expand`/`hit` outcomes to compute `StillMissed` and `FalseNegativeRate`.
-- **Calibration (`-calibrate-compaction`, `calibrate.go`):** Reconstructs `(Source, Kind, Score, Tokens, Used)` samples (`BuildSamples`, or `-calibrate-samples=<file.jsonl>`), evaluates `DefaultGrid` (`0.0, 0.01, 0.02, 0.03, 0.05, 0.075, 0.10, ..., 0.80`), and chooses the highest threshold with `Loss <= -calibrate-max-loss` (default `0.10`) for groups having `>= -calibrate-min-used` (default `10`) used samples, emitting only overrides that differ from their parent (`tool:<name>/<kind>` → `tool:<name>` → `*`).
+- **Calibration (`-calibrate-compaction`, `calibrate.go`):** Reconstructs `(Source, Kind, Score, Tokens, Used)` samples (`(*ShadowLog).UsageSamples`, or `LoadUsageSamples` for `-calibrate-samples=<file.jsonl>`), evaluates `DefaultGrid` (`0.0, 0.01, 0.02, 0.03, 0.05, 0.075, 0.10, ..., 0.80`), and chooses the highest threshold with `Loss <= -calibrate-max-loss` (default `0.10`) for groups having `>= -calibrate-min-used` (default `10`) used samples, emitting only overrides that differ from their parent (`tool:<name>/<kind>` → `tool:<name>` → `*`).
 - **Usage & Cost (`usage.go`, `check.go`):** `ModelUsage` tracks `InputTokens`, `OutputTokens`, `CacheReadTokens`, `CacheWriteTokens`, `Requests`, and `MissingUsage`, with `PricePerInputToken = 0.042 / 1_000_000` (USD per token).
+- **Population disclosure (`cmd/late/compaction_cli.go:436`):** thresholds are fitted **only** on `admit` decisions, and the report prints the population it fitted on instead of leaving the denominator to the reader (`FitPopulation.PopulationLine`, `internal/compaction/assess.go:144-207`). Measured on this machine at the time of writing: 28,752 admit decisions out of 116,365 adjudicated records; `skipped` 85,221, which is 73.2%; `injected` 2,392; `tripwire` 1,706; and 166 outcome items used. The repo's own pinned corpus has the same shape at a smaller scale: 3,906 admit records, 3.5% of that fixture (`internal/compaction/assess_test.go:2002-2013`). The point of printing it is the 73%: the below-floor `skipped` records were never candidates for elision at their own recorded floor, so a fit that counted them would report a property of the floor rather than a property of real candidates. No session count is printed, because nothing in the code counts sessions.
+- **Zero denominators print as `n/a (reason)`, never as `0.0%`:** `RateNotApplicable` and its reason strings (`internal/compaction/assess.go:983-1024`) are reached by `-replay-shadow` through `cmd/late/main.go:2762`. A structural zero (nothing scored, nothing expanded, nothing eligible) is not a measurement of zero loss, and `0.0%` is precisely the number someone will tune a threshold on.
 
 ### Local Scoring Shim (`tools/jev-gateway`)
 
@@ -1054,3 +1106,18 @@ Inside `Pipeline.CompactToolOutput(ctx, toolName, output)`:
 - **`-compaction-setup-apply` refuses inside a throwaway container, and "write the project file instead" is only half an answer.** The refusal is the point: a successful write to the container's own `config.json` is discarded by `run --rm`, so the command stops instead of lying to you. Fix, in order of preference: run `late -compaction-setup-apply` **on the host**, where every layer is a plain file; or from in here, `late -compaction-setup-apply -compaction-setup-project-config`, which writes `<workspace>/.late/podman-config.json` — durable, re-staged into every later run of that workspace, and *that workspace only*. Nothing ever copies a project file back to `~/.config/late/config.json`, so promote it deliberately with `late config sync --from project --to user --apply` on the host.
 - **`-compaction-setup-project-config` targets the workspace you are standing in.** Outside a `late-podman` run the workspace is the process CWD, so a host run from the wrong directory writes a project file into a different repository. `late config where` prints the `project config:` path it would use — read that line before a write, not after.
 - **A refusal means nothing happened.** No `config.json`, no `.late` directory, no `.bak`, no partially applied plan: every refusal (read-only mount, container copy, degraded config, unloadable config, planner refusal, **or an evidence refusal** — scorer signature, `blocked` sufficiency, the offline scripted scorer) is decided before the first byte of filesystem access, and an empty plan stops even earlier with `no changes — config already matches the recommendation`.
+
+### Floor Table
+
+A "floor" is the number a decision is compared against. There are four of them, they gate different questions, and reading the wrong one off a report is the most common way to misread a pass that "did nothing".
+
+| Floor | Question it answers | Value | Source |
+| --- | --- | --- | --- |
+| **Per-kind gate floor** | Is this segment's score low enough to relocate? | `stacktrace` and `diff` take `compaction-protected-floor` (default `5` → `0.05`); protected roles take `0`, which means never score-elided; everything else takes the most specific `compaction-thresholds` entry, else `compaction-threshold` (default `0.35`) | Per-kind table `internal/compaction/gate.go:29-35`, resolved by `GateFloorFor` (`gate.go:172-177`), with the built-in defaults at `:185-188` |
+| **Re-prefill floor** | Did this pass reclaim enough to be worth breaking the prompt-cache anchor once more? | `compaction-min-freed-percent` of the model's context window (default `12`, valid `1–50`, `0` = default; an undisclosed window yields `0` and the rule stays dark) | `internal/executor.minEffectiveFreedTokens`, applied by the pre-flight ladder and the reactive round (see [Path D](#path-d-full-history-compaction-and-auto-triggers)) |
+| **Summary floor** | Is this continuation summary worth one re-prefill? | The same `minEffectiveFreedTokens(window)`, checked against the tokens the summary range would free | `internal/executor/context_guard.go:680`, `:692`, `:729` |
+| **Continuation-digest budget** | How many times may one history summarize itself and keep going? | At most **two** per history (`maxContinueSummaries = 2`) | `internal/executor/context_guard.go:626-633` |
+
+Two of these are score comparisons and two are token comparisons; only the first row is affected by anything you calibrate. A pass that relocated plenty of segments and still stopped is normally answering the second row, not failing the first. A subagent that handed off instead of summarizing was normally refused by the third or the fourth.
+
+**All six of the keys described above are config-only: there is no CLI flag for any of them.** `compaction-mode`, `subagent-compaction-mode`, `compaction-degrade`, `subagent-summary`, `subagent-summary-percent`, and `summary-model` are read from `config.json` (or the `late-podman` config chain), and `late` accepts none of them on a command line; note in particular that `--compaction-mode`, which does exist and overrides `compaction-mode` for ordinary runs, is not a way to set a per-agent mode. See [config-reference.md](config-reference.md) for the exhaustive schema and defaults of each key. `-check-compaction`, `-compaction-assess`, and `-replay-shadow` are pre-existing commands, not new flags introduced alongside these keys.

@@ -34,6 +34,7 @@ type assessRec struct {
 	tokens  int     // 0 → 100
 	source  string  // "tool:<name>"; "" = a legacy line, calibrating under ""
 	kind    string  // the segment kind
+	agent   string  // writing agent ("main", "sub-1"); "" = unattributed line
 	used    bool    // an expand outcome names this segment
 	hit     bool    // a hit outcome names this segment
 }
@@ -96,12 +97,13 @@ func assessWriteLog(t *testing.T, recs []assessRec, raw ...string) string {
 			Threshold: DefaultRelocationThreshold,
 			Source:    r.source,
 			SegKind:   r.kind,
+			Agent:     r.agent,
 		})
 		if r.used {
-			outcomes = append(outcomes, ShadowEntry{TS: base, Type: EntryTypeExpand, ItemID: id})
+			outcomes = append(outcomes, ShadowEntry{TS: base, Type: EntryTypeExpand, ItemID: id, Agent: r.agent})
 		}
 		if r.hit {
-			outcomes = append(outcomes, ShadowEntry{TS: base, Type: EntryTypeHit, ItemID: id})
+			outcomes = append(outcomes, ShadowEntry{TS: base, Type: EntryTypeHit, ItemID: id, Agent: r.agent})
 		}
 	}
 	for _, o := range outcomes {
@@ -1571,4 +1573,489 @@ func TestAssessJSONShape(t *testing.T) {
 	if !reflect.DeepEqual(back.Candidates, a.Candidates) {
 		t.Errorf("round-tripped candidates = %+v, want %+v", back.Candidates, a.Candidates)
 	}
+}
+
+// --------------------------------------------------- per-agent attribution --
+
+// assessTag stamps every rec with the agent that allegedly wrote it.
+func assessTag(recs []assessRec, agent string) []assessRec {
+	for i := range recs {
+		recs[i].agent = agent
+	}
+	return recs
+}
+
+// assessMixedLog is the sample a per-agent mode produces on a real machine: the
+// root's report-only decisions, a child's applied ones, and a legacy remainder
+// written before either agent was recorded — 30/10/20 admit decisions plus 3
+// expand outcomes owned by the subagent.
+func assessMixedLog(t *testing.T) string {
+	t.Helper()
+	var recs []assessRec
+	recs = append(recs, assessTag(assessGroup("tool:read", "code", 0.80, 30, 0), "main")...)
+	recs = append(recs, assessTag(assessGroup("tool:bash", "log", 0.05, 10, 3), "sub-1")...)
+	recs = append(recs, assessGroup("tool:read", "code", 0.60, 20, 0)...)
+	return assessWriteLog(t, recs)
+}
+
+// assessAgent returns the row reported for one agent id.
+func assessAgent(t *testing.T, a Assessment, agent string) AgentCounts {
+	t.Helper()
+	for _, g := range a.Agents {
+		if g.Agent == agent {
+			return g
+		}
+	}
+	t.Fatalf("no per-agent row for %q in %+v", agent, a.Agents)
+	return AgentCounts{}
+}
+
+// TestAssessMixedLogSplitsPerAgentAndSaysTheSplitIsIncomplete is the whole
+// point of ShadowEntry.Agent: root-shadow and subagent-applied decisions must
+// never be blended silently. Each row counts ONLY its own agent's decisions and
+// outcomes, and because part of the sample predates attribution the assessment
+// must say the split is incomplete rather than let the blended totals read as
+// one agent's.
+func TestAssessMixedLogSplitsPerAgentAndSaysTheSplitIsIncomplete(t *testing.T) {
+	a := mustAssess(t, assessMixedLog(t), BackendGateway, "shadow")
+	assessWellFormedWarnings(t, a)
+
+	if len(a.Agents) != 3 {
+		t.Fatalf("Agents = %+v, want rows for main, sub-1 and the unattributed bucket", a.Agents)
+	}
+	if got := a.Agents[len(a.Agents)-1]; got.Agent != "" || !got.Unattributed {
+		t.Errorf("the last row must be the unattributed bucket, got %+v", got)
+	}
+
+	main := assessAgent(t, a, "main")
+	if main.Decisions != 30 || main.DistinctSegments != 30 || main.Expands != 0 || main.ElidedDecisions != 0 {
+		t.Errorf("main row = %+v, want 30 decisions/30 segments and no elision (0.80 >= 0.35)", main)
+	}
+	sub := assessAgent(t, a, "sub-1")
+	if sub.Decisions != 10 || sub.DistinctSegments != 10 || sub.Expands != 3 || sub.ElidedDecisions != 10 {
+		t.Errorf("sub-1 row = %+v, want 10 decisions/10 segments, 3 expands, 10 below their 0.35 floor", sub)
+	}
+	legacy := assessAgent(t, a, "")
+	if !legacy.Unattributed || legacy.Decisions != 20 || legacy.Expands != 0 {
+		t.Errorf("unattributed row = %+v, want 20 decisions and no outcomes", legacy)
+	}
+
+	// The blended counts stay the whole log — they ARE the sum, and the warning
+	// is what stops them being quoted as one agent's.
+	if a.Decisions != 60 || a.Expands != 3 {
+		t.Errorf("blended counts changed: decisions %d, expands %d; want 60/3", a.Decisions, a.Expands)
+	}
+	if a.Unattributed != 20 {
+		t.Errorf("Unattributed = %d, want the 20 untagged decisions", a.Unattributed)
+	}
+	if main.Decisions+sub.Decisions+legacy.Decisions != a.Decisions {
+		t.Errorf("rows (%d+%d+%d) must sum to the blended %d",
+			main.Decisions, sub.Decisions, legacy.Decisions, a.Decisions)
+	}
+
+	assessHasWarning(t, a, fmt.Sprintf(warnPartialAttribution, a.Unattributed))
+
+	line := a.AttributionLine()
+	for _, want := range []string{"main dec 30", "sub-1 dec 10", "unattributed dec 20", "INCOMPLETE"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("AttributionLine() = %q, want it to carry %q", line, want)
+		}
+	}
+	if strings.ContainsAny(line, "\n") {
+		t.Errorf("AttributionLine() must be one line: %q", line)
+	}
+}
+
+// TestAssessAllUnattributedLogKeepsTodayOutput is the regression pin for every
+// log that exists today: with no agent id anywhere there is NO split to show,
+// so the assessment must stay the single-mode report — no rows, no attribution
+// wording, nothing new to print — with today's numbers, so -compaction-assess
+// on an existing log cannot regress.
+func TestAssessAllUnattributedLogKeepsTodayOutput(t *testing.T) {
+	a := mustAssess(t, assessBandLog(t), BackendGateway, "shadow")
+	assessWellFormedWarnings(t, a)
+
+	if len(a.Agents) != 0 {
+		t.Errorf("Agents = %+v, want none: an all-unattributed log has no split", a.Agents)
+	}
+	if got := a.AttributionLine(); got != "" {
+		t.Errorf("AttributionLine() = %q, want empty for a log with no attribution", got)
+	}
+	for _, w := range a.Warnings {
+		if strings.Contains(w, "per-agent") || strings.Contains(w, "attribution") {
+			t.Errorf("an all-unattributed log must not grow an attribution warning: %q", w)
+		}
+	}
+	// Today's numbers on the band fixture, unchanged: 100 decisions over 100
+	// distinct segments, and the local band's 0.20 pick.
+	if a.Decisions != 100 || a.DistinctSegments != 100 {
+		t.Errorf("counts = %d decisions / %d segments, want 100/100", a.Decisions, a.DistinctSegments)
+	}
+	if a.Recommendation.Threshold != 0.20 || a.Recommendation.Source != recSourceRelocatedShare {
+		t.Errorf("recommendation = %+v, want 0.20 from %q", a.Recommendation, recSourceRelocatedShare)
+	}
+	if a.Unattributed != 100 {
+		t.Errorf("Unattributed = %d, want all 100 entries counted as pre-attribution", a.Unattributed)
+	}
+
+	// And the JSON stays single-mode: with nothing attributed the omitempty
+	// split is absent, so an existing reader sees today's document.
+	buf, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(buf, &top); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := top["agents"]; ok {
+		t.Errorf("agents must be omitted when nothing is attributed: %s", buf)
+	}
+}
+
+// ------------------------------------------- n/a ratios and the fit population --
+
+// assessEntries loads a log's entries for the *FromEntries helpers — the very
+// Snapshot a single Assess() read takes, so a reading computed here is computed
+// over exactly the data the engine sees.
+func assessEntries(t *testing.T, path string) []ShadowEntry {
+	t.Helper()
+	l, err := NewShadowLogAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	return snap.Entries
+}
+
+// assessSkippedLines renders n `skipped` store-read decisions as raw JSONL for
+// assessWriteLog: records that fell below the retrieval floor and were never
+// injected, so they were never relocation prospects — yet they still carry score
+// fields, which is exactly what makes them dangerous to a fitter. Their scores
+// are deliberately extreme (most under every candidate threshold, the rest over
+// it) so that if a refactor ever let them into the fit, the candidate table
+// would move visibly rather than drift by a rounding error.
+func assessSkippedLines(t *testing.T, n int) []string {
+	t.Helper()
+	out := make([]string, 0, n)
+	base := time.Unix(1700000900, 0).UTC()
+	for i := 0; i < n; i++ {
+		score := 0.001
+		if i%4 == 3 {
+			score = 0.999 // the noise must be able to move `kept` as well as `relocated`
+		}
+		buf, err := json.Marshal(ShadowEntry{
+			TS:        base.Add(time.Duration(i) * time.Second),
+			SegmentID: fmt.Sprintf("r-%04d", i),
+			Tokens:    40,
+			Score:     score,
+			Decision:  RetrieveActionSkipped,
+			Action:    RetrieveActionSkipped,
+			Type:      EntryTypeDecision,
+			Kind:      DecisionKindRetrieve,
+			Threshold: 0.5,
+		})
+		if err != nil {
+			t.Fatalf("marshal skipped fixture line: %v", err)
+		}
+		out = append(out, string(buf))
+	}
+	return out
+}
+
+// TestFalseNegativeReadingSaysWhetherItMeasuredAnything is Step 3.4's honesty
+// requirement rendered: the rate alone cannot tell a measurement from the
+// absence of one, so each of the two ways it cannot be a measurement prints n/a
+// WITH its own reason, and — the part a formatter gets wrong — no n/a line may
+// carry a '%' sign, because "n/a 0.0%" is precisely the number someone then
+// tunes a threshold on.
+func TestFalseNegativeReadingSaysWhetherItMeasuredAnything(t *testing.T) {
+	// Segments elided at their own 0.35 floor and NO expand/hit line at all: the
+	// shadow-mode shape, where the numerator is 0 by construction.
+	elidedNoOutcomes := assessWriteLog(t, assessGroup("", "", 0.10, 5, 0))
+	// The opposite shape: an outcome ledger exists, but nothing was ever elided
+	// (0.35 is not below 0.35), so the FIRST reason must win, not the second.
+	nothingElided := assessWriteLog(t, append(
+		assessGroup("", "", 0.35, 3, 0), assessGroup("", "", 0.90, 3, 1)...))
+	// A real measurement: 4 distinct segments elided at their own threshold, ONE
+	// of which the agent demonstrably fetched back (an expand; a hit is a
+	// different event and does not enter the numerator).
+	var measuredRecs []assessRec
+	measuredRecs = append(measuredRecs,
+		assessRec{segment: "miss-1", score: 0.10, used: true},
+		assessRec{segment: "miss-2", score: 0.12, hit: true},
+		assessRec{segment: "miss-3", score: 0.14},
+		assessRec{segment: "miss-4", score: 0.16})
+	measuredRecs = append(measuredRecs, assessGroup("", "", 0.90, 6, 0)...)
+	measured := assessWriteLog(t, measuredRecs)
+
+	tests := []struct {
+		name         string
+		entries      []ShadowEntry
+		wantLine     string
+		wantElided   int
+		wantOutcomes int
+	}{
+		{
+			name:       "nil entries have no denominator",
+			entries:    nil,
+			wantLine:   rateLabel + RateNotApplicable + " (" + NARreasonNothingElided + ")",
+			wantElided: 0, wantOutcomes: 0,
+		},
+		{
+			name:       "elided segments but no outcome lines",
+			entries:    assessEntries(t, elidedNoOutcomes),
+			wantLine:   rateLabel + RateNotApplicable + " (" + NARreasonNoOutcomeLines + ")",
+			wantElided: 5, wantOutcomes: 0,
+		},
+		{
+			name:       "outcomes but nothing elided at its own threshold",
+			entries:    assessEntries(t, nothingElided),
+			wantLine:   rateLabel + RateNotApplicable + " (" + NARreasonNothingElided + ")",
+			wantElided: 0, wantOutcomes: 1,
+		},
+		{
+			name:       "a measured rate is a percentage",
+			entries:    assessEntries(t, measured),
+			wantLine:   rateLabel + "25.0%",
+			wantElided: 4, wantOutcomes: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := FalseNegativeReadingFromEntries(tc.entries)
+			if r.ElidedSegments != tc.wantElided {
+				t.Errorf("ElidedSegments = %d, want %d (%+v)", r.ElidedSegments, tc.wantElided, r)
+			}
+			if r.Outcomes != tc.wantOutcomes {
+				t.Errorf("Outcomes = %d, want %d (%+v)", r.Outcomes, tc.wantOutcomes, r)
+			}
+			// The printed number can never differ from the ledger's own.
+			if r.Rate != FalseNegativeRateFromEntries(tc.entries) {
+				t.Errorf("Rate = %v, want FalseNegativeRateFromEntries's %v", r.Rate, FalseNegativeRateFromEntries(tc.entries))
+			}
+			got := r.RateLine()
+			if got != tc.wantLine {
+				t.Errorf("RateLine() = %q, want %q", got, tc.wantLine)
+			}
+			if strings.HasPrefix(got, rateLabel+RateNotApplicable) {
+				// The whole point: a missing measurement must not look like a
+				// zero percentage, not even through a stray format sign.
+				if strings.Contains(got, "%") {
+					t.Errorf("an n/a RateLine must contain no '%%': %q", got)
+				}
+				if !strings.Contains(got, "(") || !strings.HasSuffix(got, ")") {
+					t.Errorf("an n/a RateLine must carry its reason in parentheses: %q", got)
+				}
+			} else {
+				if !strings.Contains(got, "%") {
+					t.Errorf("a measured RateLine must carry a percentage: %q", got)
+				}
+				if strings.Contains(got, RateNotApplicable) {
+					t.Errorf("a measured rate must not print n/a: %q", got)
+				}
+			}
+		})
+	}
+}
+
+// TestBelowFloorSkippedRecordsNeverReachTheFit is the regression that matters
+// most here: a `skipped` retrieval decision is an adjudication of a record that
+// never was a relocation prospect, and it carries scores. The exclusion is not
+// new code — isAdmitSample (shadow.go) gates the calibration samples and
+// isElideDecision gates the replay table — so this test PROVES the gate holds by
+// showing that appending a large pile of below-floor noise to a log changes the
+// population disclosed, and changes NOTHING the fit or the recommendation is
+// built from.
+func TestBelowFloorSkippedRecordsNeverReachTheFit(t *testing.T) {
+	const noise = 160
+	var admit []assessRec
+	admit = append(admit, assessSpreadRecs(100)...)
+
+	cleanPath := assessWriteLog(t, admit)
+	noisyPath := assessWriteLog(t, admit, assessSkippedLines(t, noise)...)
+
+	clean := mustAssess(t, cleanPath, BackendTypesafe, "shadow")
+	noisy := mustAssess(t, noisyPath, BackendTypesafe, "shadow")
+
+	// The fixture must be adversarial rather than decorative: the noise really is
+	// in the second log, and it really is disclosed as excluded.
+	if clean.Population.Adjudicated != 100 || clean.Population.Fitted != 100 || clean.Population.Skipped != 0 {
+		t.Fatalf("clean population = %+v, want 100 adjudicated / 100 fitted / 0 skipped", clean.Population)
+	}
+	if noisy.Population.Adjudicated != 100+noise || noisy.Population.Skipped != noise {
+		t.Fatalf("noisy population = %+v, want %d adjudicated of which %d below-floor skipped",
+			noisy.Population, 100+noise, noise)
+	}
+	if noisy.Population.Share >= clean.Population.Share {
+		t.Errorf("the noisy log must disclose a thinner sample: share %v vs clean %v", noisy.Population.Share, clean.Population.Share)
+	}
+	// …while the fitter was handed exactly the same sample slice either way.
+	if noisy.Population.Fitted != clean.Population.Fitted {
+		t.Errorf("Fitted = %d on the noisy log, want the clean log's %d — below-floor noise reached the sample set",
+			noisy.Population.Fitted, clean.Population.Fitted)
+	}
+
+	// THE assertion: the candidate table is identical, row for row.
+	if !reflect.DeepEqual(noisy.Candidates, clean.Candidates) {
+		t.Errorf("Candidates changed when %d below-floor `skipped` records were appended:\n noisy %+v\n clean %+v",
+			noise, noisy.Candidates, clean.Candidates)
+	}
+	// And so is everything the recommendation says.
+	if !reflect.DeepEqual(noisy.Recommendation, clean.Recommendation) {
+		t.Errorf("Recommendation changed when %d below-floor `skipped` records were appended:\n noisy %+v\n clean %+v",
+			noise, noisy.Recommendation, clean.Recommendation)
+	}
+	// Guard against the vacuous version of this test: the clean log must have a
+	// real replay-table pick for the comparison to mean anything (the noise sits
+	// under every candidate threshold, so leaking in would drag every share up
+	// and move this pick to a different row).
+	if clean.Recommendation.Source != recSourceRelocatedShare || clean.Recommendation.Threshold <= 0 {
+		t.Fatalf("clean recommendation = %+v, want a live %q pick to compare against",
+			clean.Recommendation, recSourceRelocatedShare)
+	}
+
+	// The false-negative ledger is gated by the same predicate, and the noise is
+	// written so that leaking in would inflate its denominator by 120 segments.
+	cleanRead := FalseNegativeReadingFromEntries(assessEntries(t, cleanPath))
+	noisyRead := FalseNegativeReadingFromEntries(assessEntries(t, noisyPath))
+	if noisyRead != cleanRead {
+		t.Errorf("false-negative reading changed: noisy %+v, clean %+v", noisyRead, cleanRead)
+	}
+	if cleanRead.ElidedSegments <= 0 || cleanRead.Outcomes != 0 {
+		t.Fatalf("clean reading = %+v, want elided segments and no outcome lines (so the noise could only add)", cleanRead)
+	}
+	assessWellFormedWarnings(t, noisy)
+}
+
+// TestAllSkippedLogDisclosesAnEmptyFitAndRecommendsNothing is the log a retrieval
+// axis alone produces: nothing but below-floor `skipped` decisions. It adjudicates
+// records without ever offering a candidate, so the assessment must report EMPTY
+// sufficiency, no fit, the documented reference default, and an n/a population —
+// while counting every one of those records as excluded.
+func TestAllSkippedLogDisclosesAnEmptyFitAndRecommendsNothing(t *testing.T) {
+	const n = 12
+	a := mustAssess(t, assessWriteLog(t, nil, assessSkippedLines(t, n)...), BackendTypesafe, "shadow")
+	assessWellFormedWarnings(t, a)
+
+	if a.Decisions != 0 {
+		t.Errorf("Decisions = %d, want 0: a retrieve decision is not an admit decision", a.Decisions)
+	}
+	if a.Sufficiency != VerdictEmpty {
+		t.Errorf("Sufficiency = %q, want %q", a.Sufficiency, VerdictEmpty)
+	}
+	if a.FitPossible {
+		t.Errorf("FitPossible = true, want false (FitReason %q)", a.FitReason)
+	}
+	if a.Calibratability != VerdictEmpty {
+		t.Errorf("Calibratability = %q, want %q (no samples to fit on at all)", a.Calibratability, VerdictEmpty)
+	}
+	want := FitPopulation{Adjudicated: n, Fitted: 0, Skipped: n, Injected: 0, Other: 0, Share: 0}
+	if a.Population != want {
+		t.Errorf("Population = %+v, want %+v", a.Population, want)
+	}
+	if a.Recommendation.Source != recSourceReference {
+		t.Errorf("Recommendation.Source = %q, want %q — no candidate row may compete on skipped noise",
+			a.Recommendation.Source, recSourceReference)
+	}
+	if a.Recommendation.Threshold != DefaultRelocationThreshold {
+		t.Errorf("Recommendation.Threshold = %v, want the unchanged reference %v", a.Recommendation.Threshold, DefaultRelocationThreshold)
+	}
+	if a.Recommendation.Overrides != nil {
+		t.Errorf("Recommendation.Overrides = %v, want nil", a.Recommendation.Overrides)
+	}
+	for _, c := range a.Candidates {
+		if c.Kept+c.Relocated != 0 {
+			t.Errorf("candidate %+v replayed %d decision(s); the replay table must not see retrieve decisions",
+				c, c.Kept+c.Relocated)
+		}
+	}
+
+	line := a.Population.PopulationLine()
+	if !strings.Contains(line, RateNotApplicable) {
+		t.Errorf("PopulationLine() = %q, want n/a: nothing was fitted, so there is no percentage to report", line)
+	}
+	if strings.Contains(line, "%") {
+		t.Errorf("PopulationLine() must print no percentage when the numerator is empty: %q", line)
+	}
+	if !strings.Contains(line, fmt.Sprintf("0 admit decisions of %d adjudicated records", n)) {
+		t.Errorf("PopulationLine() = %q, want it to name the empty fit against the %d adjudicated records", line, n)
+	}
+	if !strings.Contains(line, fmt.Sprintf("%d below-floor `skipped`", n)) {
+		t.Errorf("PopulationLine() = %q, want the excluded skipped count (%d)", line, n)
+	}
+	// The line is the population's own wording, not an assessment-time invention.
+	standalone := FitPopulation{Adjudicated: n, Skipped: n}.PopulationLine()
+	if a.Population.PopulationLine() != standalone {
+		t.Errorf("PopulationLine() = %q, want the same rendering as the standalone population %+v (%q)", a.Population.PopulationLine(), a.Population, standalone)
+	}
+}
+
+// TestPopulationLineWording pins the sentence that discloses what the fit saw.
+// The healthy numbers are the ones measured on a real corpus — 3906 admit
+// decisions out of 110646 adjudicated records, 3.5% — so the wording, the
+// rounding and the parenthetical are all fixed, not just "contains something".
+func TestPopulationLineWording(t *testing.T) {
+	// The predecessor's verified corpus numbers: 3906 of 110646 is 3.53%, i.e. a
+	// recommendation drawn from 3.5% of the log.
+	p := FitPopulation{
+		Adjudicated: 110646,
+		Fitted:      3906,
+		Skipped:     71111,
+		Injected:    35600,
+		Other:       29,
+		Share:       3906.0 / 110646.0,
+	}
+	line := p.PopulationLine()
+	const wantHead = "3906 admit decisions of 110646 adjudicated records (3.5%)"
+	if !strings.HasPrefix(line, wantHead) {
+		t.Errorf("PopulationLine() = %q, want it to lead with %q", line, wantHead)
+	}
+	if strings.Contains(line, RateNotApplicable) {
+		t.Errorf("a real population has a real percentage; PopulationLine() = %q", line)
+	}
+	wantTail := fmt.Sprintf("; excluded from the fit: %d below-floor `skipped` and %d `injected` retrieval decisions plus %d other non-candidate lines",
+		p.Skipped, p.Injected, p.Other)
+	if !strings.Contains(line, wantTail) {
+		t.Errorf("PopulationLine() = %q, want it to carry %q", line, wantTail)
+	}
+	if !strings.Contains(line, "none of them is a relocation prospect") {
+		t.Errorf("PopulationLine() = %q, want it to say WHY the excluded lines are excluded", line)
+	}
+	if strings.ContainsAny(line, "\n\r") {
+		t.Errorf("PopulationLine() must be one line: %q", line)
+	}
+
+	t.Run("a log with nothing excluded reads 100%", func(t *testing.T) {
+		a := mustAssess(t, assessBandLog(t), BackendGateway, "shadow")
+		if a.Population.Fitted != 100 || a.Population.Adjudicated != 100 || a.Population.Other != 0 {
+			t.Fatalf("population = %+v, want 100 of 100 and nothing excluded", a.Population)
+		}
+		got := a.Population.PopulationLine()
+		if !strings.HasPrefix(got, "100 admit decisions of 100 adjudicated records (100.0%)") {
+			t.Errorf("PopulationLine() = %q, want the clean 100/100 head", got)
+		}
+		if strings.Contains(got, RateNotApplicable) {
+			t.Errorf("a fully fitted sample must not read n/a: %q", got)
+		}
+	})
+
+	t.Run("no adjudicated records at all is n/a without a share", func(t *testing.T) {
+		got := FitPopulation{}.PopulationLine()
+		if !strings.Contains(got, RateNotApplicable) || strings.Contains(got, "%") {
+			t.Errorf("PopulationLine() over an empty population = %q, want n/a and no percentage sign", got)
+		}
+		if !strings.Contains(got, NARreasonNothingFitted) {
+			t.Errorf("PopulationLine() = %q, want the %q reason", got, NARreasonNothingFitted)
+		}
+		if strings.Contains(got, "excluded from the fit") {
+			t.Errorf("an empty log has no exclusions to enumerate: %q", got)
+		}
+		if strings.Contains(got, "(n/a") {
+			t.Errorf("the n/a branch already carries its own parentheses: %q", got)
+		}
+	})
 }

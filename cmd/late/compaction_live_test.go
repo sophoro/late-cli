@@ -2122,3 +2122,104 @@ func layerIndex(env configenv.Environment, layer configenv.Layer) (int, bool) {
 	}
 	return 0, false
 }
+
+// --- the subagent continuation-summary gates (cmd/late side) ----------------
+
+// summaryTestBool hands a table a *bool for the tri-state `subagent-summary`
+// key. It is local to this file rather than a shared boolAddr so the file
+// compiles independently of whatever another file in the package happens to
+// define.
+func summaryTestBool(b bool) *bool { return &b }
+
+// TestSubagentSummaryFeatureGates pins the two PURE decisions that stand between
+// a subagent and a paid continuation digest: WHETHER the stage may run at all,
+// and WHICH model pays for it.
+//
+// The "may it run" question has exactly one answer in the program —
+// subagentSummaryEnabled — because the startup notice and the hook installation
+// both read it, so the line the user is shown can never disagree with the hook
+// that was actually wired. A second call site that re-derived the rule would be
+// free to get nil-was-false wrong, and every unset config in the field would
+// silently flip off.
+//
+// Both UNSET cases are the load-bearing ones: a nil config and an absent key are
+// the state every existing config file is in, and an empty `summary-model` is
+// what every existing run does, so those rows describe real behaviour rather
+// than a hypothetical — and continuationSummaryModel's fallback is the expensive
+// case (the digest re-reads the history it is condensing inside the turn that is
+// already the costly one), which is exactly why the named model wins.
+func TestSubagentSummaryFeatureGates(t *testing.T) {
+	enabledCases := []struct {
+		name string
+		cfg  *appconfig.Config
+		want bool
+	}{
+		// nil is a real state, not paranoia: a run that never loaded a config
+		// still has to answer this, and the accessor's contract is nil-means-on.
+		{"a nil config is on", nil, true},
+		{"an absent key is on", &appconfig.Config{}, true},
+		{"an explicit true is on", &appconfig.Config{SubagentSummary: summaryTestBool(true)}, true},
+		{"an explicit false is off", &appconfig.Config{SubagentSummary: summaryTestBool(false)}, false},
+	}
+	for _, tc := range enabledCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := subagentSummaryEnabled(tc.cfg); got != tc.want {
+				t.Errorf("subagentSummaryEnabled(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	const agentModel = "the-agents-own-model"
+	modelCases := []struct {
+		name  string
+		named string
+		want  string
+	}{
+		{"unset falls back to the agent's model", "", agentModel},
+		// Whitespace-only is how an unset key looks after a hand edit, and the
+		// trim is what stops a digest request naming " " as its model.
+		{"blank falls back to the agent's model", "   ", agentModel},
+		{"a named model wins", "cheap-model", "cheap-model"},
+	}
+	for _, tc := range modelCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := continuationSummaryModel(tc.named, agentModel); got != tc.want {
+				t.Errorf("continuationSummaryModel(%q, %q) = %q, want %q", tc.named, agentModel, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSubagentSummaryStartupLine pins what the user is told about the
+// continuation stage at startup.
+//
+// The disabled case must be the EMPTY string rather than a line saying "off":
+// the caller prints whatever it is handed, so any non-empty answer for a stage
+// that will never run advertises spend to a user who switched it off.
+//
+// The enabled case is checked twice on purpose. The exact string pins the
+// wording; the second case hands in a config that says 85 and requires 85 back,
+// which is the only assertion here proving the percent is READ from the config
+// rather than baked into the format. That is the whole reason `percent` is a
+// parameter of subagentSummaryStartupLine instead of a literal — a re-typed 70
+// would keep advertising 70 to a user who configured something else, and the
+// wording test above would still pass.
+func TestSubagentSummaryStartupLine(t *testing.T) {
+	if got := subagentSummaryStartupLine(false, (&appconfig.Config{}).ResolveSubagentSummaryPercent()); got != "" {
+		t.Errorf("the disabled startup line = %q, want the empty string", got)
+	}
+
+	const wantDefault = "subagent continuation summaries: on (at 70% of context)\n"
+	if got := subagentSummaryStartupLine(true, (&appconfig.Config{}).ResolveSubagentSummaryPercent()); got != wantDefault {
+		t.Errorf("the default startup line = %q, want %q", got, wantDefault)
+	}
+
+	configured := &appconfig.Config{SubagentSummaryPercent: 85}
+	line := subagentSummaryStartupLine(subagentSummaryEnabled(configured), configured.ResolveSubagentSummaryPercent())
+	if !strings.Contains(line, "85") {
+		t.Errorf("the startup line %q does not carry the configured percent 85", line)
+	}
+	if strings.Contains(line, "70") {
+		t.Errorf("the startup line %q still advertises the default 70 to a config that says 85", line)
+	}
+}

@@ -489,6 +489,15 @@ func (p *Pipeline) relocationArmed() (*Store, float64) {
 // pipeline, and every later call returns the output untouched without
 // touching the backend again.
 func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output string) (CompactResult, error) {
+	return p.compactToolOutput(ctx, toolName, output, "")
+}
+
+// compactToolOutput is CompactToolOutput's body with one extra piece of
+// context: the decline reason ("" when the rewrite applies). A non-empty
+// decline means "score and log, but do not touch the text" — see
+// MeasureToolResult for why report-only agents need that and why armedness
+// cannot express it.
+func (p *Pipeline) compactToolOutput(ctx context.Context, toolName, output string, decline string) (CompactResult, error) {
 	out := CompactResult{CompactText: output}
 	if p.IsStaleOnly() {
 		return out, nil
@@ -508,7 +517,7 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 		return out, nil
 	}
 
-	scores, err := p.ScoreToolOutput(ctx, toolName, output)
+	scores, err := p.scoreToolOutput(ctx, toolName, output, decline)
 	if err != nil && scores.Profiles == nil {
 		// Fail-open: keep the whole output verbatim. An auth rejection
 		// additionally disabled scoring for the rest of the session —
@@ -605,7 +614,25 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 		// tripwire decision is expressed entirely through the cleared elide
 		// flags, the re-ORed quarantines and out.Tripwire.)
 		out.Tripwire = TripwireMaxElideFraction
-		p.logTripwire(scores.TaskHash, totalTokens)
+		p.logTripwire(scores.TaskHash, totalTokens, decline)
+	}
+
+	// DECLINED: the apply policy forbids mutating this agent's tool results,
+	// so everything above (per-segment scoring, the shadow entries, the
+	// tripwire record) is the audit log of what WOULD have happened, and
+	// nothing below runs. Returning here means zero store writes (no
+	// full-output record, no run records), no pointer building, and no
+	// publishAdmission — deliberately: an admission event reports tokens
+	// saved and a new store size, and here both are zero because nothing was
+	// saved and the store never moved. The caller gets the original bytes.
+	//
+	// On a DISARMED pipeline this line is unreachable: the store check above
+	// already returned, so measuring there is byte-for-byte today's
+	// report-only behaviour.
+	if decline != "" {
+		out.Elided = nil
+		out.CompactText = output
+		return out, nil
 	}
 
 	// Profiling: the WHOLE output becomes one labelled record (the
@@ -824,6 +851,44 @@ func (p *Pipeline) CompactToolOutput(ctx context.Context, toolName, output strin
 		Tripwire:       out.Tripwire != "",
 	})
 	return out, nil
+}
+
+// DeclineReasonApplyPolicy is the ShadowEntry.Declined value written by
+// MeasureToolResult: the caller's apply policy (per-agent compaction — the
+// root stays report-only while subagents relocate) withheld the rewrite, so
+// every entry the pass logged is a would-have-been decision.
+const DeclineReasonApplyPolicy = "apply-policy"
+
+// MeasureToolResult scores one tool result and logs the decisions it WOULD
+// have made, then returns result unchanged: the rewrite is withheld by the
+// caller's apply policy. It is the declined half of per-agent compaction —
+// declining silently would erase the audit log report-only mode exists to
+// produce (the shadow lines -check-compaction, -compaction-assess and
+// -replay-shadow read), so scoring and logging stay intact and only the
+// mutation is dropped.
+//
+// Byte-identity is structural, not behavioural: the function returns its own
+// parameter, so no change to the callee — a future early return, a
+// half-applied compaction, an error — can ever alter what the agent sees.
+// Both return values of the underlying pass are discarded on purpose: the
+// error is fail-open (a measurement that could not score is not a tool
+// failure; CompactToolOutput's fail-open contract already guarantees the
+// original text), and the CompactResult describes elisions that did not
+// happen.
+//
+// Guard parity with the armed path is intentional: a stale-only pipeline, an
+// auth-poisoned pipeline, and an output under the gate's MinGateTokens each
+// still suppress scoring here exactly as they suppress elision, so a
+// measurement means "this is what the armed pass would have decided under the
+// same gate", not "the gate was bypassed to get a number". On a disarmed
+// pipeline the measurement also writes no store record, matching today's
+// report-only behaviour byte for byte.
+func (p *Pipeline) MeasureToolResult(ctx context.Context, toolName, result string) string {
+	if p == nil {
+		return result
+	}
+	_, _ = p.compactToolOutput(ctx, toolName, result, DeclineReasonApplyPolicy)
+	return result
 }
 
 // CompactToolResult adapts CompactToolOutput to the executor's

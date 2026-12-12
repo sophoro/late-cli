@@ -880,3 +880,224 @@ func TestShellTool_Description(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// read_file: subagent-scoped character cap
+// ---------------------------------------------------------------------------
+
+// readCtxWithAgent returns a context carrying an orchestrator id — the
+// discriminator read_file uses (common.MainAgentID for the root, "sub-N" or
+// "<type>-subagent-N" for a helper).
+func readCtxWithAgent(id string) context.Context {
+	return context.WithValue(context.Background(), common.OrchestratorIDKey, id)
+}
+
+// readBigFile writes a file of n lines of ~60 chars each and returns the path
+// with the raw lines (no line numbers). The trailing "" element mirrors what
+// read_file itself sees: strings.Split on content that ends with "\n" yields a
+// final empty line, so this slice is 1:1 with the tool's line numbering.
+func readBigFile(t *testing.T, name string, n int) (string, []string) {
+	t.Helper()
+	lines := make([]string, 0, n+1)
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		l := fmt.Sprintf("This is line %d and it contains some text to fill up space.", i)
+		lines = append(lines, l)
+		sb.WriteString(l + "\n")
+	}
+	lines = append(lines, "")
+	path := filepath.ToSlash(filepath.Join(t.TempDir(), name))
+	if err := os.WriteFile(path, []byte(sb.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path, lines
+}
+
+// legacyReadOutput is read_file's behaviour at HEAD reproduced verbatim: every
+// "N|content\n" line that still fits under maxReadFileChars, then the bare
+// "... (output truncated)" notice. It is deliberately an independent
+// reimplementation so it can pin the root output byte for byte.
+func legacyReadOutput(lines []string) string {
+	var sb strings.Builder
+	for i, l := range lines {
+		lineStr := fmt.Sprintf("%d|%s\n", i+1, l)
+		if sb.Len()+len(lineStr) > maxReadFileChars {
+			sb.WriteString("... (output truncated)")
+			break
+		}
+		sb.WriteString(lineStr)
+	}
+	return sb.String()
+}
+
+// fitUnder returns the prefix of "N|content\n" lines (starting at line `from`)
+// that fits under maxChars, and the last line number it managed to carry.
+func fitUnder(lines []string, maxChars, from int) (string, int) {
+	var sb strings.Builder
+	last := from - 1
+	for i := from - 1; i < len(lines); i++ {
+		lineStr := fmt.Sprintf("%d|%s\n", i+1, lines[i])
+		if sb.Len()+len(lineStr) > maxChars {
+			break
+		}
+		sb.WriteString(lineStr)
+		last = i + 1
+	}
+	return sb.String(), last
+}
+
+func TestReadFileTool_RootCapAndNoticeAreByteIdenticalToHead(t *testing.T) {
+	path, lines := readBigFile(t, "large_root.txt", 1000) // ~59k chars > maxReadFileChars
+
+	tool := NewReadFileTool()
+	got, err := tool.Execute(readCtxWithAgent(common.MainAgentID), json.RawMessage(`{"path": "`+path+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := legacyReadOutput(lines); got != want {
+		t.Errorf("root read changed: got %d bytes ending %q, want %d bytes ending %q",
+			len(got), got[max(0, len(got)-40):], len(want), want[max(0, len(want)-40):])
+	}
+	if !strings.HasSuffix(got, "... (output truncated)") {
+		t.Errorf("root notice must stay exactly %q, got tail %q", "... (output truncated)", got[max(0, len(got)-60):])
+	}
+	if len(got) > maxReadFileChars+len("... (output truncated)") {
+		t.Errorf("root output %d chars exceeds maxReadFileChars %d + notice", len(got), maxReadFileChars)
+	}
+	if len(got) <= subagentMaxReadFileChars {
+		t.Errorf("root read was shrunk to the subagent cap: %d chars (cap %d)", len(got), subagentMaxReadFileChars)
+	}
+	for _, forbidden := range []string{"start_line", "end_line", "subagentMaxReadFileChars", "[[elided"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("root notice must not mention %q (notice unchanged at HEAD), got tail %q", forbidden, got[max(0, len(got)-200):])
+		}
+	}
+}
+
+// A context without an orchestrator id must behave like the root, never like a
+// helper: silently shrinking the orchestrator's reads is the regression this
+// guards.
+func TestReadFileTool_NoOrchestratorIDFailsOpenToRootCap(t *testing.T) {
+	path, lines := readBigFile(t, "large_no_id.txt", 1000)
+
+	tool := NewReadFileTool()
+	root, err := tool.Execute(readCtxWithAgent(common.MainAgentID), json.RawMessage(`{"path": "`+path+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := tool.Execute(context.Background(), json.RawMessage(`{"path": "`+path+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if bare != root {
+		t.Errorf("empty orchestrator id did not fail open to the root cap: got %d bytes, root %d bytes", len(bare), len(root))
+	}
+	if bare != legacyReadOutput(lines) {
+		t.Errorf("empty orchestrator id diverged from HEAD behaviour")
+	}
+}
+
+func TestReadFileTool_SubagentReadUsesSmallerCapWithActionableNotice(t *testing.T) {
+	path, lines := readBigFile(t, "large_sub.txt", 1000)
+
+	tool := NewReadFileTool()
+	root, err := tool.Execute(readCtxWithAgent(common.MainAgentID), json.RawMessage(`{"path": "`+path+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, agentID := range []string{"sub-1", "coder-subagent-7"} {
+		got, err := tool.Execute(readCtxWithAgent(agentID), json.RawMessage(`{"path": "`+path+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantBody, last := fitUnder(lines, subagentMaxReadFileChars, 1)
+		if !strings.HasPrefix(got, wantBody) {
+			t.Errorf("%s: body is not the first %d chars' worth of lines (%d lines shown, %d chars)",
+				agentID, subagentMaxReadFileChars, last, len(wantBody))
+		}
+		notice := got[len(wantBody):]
+		if len(wantBody) > subagentMaxReadFileChars {
+			t.Errorf("%s: body %d chars exceeds subagent cap %d", agentID, len(wantBody), subagentMaxReadFileChars)
+		}
+		if len(got) >= len(root) {
+			t.Errorf("%s: subagent read %d chars is not smaller than root read %d chars", agentID, len(got), len(root))
+		}
+		if strings.Contains(got, "... (output truncated)") {
+			t.Errorf("%s: subagent must get the actionable notice, not the root one", agentID)
+		}
+
+		// The notice has to name both range parameters, both caps, and say
+		// that nothing was relocated.
+		for _, want := range []string{
+			`"start_line"`, `"end_line"`,
+			"subagentMaxReadFileChars",
+			fmt.Sprintf("%d", subagentMaxReadFileChars),
+			fmt.Sprintf("%d", maxReadFileChars),
+			"[[elided",
+		} {
+			if !strings.Contains(notice, want) {
+				t.Errorf("%s: notice missing %q\nnotice: %s", agentID, want, notice)
+			}
+		}
+
+		// And it has to hand back a concrete next range: the first dropped
+		// line, plus an end that itself fits under the cap.
+		nextStart := last + 1
+		if !strings.Contains(notice, fmt.Sprintf(`"start_line": %d`, nextStart)) {
+			t.Errorf("%s: notice does not name the concrete next start_line %d\nnotice: %s", agentID, nextStart, notice)
+		}
+		_, nextEnd := fitUnder(lines, subagentMaxReadFileChars, nextStart)
+		if nextEnd <= last {
+			t.Fatalf("%s: test setup: next range is empty (last=%d nextEnd=%d)", agentID, last, nextEnd)
+		}
+		if !strings.Contains(notice, fmt.Sprintf(`"end_line": %d`, nextEnd)) {
+			t.Errorf("%s: notice does not name a next end_line that fits the cap (%d)\nnotice: %s", agentID, nextEnd, notice)
+		}
+		// How much was dropped must be stated in lines, and match reality.
+		if !strings.Contains(notice, fmt.Sprintf("%d lines", len(lines)-last)) {
+			t.Errorf("%s: notice does not state the %d dropped lines\nnotice: %s", agentID, len(lines)-last, notice)
+		}
+
+		// Following the notice's own advice must actually return more lines
+		// and must not be truncated again.
+		args := json.RawMessage(fmt.Sprintf(`{"path": %q, "start_line": %d, "end_line": %d}`, path, nextStart, nextEnd))
+		followUp, err := tool.Execute(readCtxWithAgent(agentID), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(followUp, "truncated") {
+			t.Errorf("%s: the range the notice told me to read came back truncated anyway:\n%s", agentID, followUp)
+		}
+		if !strings.HasPrefix(followUp, fmt.Sprintf("%d|", nextStart)) {
+			t.Errorf("%s: follow-up read does not start at line %d:\n%s", agentID, nextStart, followUp[:min(80, len(followUp))])
+		}
+		if !strings.Contains(followUp, fmt.Sprintf("%d|", nextEnd)) {
+			t.Errorf("%s: follow-up read does not reach line %d", agentID, nextEnd)
+		}
+	}
+}
+
+func TestReadFileTool_SubagentSmallReadIsVerbatim(t *testing.T) {
+	path, lines := readBigFile(t, "small_sub.txt", 100) // ~6k chars, under both caps
+
+	body, last := fitUnder(lines, subagentMaxReadFileChars, 1)
+	if last != len(lines) {
+		t.Fatalf("test setup: file should fit under the subagent cap, got %d of %d lines", last, len(lines))
+	}
+
+	tool := NewReadFileTool()
+	got, err := tool.Execute(readCtxWithAgent("coder-subagent-2"), json.RawMessage(`{"path": "`+path+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != body {
+		t.Errorf("small subagent read was not verbatim: got %d chars, want %d", len(got), len(body))
+	}
+	if strings.Contains(got, "truncat") {
+		t.Errorf("no notice expected under the cap, got: %s", got[max(0, len(got)-200):])
+	}
+}

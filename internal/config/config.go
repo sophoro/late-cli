@@ -149,6 +149,21 @@ const (
 	MaxCompactionHandoffPercent     = 90
 )
 
+// DefaultSubagentSummaryPercent is the context-usage percentage at which a
+// subagent condenses its own history and keeps working. It sits BELOW
+// DefaultCompactionHandoffPercent on purpose: the summariser request has to
+// fit in the window it is summarising, so condensing has to start before the
+// termination threshold, not at it. The band is wide (40..90) rather than
+// capped at 80 because the handoff threshold itself is configurable up to 90,
+// and a user who raised it must still have a legal level under it; below 40 a
+// subagent would throw away reasoning its current turn still needs while it
+// has ample room left.
+const (
+	DefaultSubagentSummaryPercent = 70
+	MinSubagentSummaryPercent     = 40
+	MaxSubagentSummaryPercent     = 90
+)
+
 // DefaultCompactionMinFreedPercent is the share of the model's context window
 // (as a percentage) that one compaction pass must reclaim for another pass —
 // or a retried request — to be worth paying for. A pass that mutates history
@@ -202,6 +217,24 @@ const CompactionBackendOffline = "offline"
 // un-scored while superseded/stale outputs, prior reasoning, and old write
 // args compact losslessly into Store and remain recoverable via expand/recall.
 const CompactionBackendStale = "stale"
+
+// Compaction degrade modes (what compaction does when the scoring backend is
+// unreachable). The effective value is resolved by ResolveCompactionDegrade:
+// config.json compaction-degrade > DefaultCompactionDegrade.
+const (
+	// CompactionDegradeLossy keeps relocating on the built-in rules scorer:
+	// less accurate about what is safe to move, but it still frees space, so
+	// the agent keeps working.
+	CompactionDegradeLossy = "lossy"
+	// CompactionDegradeOff reproduces the original behaviour — downgrade to
+	// report-only and continue, which frees nothing and usually ends in
+	// context exhaustion far from the cause.
+	CompactionDegradeOff = "off"
+)
+
+// DefaultCompactionDegrade is the compaction-degrade default: keep working on
+// the built-in rules scorer rather than stop freeing space.
+const DefaultCompactionDegrade = CompactionDegradeLossy
 
 // DefaultCompactionInjectionThresholdPercent is the injection-probability
 // quarantine threshold (as a percentage) when config.json does not set
@@ -295,6 +328,57 @@ type Config struct {
 	// warn and fall back to DefaultCompactionMode (see
 	// ResolveCompactionMode).
 	CompactionMode string `json:"compaction-mode,omitempty"`
+
+	// SubagentCompactionMode is the compaction mode subagents are told to
+	// use when it differs from the root's: the documented default is
+	// CompactionModeEnabled, so a coding subagent gets real relocation
+	// (pointers + expand) while the root conversation stays on
+	// CompactionModeShadow's report-only behaviour. Empty (unset) means "no
+	// split": every agent follows the resolved global mode, so nothing
+	// changes for existing configs. Resolved per agent by CompactionModeFor;
+	// the --compaction-mode CLI flag does not write this key.
+	SubagentCompactionMode string `json:"subagent-compaction-mode,omitempty"`
+
+	// SubagentSummary decides what a subagent does when it is close to its
+	// context ceiling: condense its own history and KEEP WORKING (true), or
+	// run the terminating no-tools handoff turn and exit (false). It is a
+	// *bool because the default is true and a plain bool could not tell "the
+	// user turned it off" from "the file never said anything" — omitempty
+	// would drop a false and the user's explicit choice would vanish on the
+	// next SaveConfig. nil (unset) means true: keeping work moving is the
+	// behaviour a subagent gets out of the box, so it must not need
+	// configuring. Read it through SubagentSummaryEnabled, which states the
+	// nil case once.
+	SubagentSummary *bool `json:"subagent-summary,omitempty"`
+
+	// SubagentSummaryPercent is the context-usage percentage at which that
+	// self-condensing pass runs. It is deliberately BELOW the 80%
+	// CompactionHandoffPercent termination threshold rather than at it: the
+	// summariser call that produces the digest has to fit inside the very
+	// window being summarised, so a pass started at the termination level
+	// has no room left for its own request and fails at the moment it was
+	// meant to help. 0 (unset) means DefaultSubagentSummaryPercent (70);
+	// values outside MinSubagentSummaryPercent..MaxSubagentSummaryPercent are
+	// clamped, not discarded (see ResolveSubagentSummaryPercent).
+	SubagentSummaryPercent int `json:"subagent-summary-percent,omitempty"`
+
+	// SummaryModel names the model the condensing turns are sent to. Empty
+	// reuses the agent's own model. THIS is the field where a cheap model
+	// belongs: condensing runs inside a turn that is already the expensive
+	// one (it re-reads the whole history it is summarising) and its output
+	// only has to be a faithful digest, not the next correct edit — paying
+	// frontier prices for it doubles the cost of the turn that was already
+	// straining the window. It changes nothing about which model does the
+	// actual coding.
+	SummaryModel string `json:"summary-model,omitempty"`
+
+	// CompactionDegrade decides what compaction does when the scoring backend is
+	// unreachable. "lossy" (default) keeps relocating on the built-in rules scorer:
+	// less accurate about what is safe to move, but it still frees space, so the
+	// agent keeps working. "off" reproduces today's behaviour — downgrade to
+	// report-only and continue, which frees nothing and usually ends in context
+	// exhaustion far from the cause.
+	CompactionDegrade string `json:"compaction-degrade,omitempty"`
 
 	// JevAutocompact enables the automatic full-history context compaction
 	// (the /jev-compact-context flow): when the focused agent's context
@@ -486,6 +570,10 @@ func (c *Config) Clone() *Config {
 	if c.CompactionQuarantineRejected != nil {
 		v := *c.CompactionQuarantineRejected
 		out.CompactionQuarantineRejected = &v
+	}
+	if c.SubagentSummary != nil {
+		v := *c.SubagentSummary
+		out.SubagentSummary = &v
 	}
 	if c.ShowInfoBar != nil {
 		v := *c.ShowInfoBar
@@ -816,6 +904,30 @@ func ResolveCompactionMode(cfg *Config) (mode string, warning string) {
 			cfg.CompactionMode, DefaultCompactionMode)
 }
 
+// CompactionModeFor returns the compaction mode one agent should be told to
+// use, given the per-agent subagent-compaction-mode value and the already
+// resolved global mode. The split exists because subagents share one process
+// and one compaction pipeline with the root: the decision is made per call
+// downstream, so this function only resolves what each agent should be told.
+//
+// Precedence mirrors the documented flag > config > default rule: a set and
+// valid subagentMode wins, an unset one (the default) returns globalMode
+// verbatim so children follow the root exactly as today, and a set but invalid
+// one returns globalMode with a warning naming the bad value, the accepted
+// vocabulary and the key to fix — the ResolveCompactionMode pattern. cfg is
+// accepted for the resolver shape and is not consulted: both inputs the
+// decision needs are passed explicitly.
+func CompactionModeFor(cfg *Config, subagentMode string, globalMode string) (mode string, warning string) {
+	if subagentMode == "" {
+		return globalMode, ""
+	}
+	if IsValidCompactionMode(subagentMode) {
+		return subagentMode, ""
+	}
+	return globalMode, fmt.Sprintf("ignoring invalid config.json subagent-compaction-mode %q (known values: %q, %q, %q); using %q",
+		subagentMode, CompactionModeOff, CompactionModeShadow, CompactionModeEnabled, globalMode)
+}
+
 // ResolveAutocompact returns the effective JEV auto-compaction switch and
 // threshold percentage, mirroring ResolveCompactionThreshold's invalid-value
 // pattern: percent 0 (unset) means DefaultJevAutocompactPercent, values in
@@ -854,6 +966,40 @@ func ResolveCompactionHandoffPercent(cfg *Config) (int, string) {
 	return DefaultCompactionHandoffPercent,
 		fmt.Sprintf("compaction-handoff-percent %d is out of range (%d..%d); using default %d",
 			cfg.CompactionHandoffPercent, MinCompactionHandoffPercent, MaxCompactionHandoffPercent, DefaultCompactionHandoffPercent)
+}
+
+// SubagentSummaryEnabled reports whether a subagent running out of context may
+// condense its own history and keep working instead of terminating. nil
+// (unset) means true — this is the behaviour the user gets out of the box, so
+// the nil case is stated once here instead of at every call site — and a nil
+// config means the same. An explicit false is the user's choice to keep the
+// old summarise-then-exit handoff and is honored exactly.
+func (c *Config) SubagentSummaryEnabled() bool {
+	return c == nil || c.SubagentSummary == nil || *c.SubagentSummary
+}
+
+// ResolveSubagentSummaryPercent returns the context-usage percentage at which
+// a subagent condenses its own history: 0 (unset) means
+// DefaultSubagentSummaryPercent (70), values inside
+// MinSubagentSummaryPercent..MaxSubagentSummaryPercent (40..90) are honored
+// as-is, and anything else is CLAMPED to the nearest end of that band rather
+// than falling back to the default. Clamping is deliberate: an out-of-range
+// value here states a direction ("sooner" / "later") and a hand edit one key
+// away from compaction-handoff-percent is easy to overshoot, so restoring 70
+// would quietly undo what the user asked for while the clamped value still
+// keeps the pass inside the window that has to hold both the digest request
+// and the work that follows it.
+func (c *Config) ResolveSubagentSummaryPercent() int {
+	if c == nil || c.SubagentSummaryPercent == 0 {
+		return DefaultSubagentSummaryPercent
+	}
+	if c.SubagentSummaryPercent < MinSubagentSummaryPercent {
+		return MinSubagentSummaryPercent
+	}
+	if c.SubagentSummaryPercent > MaxSubagentSummaryPercent {
+		return MaxSubagentSummaryPercent
+	}
+	return c.SubagentSummaryPercent
 }
 
 // ResolveCompactionMinFreedPercent returns the effective minimum-freed floor:
@@ -988,6 +1134,30 @@ func ResolveCompactionBackend(cfg *Config) (backend string, warning string) {
 	}
 	return "", fmt.Sprintf("ignoring invalid config.json compaction-backend %q (known values: %s, %s); resolving the backend from the environment",
 		cfg.CompactionBackend, CompactionBackendOffline, CompactionBackendStale)
+}
+
+// IsValidCompactionDegrade reports whether degrade is one of the accepted
+// compaction-degrade values (lossy, off).
+func IsValidCompactionDegrade(degrade string) bool {
+	return degrade == CompactionDegradeLossy || degrade == CompactionDegradeOff
+}
+
+// ResolveCompactionDegrade returns the effective compaction-degrade value and
+// a warning string, mirroring ResolveCompactionMode's shape and warning voice:
+// unset (or a nil config) means DefaultCompactionDegrade with no warning, a
+// valid value is honored as-is, and anything else falls back to the default
+// with a warning naming the bad value, the accepted vocabulary and the key to
+// fix.
+func ResolveCompactionDegrade(cfg *Config) (mode string, warning string) {
+	if cfg == nil || cfg.CompactionDegrade == "" {
+		return DefaultCompactionDegrade, ""
+	}
+	if IsValidCompactionDegrade(cfg.CompactionDegrade) {
+		return cfg.CompactionDegrade, ""
+	}
+	return DefaultCompactionDegrade,
+		fmt.Sprintf("ignoring invalid config.json compaction-degrade %q (known values: %q, %q); using %q",
+			cfg.CompactionDegrade, CompactionDegradeLossy, CompactionDegradeOff, DefaultCompactionDegrade)
 }
 
 // ResolveCompactionCacheEconomics resolves the optional cache break-even guard

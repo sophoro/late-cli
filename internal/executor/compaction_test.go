@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"late/internal/client"
+	"late/internal/common"
 	"late/internal/compaction"
 	"late/internal/session"
 	"late/internal/tool"
@@ -122,7 +124,15 @@ func newCompactionSession(t *testing.T, store *compaction.Store) *session.Sessio
 // result message that entered history.
 func callTool(t *testing.T, sess *session.Session, id, name, args string) string {
 	t.Helper()
-	err := ExecuteToolCalls(context.Background(), sess, []client.ToolCall{
+	return callToolCtx(t, context.Background(), sess, id, name, args)
+}
+
+// callToolCtx is callTool with an explicit context, so a test can carry the
+// orchestrator id (common.OrchestratorIDKey) that ExecuteToolCalls resolves
+// the per-agent compaction apply policy from.
+func callToolCtx(t *testing.T, ctx context.Context, sess *session.Session, id, name, args string) string {
+	t.Helper()
+	err := ExecuteToolCalls(ctx, sess, []client.ToolCall{
 		{ID: id, Function: client.FunctionCall{Name: name, Arguments: args}},
 	}, nil)
 	if err != nil {
@@ -507,4 +517,527 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// --- Per-agent compaction apply policy -------------------------------------
+
+// ctxForAgent tags ctx with the orchestrator id a real run carries for one
+// agent (root: common.MainAgentID, children: "sub-N") — the same injection
+// internal/orchestrator/base.go does before ExecuteToolCalls.
+func ctxForAgent(id string) context.Context {
+	return context.WithValue(context.Background(), common.OrchestratorIDKey, id)
+}
+
+// denyRootApply is the split the product chose: the root's tool results must
+// never be mutated (it stays report-only, byte-identical to shadow), while
+// every subagent's may be relocated.
+func denyRootApply(agentID string) bool { return agentID != common.MainAgentID }
+
+// recordingCompactor is a ToolResultCompactor stub that records every call it
+// receives (tool name plus the exact result handed in) and answers with out.
+// It also implements ToolCallObserver, so the same stub can prove the
+// supersession observation stays unconditional even for an agent whose apply
+// answer is false.
+type recordingCompactor struct {
+	mu          sync.Mutex
+	calls       []recordedCompaction
+	observedIDs []string
+	out         string
+}
+
+type recordedCompaction struct{ toolName, result string }
+
+func (r *recordingCompactor) CompactToolResult(_ context.Context, toolName, result string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, recordedCompaction{toolName: toolName, result: result})
+	if r.out == "" {
+		return result
+	}
+	return r.out
+}
+
+func (r *recordingCompactor) ObserveToolCall(callID, _, _ string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observedIDs = append(r.observedIDs, callID)
+}
+
+func (r *recordingCompactor) recorded() []recordedCompaction {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedCompaction(nil), r.calls...)
+}
+
+func (r *recordingCompactor) observed() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.observedIDs...)
+}
+
+// resetCompactionHooks clears both process-wide hooks after a test, so a
+// policy installed here can never leak into another test of the package.
+func resetCompactionHooks() {
+	SetToolResultCompactor(nil)
+	SetCompactionApplyPolicy(nil)
+}
+
+// TestMaybeCompactToolResult_PerAgentApplyPolicy is the split itself: with a
+// policy denying the root and allowing everyone else, the root's oversized
+// result comes back byte-identical AND is never handed to the compactor, while
+// a child's identical result is handed over unchanged and its replacement is
+// what the executor returns.
+func TestMaybeCompactToolResult_PerAgentApplyPolicy(t *testing.T) {
+	stub := &recordingCompactor{out: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != big {
+		t.Errorf("root result was mutated by a policy that forbids it:\n got %q\nwant %q",
+			truncateForTest(got), truncateForTest(big))
+	}
+	if rec := stub.recorded(); len(rec) != 0 {
+		t.Errorf("root result was offered to the compactor despite the policy: %d call(s)", len(rec))
+	}
+
+	if got := maybeCompactToolResult(ctxForAgent("sub-1"), "bash", big); got != "RELOCATED" {
+		t.Errorf("subagent result was not compacted: got %q, want the compactor's replacement", truncateForTest(got))
+	}
+	rec := stub.recorded()
+	if len(rec) != 1 {
+		t.Fatalf("compactor calls = %d, want exactly the one subagent result", len(rec))
+	}
+	if rec[0].toolName != "bash" {
+		t.Errorf("compactor was handed tool %q, want %q", rec[0].toolName, "bash")
+	}
+	if rec[0].result != big {
+		t.Errorf("compactor input differs from the original result:\n got %q\nwant %q",
+			truncateForTest(rec[0].result), truncateForTest(big))
+	}
+}
+
+// TestMaybeCompactToolResult_NoApplyPolicyIsTodayBehaviour is the
+// no-regression pin: with NO policy installed, whether a result is mutated is
+// whatever the installed compactor does — for the root, for a subagent and for
+// a context carrying no orchestrator id at all. Removing a policy restores it.
+func TestMaybeCompactToolResult_NoApplyPolicyIsTodayBehaviour(t *testing.T) {
+	stub := &recordingCompactor{out: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(nil)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+
+	for _, ctx := range []context.Context{
+		ctxForAgent(common.MainAgentID),
+		ctxForAgent("sub-1"),
+		context.Background(), // no orchestrator id at all
+	} {
+		if got := maybeCompactToolResult(ctx, "bash", big); got != "RELOCATED" {
+			t.Errorf("agent %q: got %q, want the compactor's replacement (an unset policy must change nothing)",
+				common.GetOrchestratorID(ctx), truncateForTest(got))
+		}
+	}
+	if rec := stub.recorded(); len(rec) != 3 {
+		t.Errorf("compactor calls = %d, want 3 (one per agent ctx)", len(rec))
+	}
+
+	// Installing and then removing a policy is back to today, not to "off".
+	SetCompactionApplyPolicy(denyRootApply)
+	SetCompactionApplyPolicy(nil)
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != "RELOCATED" {
+		t.Errorf("after removing the policy the root stayed report-only: got %q", truncateForTest(got))
+	}
+}
+
+// TestMaybeCompactToolResult_ExemptionsAndFloorPrecedeThePolicy pins that the
+// expand/recall exemption and the size floor short-circuit BEFORE the policy
+// is consulted: those results are never offered to the compactor for any agent
+// or policy, and a policy installed for a subagent does not lower the floor.
+func TestMaybeCompactToolResult_ExemptionsAndFloorPrecedeThePolicy(t *testing.T) {
+	stub := &recordingCompactor{out: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+	cases := []struct {
+		name   string
+		policy func(agentID string) bool
+	}{
+		{"unset policy", nil},
+		{"deny root", denyRootApply},
+		{"allow everything", func(string) bool { return true }},
+	}
+	for _, tc := range cases {
+		SetCompactionApplyPolicy(tc.policy)
+		for _, id := range []string{common.MainAgentID, "sub-3"} {
+			for _, toolName := range []string{tool.ExpandToolName, tool.RecallToolName} {
+				if got := maybeCompactToolResult(ctxForAgent(id), toolName, big); got != big {
+					t.Errorf("%s/%s/%s: exempt result was changed to %q", tc.name, id, toolName, truncateForTest(got))
+				}
+			}
+			small := strings.Repeat("y", MinCompactToolResultChars)
+			if got := maybeCompactToolResult(ctxForAgent(id), "bash", small); got != small {
+				t.Errorf("%s/%s: result at the size floor was changed to %q", tc.name, id, truncateForTest(got))
+			}
+		}
+	}
+	if rec := stub.recorded(); len(rec) != 0 {
+		t.Errorf("compactor was called %d time(s) for exempt/under-floor results, want 0", len(rec))
+	}
+}
+
+// TestExecuteToolCalls_PerAgentApplyPolicySplit is the end-to-end half: through
+// the real tool loop the ROOT's oversized result enters history byte-identical
+// while a SUBAGENT's is replaced by the compactor's output — and BOTH calls
+// still reach the shared supersession observer, because observation is not
+// gated by the apply policy.
+func TestExecuteToolCalls_PerAgentApplyPolicySplit(t *testing.T) {
+	stub := &recordingCompactor{out: "[[relocated]]"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+
+	sess := newCompactionSession(t, compaction.NewStore())
+	output := largeDumpOutput(8)
+
+	root := callToolCtx(t, ctxForAgent(common.MainAgentID), sess, "call_root", "large_dump", "{}")
+	if root != output {
+		t.Errorf("root history result was mutated:\n got %q\nwant the byte-identical output %q",
+			truncateForTest(root), truncateForTest(output))
+	}
+	child := callToolCtx(t, ctxForAgent("sub-1"), sess, "call_sub", "large_dump", "{}")
+	if child != "[[relocated]]" {
+		t.Errorf("subagent history result = %q, want the compactor's replacement", truncateForTest(child))
+	}
+
+	rec := stub.recorded()
+	if len(rec) != 1 || rec[0].result != output {
+		t.Errorf("compactor saw %+v, want exactly the subagent's original result", rec)
+	}
+	if got := stub.observed(); len(got) != 2 || got[0] != "call_root" || got[1] != "call_sub" {
+		t.Errorf("supersession observations = %v, want [call_root call_sub] — the shared index must keep receiving every agent's calls", got)
+	}
+}
+
+// TestMaybeCompactToolResult_ApplyPolicyRace hammers the two hooks from many
+// goroutines (the root and several subagents read them concurrently) while the
+// policy is swapped under its own lock. Under -race this is what pins that the
+// plain func-pointer copy is race-clean; every answer must be one of the two
+// legal outcomes, never a torn read.
+func TestMaybeCompactToolResult_ApplyPolicyRace(t *testing.T) {
+	stub := &recordingCompactor{out: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := ctxForAgent(common.MainAgentID)
+			for n := 0; n < 200; n++ {
+				if got := maybeCompactToolResult(ctx, "bash", big); got != big && got != "RELOCATED" {
+					t.Errorf("unexpected answer while the policy was being swapped: %q", truncateForTest(got))
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for n := 0; n < 200; n++ {
+			if n%2 == 0 {
+				SetCompactionApplyPolicy(denyRootApply)
+			} else {
+				SetCompactionApplyPolicy(nil)
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// --- Report-only MEASUREMENT of declined results ----------------------------
+
+// measuringCompactor is a compaction stub implementing BOTH ToolResultCompactor
+// and the optional ToolResultMeasurer. It records every call with the exact
+// bytes handed in, and answers each hook with its own canned string
+// (compactOut / measureOut), so a test can tell which path ran AND prove that
+// the executor throws the measurer's return value away.
+type measuringCompactor struct {
+	mu         sync.Mutex
+	compacted  []recordedCompaction
+	measured   []recordedCompaction
+	compactOut string
+	measureOut string
+}
+
+// The reference shape for the deny path is "both hooks present"; the existing
+// stubs stay single-method, which is exactly what the optional interface must
+// tolerate.
+var (
+	_ ToolResultCompactor = (*measuringCompactor)(nil)
+	_ ToolResultMeasurer  = (*measuringCompactor)(nil)
+	_ ToolResultCompactor = compactorFunc(nil)
+)
+
+func (m *measuringCompactor) CompactToolResult(_ context.Context, toolName, result string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.compacted = append(m.compacted, recordedCompaction{toolName: toolName, result: result})
+	if m.compactOut == "" {
+		return result
+	}
+	return m.compactOut
+}
+
+func (m *measuringCompactor) MeasureToolResult(_ context.Context, toolName, result string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.measured = append(m.measured, recordedCompaction{toolName: toolName, result: result})
+	if m.measureOut == "" {
+		return result
+	}
+	return m.measureOut
+}
+
+// calls snapshots the recorded calls of both hooks (compacted first).
+func (m *measuringCompactor) calls() (compacted, measured []recordedCompaction) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]recordedCompaction(nil), m.compacted...),
+		append([]recordedCompaction(nil), m.measured...)
+}
+
+// TestMaybeCompactToolResult_DeclinedResultIsMeasuredNotRewritten is the fix:
+// a DENIED agent is measured, not skipped. Its history text comes back
+// byte-identical and CompactToolResult is never reached, but the audit record
+// still happens — MeasureToolResult exactly once, with the exact bytes and the
+// real tool name. The allowed agent keeps the old path untouched: rewrite, and
+// no measurement bolted on top.
+func TestMaybeCompactToolResult_DeclinedResultIsMeasuredNotRewritten(t *testing.T) {
+	stub := &measuringCompactor{compactOut: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != big {
+		t.Errorf("root result was rewritten by a policy that forbids it:\n got %q\nwant %q",
+			truncateForTest(got), truncateForTest(big))
+	}
+	compacted, measured := stub.calls()
+	if len(compacted) != 0 {
+		t.Errorf("declined result was handed to CompactToolResult anyway: %d call(s)", len(compacted))
+	}
+	if len(measured) != 1 {
+		t.Fatalf("MeasureToolResult calls = %d, want exactly 1 — a declined agent must still write its audit record", len(measured))
+	}
+	if measured[0].toolName != "bash" {
+		t.Errorf("MeasureToolResult was told the tool was %q, want %q", measured[0].toolName, "bash")
+	}
+	if measured[0].result != big {
+		t.Errorf("MeasureToolResult input differs from the original result:\n got %q\nwant %q",
+			truncateForTest(measured[0].result), truncateForTest(big))
+	}
+
+	// The allowed agent must NOT pay a second, redundant pass.
+	if got := maybeCompactToolResult(ctxForAgent("sub-1"), "bash", big); got != "RELOCATED" {
+		t.Errorf("subagent result was not compacted: got %q, want the compactor's replacement", truncateForTest(got))
+	}
+	compacted, measured = stub.calls()
+	if len(compacted) != 1 || compacted[0].result != big || compacted[0].toolName != "bash" {
+		t.Errorf("CompactToolResult calls = %+v, want exactly the subagent's original result", compacted)
+	}
+	if len(measured) != 1 {
+		t.Errorf("MeasureToolResult calls = %d after an ALLOWED result, want it unchanged at 1 — measuring is the deny path only", len(measured))
+	}
+}
+
+// TestMaybeCompactToolResult_DeclinedGuardsPrecedeMeasurement pins that the
+// exemption and the size floor short-circuit before the policy and therefore
+// before measurement too: a declined agent whose result was never going to be
+// offered must not conjure a scoring round trip, and a nil compactor with a
+// denying policy must not panic on the type assertion.
+func TestMaybeCompactToolResult_DeclinedGuardsPrecedeMeasurement(t *testing.T) {
+	stub := &measuringCompactor{}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+	small := strings.Repeat("y", MinCompactToolResultChars)
+	cases := []struct{ desc, toolName, result string }{
+		{"expand result", tool.ExpandToolName, big},
+		{"recall result", tool.RecallToolName, big},
+		{"result at the size floor", "bash", small},
+	}
+	for _, tc := range cases {
+		if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), tc.toolName, tc.result); got != tc.result {
+			t.Errorf("%s was changed to %q", tc.desc, truncateForTest(got))
+		}
+	}
+
+	// No compactor at all: the deny path's type assertion must be nil-safe.
+	SetToolResultCompactor(nil)
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != big {
+		t.Errorf("nil compactor with a denying policy returned %q, want the original", truncateForTest(got))
+	}
+
+	if _, measured := stub.calls(); len(measured) != 0 {
+		t.Errorf("MeasureToolResult calls = %d, want 0: the guards short-circuit before any measurement", len(measured))
+	}
+}
+
+// TestMaybeCompactToolResult_DeclinedWithoutMeasurerIsUnchanged covers the
+// non-implementors: a compactor with ONLY ToolResultCompactor behaves exactly
+// as before — a declined result is a plain pass-through with no panic and no
+// measurement attempted — and the allowed path keeps working, so the optional
+// interface never becomes a requirement.
+func TestMaybeCompactToolResult_DeclinedWithoutMeasurerIsUnchanged(t *testing.T) {
+	// The premise of this test, asserted rather than assumed: these stubs do
+	// NOT implement the optional interface.
+	if _, ok := interface{}(&recordingCompactor{}).(ToolResultMeasurer); ok {
+		t.Fatal("recordingCompactor implements ToolResultMeasurer; this test no longer pins the non-implementor path")
+	}
+	if _, ok := interface{}(compactorFunc(nil)).(ToolResultMeasurer); ok {
+		t.Fatal("compactorFunc implements ToolResultMeasurer; this test no longer pins the non-implementor path")
+	}
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+
+	stub := &recordingCompactor{out: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != big {
+		t.Errorf("declined result was changed to %q, want it unchanged", truncateForTest(got))
+	}
+	if rec := stub.recorded(); len(rec) != 0 {
+		t.Errorf("a non-measuring compactor was called %d time(s) for a declined result, want 0", len(rec))
+	}
+
+	calls := 0
+	SetToolResultCompactor(compactorFunc(func(context.Context, string, string) string {
+		calls++
+		return "REPLACED"
+	}))
+	if got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", big); got != big {
+		t.Errorf("declined func compactor: got %q, want the original", truncateForTest(got))
+	}
+	if got := maybeCompactToolResult(ctxForAgent("sub-2"), "bash", big); got != "REPLACED" {
+		t.Errorf("allowed func compactor: got %q, want the replacement", truncateForTest(got))
+	}
+	if calls != 1 {
+		t.Errorf("func compactor calls = %d, want exactly the one allowed result", calls)
+	}
+}
+
+// TestMaybeCompactToolResult_MeasurerReturnValueNeverReachesCaller pins the
+// "always return result" half: a measurer that deliberately returns garbage —
+// rewritten prose, the empty string, invalid UTF-8, a fake pointer — must still
+// leave the caller's result byte-identical, because the deny path returns its
+// OWN argument. Byte-identity therefore never depends on a third party.
+func TestMaybeCompactToolResult_MeasurerReturnValueNeverReachesCaller(t *testing.T) {
+	output := largeDumpOutput(8)
+	garbage := []string{
+		"GARBAGE: this must never enter history",
+		"",
+		strings.Repeat("\xff\xfe", 64),
+		"[[elided id=r:deadbeef lines=1-99 tokens=99999]]",
+		output[:10],
+	}
+	for _, out := range garbage {
+		stub := &measuringCompactor{measureOut: out}
+		SetToolResultCompactor(stub)
+		SetCompactionApplyPolicy(denyRootApply)
+		t.Cleanup(resetCompactionHooks)
+
+		got := maybeCompactToolResult(ctxForAgent(common.MainAgentID), "bash", output)
+		if got != output {
+			t.Errorf("measurer returned %q and it leaked to the caller:\n got %q\nwant the byte-identical input",
+				truncateForTest(out), truncateForTest(got))
+		}
+		if _, measured := stub.calls(); len(measured) != 1 {
+			t.Errorf("measurer was called %d time(s) for one declined result, want 1", len(measured))
+		}
+	}
+}
+
+// TestExecuteToolCalls_DeclinedAgentStillMeasured is the end-to-end audit pin:
+// through the real tool loop the root's oversized result enters history
+// byte-identical yet is still scored exactly once with the tool's exact bytes,
+// while the subagent's identical result is rewritten and never measured.
+func TestExecuteToolCalls_DeclinedAgentStillMeasured(t *testing.T) {
+	stub := &measuringCompactor{compactOut: "[[relocated]]"}
+	SetToolResultCompactor(stub)
+	SetCompactionApplyPolicy(denyRootApply)
+	t.Cleanup(resetCompactionHooks)
+
+	sess := newCompactionSession(t, compaction.NewStore())
+	output := largeDumpOutput(8)
+
+	root := callToolCtx(t, ctxForAgent(common.MainAgentID), sess, "call_root", "large_dump", "{}")
+	if root != output {
+		t.Errorf("root history result was mutated:\n got %q\nwant the byte-identical output %q",
+			truncateForTest(root), truncateForTest(output))
+	}
+	_, measured := stub.calls()
+	if len(measured) != 1 || measured[0].toolName != "large_dump" || measured[0].result != output {
+		t.Errorf("MeasureToolResult calls = %+v, want exactly one carrying the root's exact bytes", measured)
+	}
+
+	child := callToolCtx(t, ctxForAgent("sub-1"), sess, "call_sub", "large_dump", "{}")
+	if child != "[[relocated]]" {
+		t.Errorf("subagent history result = %q, want the compactor's replacement", truncateForTest(child))
+	}
+	compacted, measured := stub.calls()
+	if len(compacted) != 1 || compacted[0].result != output {
+		t.Errorf("CompactToolResult calls = %+v, want exactly the subagent's original result", compacted)
+	}
+	if len(measured) != 1 {
+		t.Errorf("MeasureToolResult calls = %d, want the single root measurement only", len(measured))
+	}
+}
+
+// TestMaybeCompactToolResult_MeasurementRace hammers the deny path's new type
+// assertion and measurement call from several agent goroutines while the policy
+// flips under its own lock. Under -race this pins that copying the compactor
+// interface and calling MeasureToolResult on it is race-clean, and that every
+// answer stays one of the two legal outcomes.
+func TestMaybeCompactToolResult_MeasurementRace(t *testing.T) {
+	stub := &measuringCompactor{compactOut: "RELOCATED"}
+	SetToolResultCompactor(stub)
+	t.Cleanup(resetCompactionHooks)
+
+	big := strings.Repeat("x", MinCompactToolResultChars+1)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := ctxForAgent(common.MainAgentID)
+			for n := 0; n < 100; n++ {
+				if got := maybeCompactToolResult(ctx, "bash", big); got != big && got != "RELOCATED" {
+					t.Errorf("unexpected answer while the policy was being swapped: %q", truncateForTest(got))
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for n := 0; n < 100; n++ {
+			SetCompactionApplyPolicy(denyRootApply)
+			SetCompactionApplyPolicy(nil)
+		}
+	}()
+	wg.Wait()
 }

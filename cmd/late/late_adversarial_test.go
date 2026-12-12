@@ -52,8 +52,9 @@ func TestAdversarial_PB03(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	tuiRunner := newHistoryCompactionRunner(sess, scorer, store, live, nil, 0, nil)
-	execCompactor := newExecutorContextCompactor(sess, scorer, store, live, nil, 0, nil, nil)
+	// shadowFor nil: no per-agent split, so the holder answers for everyone (today).
+	tuiRunner := newHistoryCompactionRunner(sess, scorer, store, live, nil, 0, nil, nil)
+	execCompactor := newExecutorContextCompactor(sess, scorer, store, live, nil, 0, nil, nil, nil)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -89,8 +90,8 @@ func TestAdversarial_PC05(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	tuiRunner := newHistoryCompactionRunner(sess, scorer, store, live, nil, 0, nil)
-	execCompactor := newExecutorContextCompactor(sess, scorer, store, live, nil, 0, nil, nil)
+	tuiRunner := newHistoryCompactionRunner(sess, scorer, store, live, nil, 0, nil, nil)
+	execCompactor := newExecutorContextCompactor(sess, scorer, store, live, nil, 0, nil, nil, nil)
 
 	var wg sync.WaitGroup
 	wg.Add(2)

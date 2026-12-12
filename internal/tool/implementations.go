@@ -98,14 +98,57 @@ func (t *ReadFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 
 	result := fileLines[start-1 : end]
 
+	// A delegated helper gets a smaller cap than the root — see
+	// subagentMaxReadFileChars. The root path below is byte-identical to the
+	// historical behaviour: same cap, same bare notice.
+	subagent := isSubagentReadCtx(ctx)
+	charCap := maxReadFileChars
+	if subagent {
+		charCap = subagentMaxReadFileChars
+	}
+
+	lineLen := func(l lineInfo) int {
+		return len(fmt.Sprintf("%d|%s\n", l.lineNum, l.content))
+	}
+
 	var sb strings.Builder
+	shown := 0
 	for _, l := range result {
 		lineStr := fmt.Sprintf("%d|%s\n", l.lineNum, l.content)
-		if sb.Len()+len(lineStr) > maxReadFileChars {
-			sb.WriteString("... (output truncated)")
+		if sb.Len()+len(lineStr) > charCap {
+			if !subagent {
+				sb.WriteString("... (output truncated)")
+				break
+			}
+
+			rest := result[shown:]
+			droppedChars := 0
+			for _, d := range rest {
+				droppedChars += lineLen(d)
+			}
+			// How far can the next read go and still fit under the cap?
+			nextStart, nextEnd, used := rest[0].lineNum, rest[0].lineNum, 0
+			for _, d := range rest {
+				if used+lineLen(d) > charCap {
+					break
+				}
+				used += lineLen(d)
+				nextEnd = d.lineNum
+			}
+			sb.WriteString(subagentReadNotice(readTruncationInfo{
+				Path:         params.Path,
+				CapChars:     charCap,
+				DroppedLines: len(rest),
+				DroppedChars: droppedChars,
+				NextStart:    nextStart,
+				NextEnd:      nextEnd,
+				LastDropped:  rest[len(rest)-1].lineNum,
+				TotalLines:   totalLines,
+			}))
 			break
 		}
 		sb.WriteString(lineStr)
+		shown++
 	}
 
 	return sb.String(), nil
@@ -304,6 +347,59 @@ const maxBashOutputLines = 1024
 
 // Roughly 8192 tokens (assuming ~4 chars per token)
 const maxReadFileChars = 32768
+
+// subagentMaxReadFileChars is the read_file cap for delegated helpers ONLY:
+// roughly 4096 tokens (~4 chars/token) — big enough to hold a real source file
+// whole, small enough that several reads in one turn cannot eat a helper's
+// narrow window. Helpers are the agents that die on bulk reads (a 1,400-line
+// read lands ~9,000 tokens in a single turn), and compaction can only elide
+// ~70% of one huge result — eliding an agent's own tool output is what leaves
+// it unable to answer its one question. The root keeps maxReadFileChars: it
+// plans from a wide window.
+const subagentMaxReadFileChars = 16384
+
+// isSubagentReadCtx reports whether a tool call is scoped to a delegated
+// helper rather than the root orchestrator. Same discriminator as the
+// executor's compaction policy (common.GetOrchestratorID: common.MainAgentID
+// for the root, "sub-N" for children), so the two never disagree about who is
+// who. It fails OPEN: an empty id (tests, direct calls, tools wired outside
+// the executor) is treated as the root, so the orchestrator's reads are never
+// silently shrunk.
+func isSubagentReadCtx(ctx context.Context) bool {
+	id := common.GetOrchestratorID(ctx)
+	return id != "" && id != common.MainAgentID
+}
+
+// readTruncationInfo describes a read that hit its cap, as much as is needed
+// to phrase an actionable notice.
+type readTruncationInfo struct {
+	Path         string
+	CapChars     int
+	DroppedLines int
+	DroppedChars int
+	NextStart    int // first dropped line — where the next read must begin
+	NextEnd      int // last line the next read can carry and still fit the cap
+	LastDropped  int // last dropped line of the requested range
+	TotalLines   int
+}
+
+// subagentReadNotice is the truncation notice for a helper-scoped read. It has
+// to be actionable: an agent that reads only "truncated" re-reads the same
+// whole file and dies again. So it states which cap applied and why that cap
+// is smaller, how much was dropped, and the exact next range to request with
+// start_line/end_line. Text dropped here is DISCARDED, not relocated
+// (internal/tool holds no elided-original store — it is injected into
+// ExpandTool at construction), so the notice says so plainly instead of
+// pointing at a pointer that does not exist.
+func subagentReadNotice(in readTruncationInfo) string {
+	return fmt.Sprintf(
+		"\n... (read truncated at %d chars: that is the SUBAGENT cap (subagentMaxReadFileChars), smaller than the %d-char cap the main agent gets, because a helper answers ONE question from a narrow context window and a single bulk read can end its run.)\n"+
+			"Dropped: lines %d-%d of %d (%d lines, ~%d chars). The dropped text was NOT relocated — there is no [[elided id=...]] pointer for it, so expand cannot fetch it back.\n"+
+			"Do NOT re-read the whole file. Re-read the next slice with the \"start_line\" and \"end_line\" parameters: {\"path\": %q, \"start_line\": %d, \"end_line\": %d} returns lines %d-%d and fits under the cap; continue at \"start_line\": %d for the rest.",
+		in.CapChars, maxReadFileChars,
+		in.NextStart, in.LastDropped, in.TotalLines, in.DroppedLines, in.DroppedChars,
+		in.Path, in.NextStart, in.NextEnd, in.NextStart, in.NextEnd, in.NextEnd+1)
+}
 
 // Maximum number of characters for shell output to prevent session poisoning
 const maxBashOutputChars = 32768

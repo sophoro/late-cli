@@ -345,9 +345,17 @@ func renderAssessReport(w io.Writer, a compaction.Assessment) error {
 	// a small sample size, and a user who reads "flat_half: true" as "thin
 	// data" will keep working in shadow instead of fixing the gateway.
 	b.WriteString("\nSCORER HEALTH\n")
-	fmt.Fprintf(&b, "score spread: %d samples, min %s, max %s, mean %s\n",
-		a.Spread.Samples,
-		assessScore(a.Spread.Min), assessScore(a.Spread.Max), assessScore(a.Spread.Mean))
+	// A mean is a ratio like any other: over zero samples it has no numerator
+	// and no denominator, and "mean 0.00" reads as a scorer that measured zero.
+	// With at least one sample this line renders exactly as it always did.
+	if a.Spread.Samples == 0 {
+		fmt.Fprintf(&b, "score spread: 0 samples, min %s, max %s, mean %s\n",
+			compaction.RateNotApplicable, compaction.RateNotApplicable, compaction.RateNotApplicable)
+	} else {
+		fmt.Fprintf(&b, "score spread: %d samples, min %s, max %s, mean %s\n",
+			a.Spread.Samples,
+			assessScore(a.Spread.Min), assessScore(a.Spread.Max), assessScore(a.Spread.Mean))
+	}
 	assessTable(&b, [][]string{
 		{"flat-half", assessFlatHalf(a.Spread.FlatHalf)},
 		{"clamped", assessClamped(a.Spread.Clamped)},
@@ -366,18 +374,29 @@ func renderAssessReport(w io.Writer, a compaction.Assessment) error {
 	} else {
 		rows := make([][]string, 0, len(a.Candidates)+1)
 		rows = append(rows, []string{"threshold", "kept", "relocated", "share saved", "still missed", "in band"})
+		unreplayed := 0
 		for _, c := range a.Candidates {
+			if c.Kept+c.Relocated == 0 {
+				unreplayed++
+			}
 			rows = append(rows, []string{
 				fmt.Sprintf("%.2f", c.Threshold),
 				strconv.Itoa(c.Kept),
 				strconv.Itoa(c.Relocated),
-				assessShare(c.RelocatedShare),
+				assessShare(c),
 				strconv.Itoa(c.StillMissed),
-				assessInBand(c.InBand),
+				assessBand(c),
 			})
 		}
 		assessTable(&b, rows)
 		b.WriteString("share saved = relocated / (kept + relocated); in band = that share sits inside the band documented for the resolved backend.\n")
+		if unreplayed > 0 {
+			// Only a report that actually has an unmeasured row says so, so a
+			// healthy table stays byte for byte what it was. The distinction is
+			// the whole point: 0/0 is the absence of a measurement, 0 of 400 is a
+			// measurement, and only one of them is a 0.0% the reader may act on.
+			fmt.Fprintf(&b, "n/a in share saved / in band = that row replayed no decision at all (kept + relocated = 0, %d of the %d rows here), so it measured nothing: read it as \"untested\" — there is no measurement there to tune a threshold on.\n", unreplayed, len(a.Candidates))
+		}
 		b.WriteString("still missed counts segments a threshold would have removed that an expand later asked back; the false-negative RATE is not carried by an assessment — late -replay-shadow prints it.\n")
 	}
 
@@ -402,6 +421,19 @@ func renderAssessReport(w io.Writer, a compaction.Assessment) error {
 		{"threshold", planFormatFloat(a.Recommendation.Threshold)},
 		{"source", assessText(a.Recommendation.Source)},
 		{"rationale", assessText(a.Recommendation.Rationale)},
+	}
+	// The population the fit actually ran on, printed beside the number it
+	// produced. An adjudicated shadow log can be mostly non-candidates —
+	// below-floor `skipped` retrieval decisions carry score fields yet were never
+	// relocation prospects, and the fitter drops them — so a threshold with no
+	// stated sample size is a number nobody can judge, and a recommendation that
+	// looks like it came from 110k records while resting on a few thousand does
+	// not become honest by being rounded. Rendered whenever the engine measured a
+	// population: an Assessment handed over without one (a hand-built fixture, a
+	// payload from an older engine) makes no claim that needs qualifying, and the
+	// report prints as it always did.
+	if a.Population.Adjudicated > 0 || a.Population.Fitted > 0 {
+		rec = append(rec, []string{"fitted on", a.Population.PopulationLine()})
 	}
 	// Overrides are a map, and map order is not reproducible: sorted, so two
 	// runs of the same log produce the same report byte for byte.
@@ -504,11 +536,26 @@ func assessScore(v float64) string {
 	return fmt.Sprintf("%.2f", v)
 }
 
-// assessShare renders relocated share as a percentage, matching
-// formatReplayTable's one-decimal rate line so the two read as the same kind of
-// number.
-func assessShare(v float64) string {
-	return fmt.Sprintf("%.1f%%", v*100)
+// assessShare renders one candidate's relocated share, keeping the one-decimal
+// form formatReplayTable's rate line uses so the two read as the same kind of
+// number, and delegating the zero-denominator decision to
+// compaction.FormatShare: a row that replayed no decision has no share to
+// report, and a 0.0% there would say "tested, relocated nothing". The
+// denominator is the row's own Kept+Relocated — the two columns printed to its
+// left — so the cell can never disagree with the table it sits in.
+func assessShare(c compaction.Candidate) string {
+	return compaction.FormatShare(c.RelocatedShare, c.Kept+c.Relocated, compaction.NARreasonNothingReplayed)
+}
+
+// assessBand is the band marker for one candidate row. A row with no decision
+// population has no share at all, so it is neither inside nor outside a band:
+// printing "no" there would report a measured mismatch, so the cell prints n/a
+// and the footnote under the table says what it means.
+func assessBand(c compaction.Candidate) string {
+	if c.Kept+c.Relocated == 0 {
+		return compaction.RateNotApplicable
+	}
+	return assessInBand(c.InBand)
 }
 
 // assessInBand is the candidate table's band marker. Yes/no rather than a

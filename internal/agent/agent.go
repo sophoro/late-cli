@@ -10,6 +10,7 @@ import (
 	"late/internal/orchestrator"
 	"late/internal/projectmem"
 	"late/internal/session"
+	"late/internal/tool"
 	"late/internal/tui"
 	"os"
 	"strings"
@@ -94,8 +95,111 @@ func projectMemoryFocusSet() projectmem.FocusSet {
 	return projectMemoryFocus
 }
 
-// NewSubagentOrchestrator creates a new BaseOrchestrator for a subagent.
+// SubagentOptions is the OPTIONAL tail of a subagent spawn: the handles a child
+// needs to be given retrieval for the tool output ITS OWN compaction will
+// relocate.
+//
+// It exists because per-agent compaction turned inheritance into an accident
+// that no longer holds. A child used to receive expand and recall for free
+// from the inheritance loop below — root registered both on its own registry
+// (it was in "enabled" mode, the only mode in which relocation exists) and
+// "copy every parent tool except the skip-list" handed them down. Once root
+// goes "shadow" it registers NEITHER, so children would silently LOSE the
+// ability to fetch back content that their own compaction relocated, while
+// their histories kept filling with [[elided id=…]] pointers they could never
+// resolve. Content you hide must be fetchable by whoever it was hidden from,
+// so the capability now travels with the spawn instead of with the parent's
+// mode.
+//
+// Every field is optional and the ZERO VALUE IS TODAY: a zero SubagentOptions
+// registers nothing at all, which is precisely what every existing caller sees —
+// including cmd/late/main.go, which keeps calling the 13-parameter
+// NewSubagentOrchestrator until the wiring step lands.
+type SubagentOptions struct {
+	// Store is the compaction record store the child's `expand` reads back
+	// through. ALREADY-OPEN HANDLE ONLY — a caller must hand over the process's
+	// single store (the one cmd/late opened at startup and gave to
+	// pipeline.EnableRelocation) and NEVER a path: compaction.OpenStore(path)
+	// mints an INDEPENDENT handle with its own in-memory record map and its own
+	// legacy `elide-<n>` counter, and there is no file locking, so two handles
+	// on one file diverge in memory and then interleave colliding legacy ids
+	// into the same append-only JSONL. One handle is mutex-safe for the root and
+	// every child; two handles are not safe at all. This package therefore has
+	// no path field and opens nothing.
+	Store tool.ExpandStore
+
+	// Notes renders the supersession/staleness note `expand` prints above an
+	// original that later work has overtaken. Optional — tool.ExpandTool treats
+	// a nil Notes as "no note". In practice this is the SAME
+	// *compaction.Pipeline as Recall; it is a separate field because the two
+	// capabilities are two separate interfaces and a caller holding only one of
+	// them must be able to pass only that one.
+	Notes tool.ExpandNotes
+
+	// Recall is the scoring backend behind the child's `recall` (again normally
+	// the same *compaction.Pipeline: one pipeline, one shared supersession
+	// index and one record store for the whole process). Nil registers no
+	// recall tool, because a recall tool with no backend can only answer
+	// "nothing to recall" and advertising it would be a lie to the model.
+	Recall tool.RecallBackend
+}
+
+// NewSubagentOrchestrator creates a new BaseOrchestrator for a subagent with no
+// retrieval options: exactly the spawn as it has always behaved, including a
+// child that inherits expand/recall only if the parent's registry happens to
+// have them.
 func NewSubagentOrchestrator(
+	c *client.Client,
+	goal string,
+	ctxFiles []string,
+	agentType string,
+	enabledTools map[string]bool,
+	injectCWD bool,
+	gemmaThinking bool,
+	maxTurns int,
+	parentSessionID string,
+	saveSubagentHistory bool,
+	parent common.Orchestrator,
+	messenger tui.Messenger,
+) (common.Orchestrator, error) {
+	return newSubagentOrchestrator(SubagentOptions{}, c, goal, ctxFiles, agentType, enabledTools,
+		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger)
+}
+
+// NewSubagentOrchestratorWith creates a new BaseOrchestrator for a subagent and
+// gives it retrieval for what its own compaction may relocate. The options are
+// the FIRST parameter and everything after them is the existing
+// NewSubagentOrchestrator list unchanged, so wiring cmd/late is a matter of
+// prepending a literal rather than threading two more positional arguments
+// through a call site that already has thirteen.
+//
+// A zero opts is NewSubagentOrchestrator, byte for byte: the options add tools,
+// and only when they carry the handle for the tool in question.
+func NewSubagentOrchestratorWith(
+	opts SubagentOptions,
+	c *client.Client,
+	goal string,
+	ctxFiles []string,
+	agentType string,
+	enabledTools map[string]bool,
+	injectCWD bool,
+	gemmaThinking bool,
+	maxTurns int,
+	parentSessionID string,
+	saveSubagentHistory bool,
+	parent common.Orchestrator,
+	messenger tui.Messenger,
+) (common.Orchestrator, error) {
+	return newSubagentOrchestrator(opts, c, goal, ctxFiles, agentType, enabledTools,
+		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger)
+}
+
+// newSubagentOrchestrator is the single body behind both exported constructors.
+// There is deliberately no third variant of the spawn: the two entry points may
+// differ ONLY by the tools retrieval registration, and keeping one body is what
+// makes that a fact of the code rather than a claim in a comment.
+func newSubagentOrchestrator(
+	opts SubagentOptions,
 	c *client.Client,
 	goal string,
 	ctxFiles []string,
@@ -203,6 +307,15 @@ func NewSubagentOrchestrator(
 	}
 	executor.RegisterTools(sess.Registry, subagentTools, formatRoleName(role))
 
+	// Retrieval for what THIS child's compaction may relocate. Registered after
+	// the allow-list so nothing downstream can shadow it, and skipped whenever
+	// the child already has the tool (inherited, or a zero SubagentOptions) —
+	// see registerSubagentRetrieval for why the ordering and the guard matter.
+	// The task digest is the CHILD's own session (the mirror of what root wires
+	// for itself in cmd/late), so a child's recall reranks against the job it
+	// was spawned for, not against the orchestrator's prompt.
+	registerSubagentRetrieval(sess.Registry, opts, sess.CompactionTask)
+
 	// 3. Construct Initial Context. Unreadable ctx_files are NAMED, not
 	// silently skipped: a dropped entry used to leave "Context Files:" with
 	// nothing under it while the model believed the file's contents were
@@ -256,6 +369,37 @@ func NewSubagentOrchestrator(
 	}
 
 	return child, nil
+}
+
+// registerSubagentRetrieval gives the child its OWN expand and recall, on the
+// child's own per-session registry, when the spawn carried the handles for
+// them. This is the compensation for root going report-only: see
+// SubagentOptions for the failure mode it prevents.
+//
+// Idempotent by construction, and it has to be checked rather than assumed:
+// tool.Registry.Register is a bare map assignment (internal/common/tools.go),
+// so registering a second `expand` would silently REPLACE the instance the
+// parent handed down — a different wiring under the same name, with no error
+// anywhere and no way for a later run to tell which one ran. The existing name
+// therefore always wins, the same "first wins" rule
+// executor.RegisterExternalTools applies to a built-in.
+//
+// The two tools are registered independently: a caller holding only a store
+// still gets `expand`, which is the half its own pointer lines strictly require
+// (and tool.ExpandTool tolerates a nil Notes). What is never registered is a
+// tool with nothing behind it — a nil Store or nil Recall registers nothing, so
+// the zero SubagentOptions leaves the registry exactly as inheritance alone
+// would have left it.
+func registerSubagentRetrieval(reg *tool.Registry, opts SubagentOptions, task func() string) {
+	if reg == nil {
+		return
+	}
+	if opts.Store != nil && reg.Get(tool.ExpandToolName) == nil {
+		reg.Register(tool.ExpandTool{Store: opts.Store, Notes: opts.Notes})
+	}
+	if opts.Recall != nil && reg.Get(tool.RecallToolName) == nil {
+		reg.Register(&tool.RecallTool{Backend: opts.Recall, Task: task})
+	}
 }
 
 // projectMemorySection renders the shared project memory for a subagent prompt

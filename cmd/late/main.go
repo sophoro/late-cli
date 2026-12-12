@@ -91,6 +91,221 @@ func (p pluginInlineTool) CallString(args json.RawMessage) string {
 	return fmt.Sprintf("Calling plugin tool %q...", p.name)
 }
 
+// compactionApplyPolicyFor answers "may this agent's oversized tool results be
+// rewritten?" for a process where the root and its children can be configured
+// differently. Denial is not "skip compaction": the pipeline still scores and
+// shadow-logs the result, only the rewrite is withheld.
+func compactionApplyPolicyFor(rootMode, childMode string) func(string) bool {
+	if childMode == rootMode {
+		// No split configured: everyone gets today's single answer.
+		applies := rootMode == appconfig.CompactionModeEnabled
+		return func(string) bool { return applies }
+	}
+	return func(agentID string) bool {
+		// The root's answer is the ROOT's mode, always: model.CompactionApplies
+		// is policy(common.MainAgentID) and drives the one-shot 413 recovery on
+		// the root's history, so a child mode must never be able to switch the
+		// root off (or on). TestCompactionApplyPolicyRootInvariant pins it.
+		if agentID == common.MainAgentID {
+			return rootMode == appconfig.CompactionModeEnabled
+		}
+		return childMode == appconfig.CompactionModeEnabled
+	}
+}
+
+// compactionRelocationArmed: there is ONE pipeline and therefore ONE armed
+// state (EnableRelocation), so it is armed whenever EITHER agent may apply.
+// Per-agent denial is the apply policy's job, not disarming's: disarm on the
+// root alone and children silently lose the relocation they asked for.
+// Two pipelines are not the answer — observeToolCall feeds every agent's calls
+// into one shared SupersessionIndex, so a second instance would leave that
+// index empty and IsSuperseded would answer from the wrong pipeline.
+func compactionRelocationArmed(rootMode, childMode string) bool {
+	return rootMode == appconfig.CompactionModeEnabled || childMode == appconfig.CompactionModeEnabled
+}
+
+// historyShadowFor is the HISTORY walk's sibling of compactionApplyPolicyFor:
+// it answers "is this walk report-only?" for the agent whose history is being
+// compacted, not for whoever happens to own the settings holder.
+//
+// WHY IT HAS TO EXIST. `live` carries the ROOT's mode and therefore one
+// `shadow` answer, while one pipeline and one set of executor hooks serve both
+// agents. So `params.shadow = s.shadow` gave a subagent the ROOT's verdict: a
+// run configured root=shadow / subagents=enabled scored a child's oversized
+// history, wrote the would-save numbers to the shadow log, and elided nothing —
+// silently, on the path that matters most for subagents.
+//
+// WHY THE ROOT'S ANSWER IS A LIVE READ OF THE HOLDER. live.commit re-modes the
+// ROOT and nothing else, and "a mid-session edit reaches the next walk without a
+// restart" is the holder's whole reason to exist (TestHistoryRunnerReadsTheHolder
+// NotItsBirth pins it for the nil-resolver path). A resolver frozen from the
+// startup mode strings would silently break that, so the root arm reads
+// live.snapshot() per call. The same rule then covers the no-split case for
+// children for free: when childMode equals the root's current mode — the common
+// run, where no child knob was set at all, because CompactionModeFor falls back
+// to the root's mode — both agents get exactly the holder's answer, i.e.
+// byte-for-byte today's behaviour, live edits included.
+//
+// Only a REAL split uses the child's own mode, and it is frozen on purpose: no
+// live edit can move it (commit sets the root's mode), and if the root is later
+// edited onto the child's stage the two converge on their own.
+//
+// The child's answer is `mode != enabled`, mirroring liveCompaction.snapshot()
+// (compaction_live.go, `shadow: l.mode != appconfig.CompactionModeEnabled`)
+// rather than `mode == shadow`, so that a child explicitly configured "off" —
+// which CompactionModeFor does allow while the root is shadow, and which wires
+// no pipeline of its own — stays report-only instead of gaining a rewrite the
+// pipeline was never armed for.
+//
+// A per-call decision is also what keeps this to ONE pipeline: observeToolCall
+// feeds every agent's tool calls into one shared SupersessionIndex, so a second
+// pipeline per mode would leave that index empty for whichever agent does not
+// own it and IsSuperseded would answer from the wrong pipeline.
+func historyShadowFor(live *liveCompaction, childMode string) func(isSubagent bool) bool {
+	return func(isSubagent bool) bool {
+		root := live.snapshot() // nil holder is documented report-only, so this is nil-safe
+		if !isSubagent || childMode == root.mode {
+			return root.shadow
+		}
+		return childMode != appconfig.CompactionModeEnabled
+	}
+}
+
+// subagentSummaryEnabled is the ONE answer to "may a subagent spend a request on
+// a continuation digest?" — the startup notice and the hook installation both
+// read it, so the line the user sees and the hook that is wired cannot drift
+// apart. It is a named helper rather than a bare appConfig.SubagentSummaryEnabled()
+// at two sites because the accessor's nil-is-on rule (an unset key means the
+// behaviour the user gets out of the box) is exactly the kind of default a second
+// call site would re-type wrongly.
+func subagentSummaryEnabled(cfg *appconfig.Config) bool {
+	return cfg.SubagentSummaryEnabled()
+}
+
+// continuationSummaryModel picks the model that writes a continuation digest:
+// config.json "summary-model" when it names one, otherwise `agentModel`, the
+// model the agent is already running. The empty case is the expensive one —
+// condensing re-reads the whole history it is summarising inside a turn that is
+// already the expensive one — which is what "summary-model" exists to avoid, so
+// the fallback is stated here once instead of being re-derived at the request.
+func continuationSummaryModel(summaryModel, agentModel string) string {
+	if named := strings.TrimSpace(summaryModel); named != "" {
+		return named
+	}
+	return agentModel
+}
+
+// Budgets for the digest request, as distinct from the digest itself:
+// executor.Summarise clamps the narrative it keeps to 4096 characters (~1K
+// tokens), but the INPUT it renders is sized by the budgetTokens argument, and
+// that request has to fit inside the very window being summarised.
+const (
+	// continuationSummaryBudgetDivisor keeps the transcript handed to the
+	// summariser well under the declared window: a digest request that is itself
+	// near the limit cannot be sent, and the history it summarises already is.
+	continuationSummaryBudgetDivisor = 8
+	// continuationSummaryMinBudgetTokens is the floor. It sits above
+	// executor's own minSummaryTokens (128) gate on purpose, so a tiny declared
+	// window degrades to a small digest rather than to a skipped stage.
+	continuationSummaryMinBudgetTokens = 512
+	// continuationSummaryMaxBudgetTokens caps it, so a 1M-token context does not
+	// turn "one cheap digest" into a 100k-token request.
+	continuationSummaryMaxBudgetTokens = 8000
+	// continuationSummaryMaxOutputTokens is the request's output cap. The
+	// narrative is clamped to 4096 characters by executor.Summarise regardless,
+	// so this is generous headroom (≈1.5x), not a limit a good digest hits.
+	continuationSummaryMaxOutputTokens = 1500
+)
+
+// continuationSummaryInputBudget turns the declared context window into the
+// token budget for the digest request. An undeclared window (0/-1: a backend
+// that never advertised one and no context-size-tokens entry) takes the floor
+// rather than a guess at something large — the request must fit in the window,
+// and the floor is the only number here that certainly does.
+//
+// Caveat worth stating: the window measured is the AGENT's client, not the
+// summary model's. When "summary-model" names a smaller-window model this budget
+// is too generous for it, and the provider's own rejection is what catches that
+// (it fails into the free local digest, exactly like any other failed call).
+func continuationSummaryInputBudget(contextSizeTokens int) int {
+	if contextSizeTokens <= 0 {
+		return continuationSummaryMinBudgetTokens
+	}
+	budget := contextSizeTokens / continuationSummaryBudgetDivisor
+	if budget < continuationSummaryMinBudgetTokens {
+		return continuationSummaryMinBudgetTokens
+	}
+	if budget > continuationSummaryMaxBudgetTokens {
+		return continuationSummaryMaxBudgetTokens
+	}
+	return budget
+}
+
+// subagentSummaryStartupLine renders the one startup notice for the continuation
+// stage, or "" when there is nothing to print. `percent` is a parameter, not a
+// literal, because the number must be the resolver's answer
+// (appConfig.ResolveSubagentSummaryPercent(), 70 by default) — a re-typed 70 here
+// would keep advertising "at 70%" to a user who configured 85.
+func subagentSummaryStartupLine(enabled bool, percent int) string {
+	if !enabled {
+		return ""
+	}
+	return fmt.Sprintf("subagent continuation summaries: on (at %d%% of context)\n", percent)
+}
+
+// The compaction tiers compactionTier can pick: what compaction is actually
+// able to do right now. They are strings (not a bool pair) because there are
+// four honest answers and a test must be able to name them.
+const (
+	// compactionTierDisabled: compaction-mode "off", nothing runs at all.
+	compactionTierDisabled = "disabled"
+	// compactionTierReportOnly: scoring is unavailable or not wanted, so the
+	// run shadow-logs and frees nothing. Today's behaviour.
+	compactionTierReportOnly = "report-only"
+	// compactionTierRulesOnly: the backend is unreachable and
+	// compaction-degrade asked to keep working, so relocation runs on the
+	// built-in rules scorer.
+	compactionTierRulesOnly = "rules-only"
+	// compactionTierFull: a scorer resolved; the normal pipeline runs.
+	compactionTierFull = "full"
+)
+
+// compactionTier is the degrade decision: what compaction can actually do right
+// now, given which scorer resolved. A ladder, because the honest answer to "the
+// scoring backend is down" is not one behaviour — it depends on whether the user
+// asked to keep freeing space or to stop touching history.
+//
+// It is a pure function because main() never runs under test: this is the only
+// seam where the ladder can be pinned. backendErr is the resolution failure
+// text, used only for the notice (empty is fine when scoringOK).
+func compactionTier(degrade, mode string, scoringOK bool, backendErr string) (tier string, notice string) {
+	switch mode {
+	case appconfig.CompactionModeOff:
+		return compactionTierDisabled, ""
+	case appconfig.CompactionModeShadow:
+		// Asked to measure only: nothing to degrade.
+		return compactionTierReportOnly, ""
+	}
+	if scoringOK {
+		return compactionTierFull, ""
+	}
+	if degrade == appconfig.CompactionDegradeOff {
+		return compactionTierReportOnly, ""
+	}
+	// "lossy": keep relocating on the built-in rules scorer. The notice says
+	// what is degraded (the rules judge less accurately than the backend),
+	// what that costs (compaction may free less than usual), and how to get
+	// the scored path back — and it names the config key that opts out.
+	notice = "Warning: the compaction scoring backend is unavailable (" + backendErr + ")\n" +
+		"  compaction is running on the built-in rules scorer instead.\n" +
+		"  The rules are less accurate about what is safe to move, so compaction may free\n" +
+		"  less than usual; relocation, the record store and expand/recall still work.\n" +
+		"  Fix the scoring backend (JEV_API and its key vars, or config.json\n" +
+		"  compaction-backend), or set config.json compaction-degrade to \"off\" to go back\n" +
+		"  to report-only and leave history alone.\n"
+	return compactionTierRulesOnly, notice
+}
+
 func main() {
 	// Parse flags
 	helpReq := flag.Bool("help", false, "Show this help and exit.")
@@ -941,6 +1156,24 @@ func main() {
 	if compactionModeWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionModeWarning)
 	}
+	// Subagents may be configured to a different stage than the root
+	// (config.json subagent-compaction-mode). Unset or invalid falls back to
+	// the ROOT's resolved mode — including the -compaction-mode override above
+	// — so a run that names no child knob behaves exactly as it did before.
+	subagentCompactionMode, subagentCompactionWarning := appconfig.CompactionModeFor(
+		appConfig, appConfig.SubagentCompactionMode, compactionMode)
+	subagentCompactionExplicit := appConfig.SubagentCompactionMode != "" &&
+		appconfig.IsValidCompactionMode(appConfig.SubagentCompactionMode)
+	if subagentCompactionWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", subagentCompactionWarning)
+	}
+	// Root "off" wires no pipeline at all (the block below is gated on the root
+	// mode alone), so an explicit child mode cannot be honoured. Say so instead
+	// of letting a config that names the knob silently do nothing.
+	if compactionMode == appconfig.CompactionModeOff && subagentCompactionExplicit &&
+		subagentCompactionMode != appconfig.CompactionModeOff {
+		fmt.Fprintf(os.Stderr, "Warning: subagent compaction mode is ignored because compaction mode is %q; subagents follow the main agent\n", appconfig.CompactionModeOff)
+	}
 
 	// Retrieval read side (Step 17): compaction-retrieval scores the record
 	// store's digest against the current task before every stream request
@@ -993,6 +1226,15 @@ func main() {
 	compactionBackendName, compactionBackendWarning := appconfig.ResolveCompactionBackend(appConfig)
 	if compactionBackendWarning != "" {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionBackendWarning)
+	}
+
+	// Degrade ladder: what compaction does if the scoring backend turns out to
+	// be unreachable. Resolved here, next to the backend selection it
+	// qualifies, and consumed below at the point the resolution actually
+	// fails — the failure is not knowable at startup with any more precision.
+	compactionDegrade, compactionDegradeWarning := appconfig.ResolveCompactionDegrade(appConfig)
+	if compactionDegradeWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionDegradeWarning)
 	}
 
 	// -check-compaction: run the compaction preflight (Step 16) against the
@@ -1175,6 +1417,12 @@ func main() {
 		compactionPipeline  *compaction.Pipeline
 		compactionStore     *compaction.Store
 		compactionShadowLog *compaction.ShadowLog
+		// compactionApplyPolicy is the per-agent "may this agent's oversized
+		// tool results be rewritten?" answer, installed on the executor below.
+		// Declared here (not at its assignment site) because the TUI's
+		// CompactionApplies flag reads it far below the pipeline block, and it
+		// stays nil when no pipeline was ever built.
+		compactionApplyPolicy func(string) bool
 		// compactionBackend is the resolved backend behind the pipeline,
 		// captured for the Step 16 startup probe; nil when compaction is
 		// off, no backend resolved, or the offline scripted scorer is
@@ -1192,16 +1440,47 @@ func main() {
 		var (
 			backend   compaction.ResolvedBackend
 			scoringOK bool
+			// compactionBackendErr is the no-scorer reason from the resolution
+			// below, kept out here so the subagent fallback can report the very
+			// same failure the root's downgrade warning names.
+			compactionBackendErr error
 		)
+		// compactionRulesOnly marks the rules-only tier: the backend is
+		// unreachable and compaction-degrade chose to keep freeing space, so
+		// the pipeline runs on the built-in rules scorer while the mode stays
+		// "enabled". Declared here (not inside the tier block above) because
+		// the pipeline builder below is what consumes it.
+		compactionRulesOnly := false
 		if compactionOffline || compactionStale {
 			scoringOK = true
 		} else {
 			resolved, backendErr := compaction.ResolveBackendEnv("")
+			compactionBackendErr = backendErr
 			if backendErr != nil {
-				if compactionMode == appconfig.CompactionModeEnabled {
-					// Relocation without a backend would fail-open every
-					// oversized result (nothing ever elided): warn and drop to
-					// the shadow stage per the staged rollout.
+				// The scorer is unreachable. ONE tier decides this for both
+				// agents: the resolution above is the single scorer serving
+				// the root and its children, so the child inherits the answer
+				// rather than asking for its own (see the mode block below —
+				// it follows the root's FINAL mode, and in the rules-only
+				// tier that mode is still "enabled", which is exactly what the
+				// children get to run on).
+				tier, notice := compactionTier(compactionDegrade, compactionMode, false, backendErr.Error())
+				if tier == compactionTierRulesOnly {
+					// compaction-degrade = "lossy": keep the mode at "enabled"
+					// and put the built-in rules scorer under the pipeline.
+					// NOT downgrading is the point — compactionRelocationArmed
+					// below reads compactionMode, so a "shadow" downgrade would
+					// disarm relocation AND skip registering the record store
+					// and the expand/recall tools, losing retrieval with it.
+					// compactionBackend stays nil: there is nothing to probe.
+					fmt.Fprint(os.Stderr, notice)
+					scoringOK = true
+					compactionRulesOnly = true
+				} else if compactionMode == appconfig.CompactionModeEnabled {
+					// compaction-degrade = "off": relocation without a backend
+					// would fail-open every oversized result (nothing ever
+					// elided): warn and drop to the shadow stage per the staged
+					// rollout.
 					fmt.Fprintf(os.Stderr, "Warning: compaction-mode %q needs a System One backend (%v); falling back to %q\n",
 						appconfig.CompactionModeEnabled, backendErr, appconfig.CompactionModeShadow)
 					compactionMode = appconfig.CompactionModeShadow
@@ -1213,6 +1492,15 @@ func main() {
 				backend = resolved
 				scoringOK = true
 			}
+		}
+		// An inherited child mode follows the root's FINAL mode (it may have just
+		// been downgraded); an explicitly-configured one falls back on its own, so
+		// it never advertises a mode it cannot honour.
+		if !subagentCompactionExplicit {
+			subagentCompactionMode = compactionMode
+		} else if !scoringOK && subagentCompactionMode == appconfig.CompactionModeEnabled {
+			fmt.Fprintf(os.Stderr, "Warning: subagent compaction mode needs a scoring backend (%v); subagents fall back to %q\n", compactionBackendErr, appconfig.CompactionModeShadow)
+			subagentCompactionMode = appconfig.CompactionModeShadow
 		}
 		// The pipeline only exists behind usable scoring: without it every
 		// decisions call would burn retries and fail-open, so this run
@@ -1237,6 +1525,15 @@ func main() {
 				// and tests only — the scripted scores are content hashes,
 				// not essentialness judgments, and must never become a
 				// production default.
+				pipeline = compaction.NewOfflinePipeline(compaction.PipelineOptions{Shadow: shadowLog})
+			} else if compactionRulesOnly {
+				// compaction-degrade "lossy": the backend did not resolve, so
+				// the pipeline runs on the built-in rules scorer instead of
+				// giving up on compaction. Same segmentation, gate, pointers
+				// and store as every other path — only the judge is weaker,
+				// which is why the notice above says compaction may free less
+				// than usual. compactionBackend is deliberately left nil:
+				// there is no endpoint for the Step 16 probe to check.
 				pipeline = compaction.NewOfflinePipeline(compaction.PipelineOptions{Shadow: shadowLog})
 			} else {
 				compactionBackend = &backend
@@ -1267,7 +1564,9 @@ func main() {
 			})
 			gate := compactionGateFrom(live.knobState())
 			pipeline.ApplyGateConfig(gate)
-			if compactionMode == appconfig.CompactionModeEnabled {
+			// Armed whenever EITHER agent may apply: children need the store and
+			// the retrieval tools even when the root asked for shadow.
+			if compactionRelocationArmed(compactionMode, subagentCompactionMode) {
 				// The record store persists elided originals across
 				// restarts: [[elided …]] pointers saved into a session
 				// history must still resolve after `late` exits, so
@@ -1328,11 +1627,15 @@ func main() {
 			// must not orphan the [[elided …]] pointers already written into its
 			// history). So this records a fact about the process, not about the
 			// current mode; a later apply re-arms idempotently instead.
-			live.setToolsRegistered(compactionMode == appconfig.CompactionModeEnabled)
+			live.setToolsRegistered(compactionRelocationArmed(compactionMode, subagentCompactionMode))
 			// Shared by the root agent and every subagent: ExecuteToolCalls
 			// consults it for both (shadow mode scores and logs without
 			// changing results).
 			executor.SetToolResultCompactor(pipeline)
+			// Assignment (not :=): the hoisted declaration above is the one the
+			// CompactionApplies invariant reads below.
+			compactionApplyPolicy = compactionApplyPolicyFor(compactionMode, subagentCompactionMode)
+			executor.SetCompactionApplyPolicy(compactionApplyPolicy)
 			compactionPipeline = pipeline
 		}
 	}
@@ -1347,6 +1650,20 @@ func main() {
 	// sit after the attach above, which is the only writer of pipeline/store and
 	// therefore the only thing deciding live.wired().
 	live.setMode(compactionMode)
+	// One truthful line when the two agents really do run different stages:
+	// the footer's mode is the root's, and without this a split would look
+	// like a single answer. Printed only on a genuine split.
+	if subagentCompactionMode != compactionMode {
+		fmt.Fprintf(os.Stderr, "Compaction: main %q, subagents %q\n", compactionMode, subagentCompactionMode)
+	}
+	// Cost honesty: this feature spends money, so it is announced at startup,
+	// and only when it can actually run — no pipeline means no store means the
+	// stage never fires, and printing "on" would advertise a spend that cannot
+	// happen.
+	if line := subagentSummaryStartupLine(subagentSummaryEnabled(appConfig) && compactionPipeline != nil,
+		appConfig.ResolveSubagentSummaryPercent()); line != "" {
+		fmt.Fprintf(os.Stderr, "%s", line)
+	}
 
 	// Resolve theme: --theme flag > $LATE_THEME > config.json > bundled base.
 	themeID := *themeReq
@@ -1652,9 +1969,20 @@ func main() {
 		outdatedFn := func(callID string) string {
 			return compactionPipeline.OutdatedReason(callID, true)
 		}
+		// Per-agent report-only answer for the history walk, built from the two
+		// modes that are FINAL here (subagentCompactionMode has already followed or
+		// fallen back with the root inside the pipeline block above). When the two
+		// modes are equal — every run that sets no subagent-compaction-mode, and
+		// every run whose child inherited the root — it answers the holder's single
+		// verdict for BOTH agents, which is today's behaviour exactly, live mode
+		// edits included; only a real split changes anything. It is threaded to both
+		// history constructors below because one pipeline serves both agents.
+		// model.CompactionApplies is deliberately untouched: it stays
+		// policy(MainAgentID), the ROOT's answer for the one-shot 413 recovery.
+		historyShadow := historyShadowFor(live, subagentCompactionMode)
 		historyRunner := newHistoryCompactionRunner(sess, compactionPipeline.HistoryScorer(), compactionStore,
 			live, compactionShadowLog,
-			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded,
+			defaultCompactionRecencyWindow, compactionPipeline.IsSuperseded, historyShadow,
 			withHistoryOutdatedAndProtection(staleOnly, outdatedFn, isProtectedRole),
 			withHistoryCacheEconomics(compactionCacheEconomics))
 		// ONE wrapper around the ONE shared runner, and it is the wrapper —
@@ -1691,8 +2019,64 @@ func main() {
 			defaultCompactionRecencyWindow,
 			compactionPipeline.IsSuperseded,
 			pushCompaction,
+			historyShadow,
 			withHistoryOutdatedAndProtection(staleOnly, outdatedFn, isProtectedRole),
 		))
+		if compactionStore != nil {
+			// Same handle as the pipeline and the expand tool: two OpenStore handles
+			// on one path are unsafe (no file locking, divergent maps, colliding ids).
+			// In shadow mode this may be the run's in-memory fallback handle: archives
+			// stay readable through the TUI expand view for the session's life but do
+			// not persist and have no expand tool. Installing it still beats declining.
+			executor.SetContextElideStore(compactionStore)
+		}
+		// COST: one extra completion request per continuation digest, at most two per
+		// subagent, sent at the worst possible moment — the subagent is already out of
+		// context and would otherwise hand off and stop. Model is `summary-model`, or
+		// the subagent's own model when unset. The token budget is computed from the
+		// AGENT's client window, not the summary model's, so a smaller-window
+		// summary-model is caught only by the provider's own rejection.
+		if subagentSummaryEnabled(appConfig) {
+			executor.SetSummariseCondensedProvider(func(ctx context.Context, items []executor.SummarisableItem, kind executor.SummaryKind) (executor.Summary, error) {
+				if !subagentSummaryEnabled(appConfig) {
+					// Per-call backstop: a live config edit can flip this mid-run and
+					// this closure outlives the install decision.
+					return executor.Summary{}, errors.New("continuation summaries disabled")
+				}
+				model := continuationSummaryModel(appConfig.SummaryModel, resolvedSubagentConfig.Model)
+				chat := func(ctx context.Context, system, user string) (string, error) {
+					resp, err := subagentClient.ChatCompletion(ctx, client.ChatCompletionRequest{
+						Model: model,
+						// One message: ChatCompletionRequest has no MaxTokens
+						// field, so the cap travels in ExtraBody and the
+						// summariser's system text is folded into the user turn.
+						Messages:  []client.ChatMessage{{Role: "user", Content: client.TextContent(system + "\n\n" + user)}},
+						ExtraBody: map[string]any{"max_tokens": continuationSummaryMaxOutputTokens},
+					})
+					if err != nil {
+						return "", err
+					}
+					if len(resp.Choices) == 0 {
+						return "", errors.New("continuation summary: provider returned no choices")
+					}
+					return resp.Choices[0].Message.Content.String(), nil
+				}
+				// SkipNone deliberately: the only signal visible here is whether an
+				// API key is set, and an empty key is normal for local endpoints, so
+				// SkipNoProvider would disable digests for exactly the users whose
+				// summaries are free. A request that cannot be made errors into the
+				// executor's free local digest.
+				summary, skip, err := executor.Summarise(ctx, chat, items, kind,
+					continuationSummaryInputBudget(subagentClient.ContextSize()), executor.SkipNone)
+				if err != nil {
+					return executor.Summary{}, err
+				}
+				if skip != executor.SkipNone {
+					return executor.Summary{}, fmt.Errorf("continuation summary skipped (%s)", skip)
+				}
+				return summary, nil
+			})
+		}
 		// The TUI's one-shot 413 payload-recovery compaction only fires when
 		// compaction can actually shrink history: mode "enabled" (after the
 		// shadow fallback above, which downgrades to shadow when the
@@ -1704,7 +2088,11 @@ func main() {
 		// which requires a submitted message through the live program. So
 		// no event can trigger the recovery before the flag is set: the
 		// startup race is closed by construction, not by synchronization.
-		model.CompactionApplies = compactionMode == appconfig.CompactionModeEnabled
+		// INVARIANT: CompactionApplies == policy(MainAgentID). Its only behavioural
+		// consumer is the one-shot 413 recovery that compacts the ROOT's history, so
+		// it must track the root's answer and never the child's — otherwise the gate
+		// can fire a pass the policy refuses.
+		model.CompactionApplies = compactionApplyPolicy != nil && compactionApplyPolicy(common.MainAgentID)
 	}
 
 	// The TUI's expand view reads the SAME *compaction.Store handle the expand
@@ -1728,6 +2116,13 @@ func main() {
 		seedBackend = compactionBackend.Backend.Name
 	}
 	compactionFacts = seedCompactionFacts(compactionMode, seedBackend, compactionThreshold, compactionStore, compactionPipeline)
+	// The two-mode badge is a caller-side fact: seedCompactionFacts knows the
+	// root's mode, and only the caller knows the child may differ. Left empty
+	// when they match, which keeps the badge byte-identical for every existing
+	// configuration.
+	if subagentCompactionMode != "" && subagentCompactionMode != compactionMode {
+		compactionFacts.SubagentMode = subagentCompactionMode
+	}
 	model.Compaction = compactionFacts
 
 	// Retrieval hooks (Step 17): BaseOrchestrator runs the hook at every
@@ -2120,7 +2515,7 @@ func main() {
 				currentSubagentClient = subagentClient
 			}
 
-			child, err := agent.NewSubagentOrchestrator(currentSubagentClient, goal, ctxFiles, agentType, enabledTools, *injectCWDReq, *gemmaThinkingReq, *subagentMaxTurns, effectiveSessionID, saveSubagentHistories, rootAgent, p)
+			child, err := agent.NewSubagentOrchestratorWith(agent.SubagentOptions{Store: compactionStore, Notes: compactionPipeline, Recall: compactionPipeline}, currentSubagentClient, goal, ctxFiles, agentType, enabledTools, *injectCWDReq, *gemmaThinkingReq, *subagentMaxTurns, effectiveSessionID, saveSubagentHistories, rootAgent, p)
 			if err != nil {
 				return "", err
 			}
@@ -2438,14 +2833,18 @@ func runReplayShadow(thresholds []float64) error {
 	if err != nil {
 		return err
 	}
-	rows, err := shadowLog.ReplayTable(thresholds)
+	// ONE read for both numbers. ReplayTable and FalseNegativeRate each decoded
+	// the whole log on their own, so on a log a live session is still appending
+	// to the table and the rate could describe two different files; a Snapshot
+	// gives the replay rows and the rate reading the same entries, and the rate
+	// arrives with the counts that say whether it measured anything (its own
+	// zero denominator is not a measurement — see formatReplayTable).
+	snap, err := shadowLog.Snapshot()
 	if err != nil {
 		return err
 	}
-	ffr, err := shadowLog.FalseNegativeRate()
-	if err != nil {
-		return err
-	}
+	rows := compaction.ReplayRowsFromEntries(snap.Entries, thresholds)
+	ffr := compaction.FalseNegativeReadingFromEntries(snap.Entries)
 	fmt.Printf("Shadow log: %s\n\n", path)
 	fmt.Print(formatReplayTable(rows, ffr))
 	return nil
@@ -2455,7 +2854,14 @@ func runReplayShadow(thresholds []float64) error {
 // kept, relocated, tokens saved, still missed — followed by the
 // false-negative rate line. Split from runReplayShadow so tests can pin the
 // exact rendering.
-func formatReplayTable(rows []compaction.ReplayRow, ffr float64) string {
+//
+// The rate line is rendered by FalseNegativeReading.RateLine, which prints
+// "n/a (reason)" instead of a numeric zero whenever the rate has no denominator
+// or no possible numerator: in shadow mode nothing is relocated, so no expand
+// can ever name a relocated segment, and "0.0%" there reads as "this threshold
+// was tested and never fires" when nothing was tested at all (docs Step 3.4
+// names that exact trap). A measured rate renders exactly as it always did.
+func formatReplayTable(rows []compaction.ReplayRow, ffr compaction.FalseNegativeReading) string {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "threshold\tkept\trelocated\ttokens saved\tstill missed")
@@ -2463,7 +2869,7 @@ func formatReplayTable(rows []compaction.ReplayRow, ffr float64) string {
 		fmt.Fprintf(tw, "%.2f\t%d\t%d\t%d\t%d\n", r.Threshold, r.Kept, r.Relocated, r.TokensSaved, r.StillMissed)
 	}
 	tw.Flush()
-	fmt.Fprintf(&b, "\nfalse-negative rate: %.1f%%\n", ffr*100)
+	fmt.Fprintf(&b, "\n%s\n", ffr.RateLine())
 	return b.String()
 }
 
@@ -2989,7 +3395,13 @@ func historyCompactionRunner(sess *session.Session, scorer session.HistoryScorer
 // gate *compaction.GateConfig` triple this used to capture. shadowLog stays a
 // plain argument: a log HANDLE is a process resource opened once at startup (and
 // nil when it could not be opened), not a knob an editor can change.
-func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool, extraOpts ...historyCompactionOption) func(context.Context) (session.CompactionReport, error) {
+//
+// shadowFor is the per-agent report-only answer built by historyShadowFor: it is
+// asked which agent `sess` is (session.IsSubagent) on every call, because `live`
+// only knows the ROOT's mode. nil means "no per-agent split is known" and keeps
+// s.shadow for everyone, which is exactly the behaviour before the split existed
+// — that is what the tests and any caller without a resolved child mode pass.
+func newHistoryCompactionRunner(sess *session.Session, scorer session.HistoryScorer, store session.ElideStore, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool, shadowFor func(isSubagent bool) bool, extraOpts ...historyCompactionOption) func(context.Context) (session.CompactionReport, error) {
 	return func(ctx context.Context) (session.CompactionReport, error) {
 		s := live.snapshot()
 		params := historyCompactionParams{
@@ -3007,6 +3419,14 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 			if opt != nil {
 				opt(&params)
 			}
+		}
+		if shadowFor != nil {
+			// Per-target override, last, so the configured split outranks the
+			// holder's single answer (no historyCompactionOption touches shadow
+			// today, so nothing here competes with it). In production `sess` is the
+			// root session and this returns the holder's own verdict; a caller that
+			// reuses the runner for a child gets the CHILD's verdict.
+			params.shadow = shadowFor(sess.IsSubagent())
 		}
 		if usagePct, isAuto := session.AutoCompactionMeta(ctx); isAuto {
 			params.contextUsagePercent = usagePct
@@ -3033,7 +3453,13 @@ func newHistoryCompactionRunner(sess *session.Session, scorer session.HistorySco
 // command, the auto-trigger and this guard. &s.gate is per-call for the same
 // reason documented there: CompactContext reads the gate unguarded, and a
 // snapshot copy is what lets the holder be mutated at all.
-func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts)), extraOpts ...historyCompactionOption) executor.ContextCompactor {
+//
+// shadowFor is the per-agent report-only answer (historyShadowFor), asked of the
+// session actually being compacted — `target`, i.e. `req.Session` or the root
+// when that is nil — because this is THE process-wide hook every subagent's
+// oversized history flows through, while the holder carries only the ROOT's
+// mode. nil keeps s.shadow for every target, as before the split existed.
+func newExecutorContextCompactor(rootSess *session.Session, scorer session.HistoryScorer, store *compaction.Store, live *liveCompaction, shadowLog *compaction.ShadowLog, recencyWindow int, isSuperseded func(string) bool, push func(mut func(*tui.CompactionFacts)), shadowFor func(isSubagent bool) bool, extraOpts ...historyCompactionOption) executor.ContextCompactor {
 	return func(ctx context.Context, req executor.ContextCompactionRequest) (executor.CompactionReport, error) {
 		target := req.Session
 		if target == nil {
@@ -3072,6 +3498,15 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 			if opt != nil {
 				opt(&params)
 			}
+		}
+		if shadowFor != nil {
+			// THE GAP THIS CLOSES: this hook serves the root AND every subagent,
+			// and `target` is the child's own session for a child's overflow, while
+			// s.shadow above is the ROOT's verdict. Ask per target so a
+			// root=shadow / subagents=enabled run actually elides in the child.
+			// Last, so the configured split outranks any option (none today touches
+			// shadow).
+			params.shadow = shadowFor(target.IsSubagent())
 		}
 		report, err := runSessionHistoryCompaction(ctx, target, scorer, store, params)
 		recordCompactionRun(report, err, store, target == rootSess, push)

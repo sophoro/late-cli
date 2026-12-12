@@ -391,7 +391,13 @@ func (p *Pipeline) ApplyGateConfig(cfg GateConfig) {
 // wanted to elide past MaxElideFraction, so nothing was elided. Append
 // failures are ignored — logging must not be able to break compaction, and
 // the tripwire has already done its job by the time this runs.
-func (p *Pipeline) logTripwire(taskHash string, totalTokens int) {
+//
+// declined carries the ShadowEntry.Declined reason (see MeasureToolResult): a
+// declined pass logged the override it *would* have made. Empty means the
+// tripwire actually fired. The record is otherwise identical either way, so
+// -check-compaction sees one tripwire line per overriding pass no matter
+// which mode produced it.
+func (p *Pipeline) logTripwire(taskHash string, totalTokens int, declined string) {
 	if p == nil || p.shadow == nil {
 		return
 	}
@@ -401,5 +407,6 @@ func (p *Pipeline) logTripwire(taskHash string, totalTokens int) {
 		Tokens:   totalTokens,
 		Type:     EntryTypeTripwire,
 		Action:   TripwireAction,
+		Declined: declined,
 	})
 }

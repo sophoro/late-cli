@@ -365,6 +365,7 @@ func TestExecutorContextCompactorTargetsSubagentSession(t *testing.T) {
 		0,
 		nil,
 		push,
+		nil, // shadowFor: no per-agent split, holder answers for everyone (today)
 	)
 
 	report, err := compactor(context.Background(), executor.ContextCompactionRequest{
@@ -426,6 +427,7 @@ func TestExecutorContextCompactorEmergencyBypassesTripwire(t *testing.T) {
 		0,
 		nil,
 		func(mut func(*tui.CompactionFacts)) { mut(&factsNormal) },
+		nil, // shadowFor: no split
 	)
 	repNormal, err := compNormal(context.Background(), executor.ContextCompactionRequest{
 		Session:   sessNormal,
@@ -456,6 +458,7 @@ func TestExecutorContextCompactorEmergencyBypassesTripwire(t *testing.T) {
 		0,
 		nil,
 		func(mut func(*tui.CompactionFacts)) { mut(&factsEmergency) },
+		nil, // shadowFor: no split
 	)
 	repEmergency, err := compEmergency(context.Background(), executor.ContextCompactionRequest{
 		Session:   sessEmergency,
@@ -497,6 +500,7 @@ func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *te
 		0,
 		func(callID string) bool { return callID == "call_1" },
 		func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+		nil, // shadowFor: no split
 	)
 	if _, err := compactor(context.Background(), executor.ContextCompactionRequest{
 		Session:   sess,
@@ -524,6 +528,7 @@ func TestExecutorContextCompactorEmergencyRewalksFrozenAndElidesSuperseded(t *te
 		0,
 		nil,
 		func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+		nil, // shadowFor: no split
 	)
 	rep, err := emCompactor(context.Background(), executor.ContextCompactionRequest{
 		Session:   sess,
@@ -565,6 +570,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			0,
 			nil,
 			func(mut func(*tui.CompactionFacts)) { mut(&factsNonEm) },
+			nil, // shadowFor: no split
 		)
 		repNonEm, err := compNonEm(context.Background(), executor.ContextCompactionRequest{
 			Session:   sessNonEm,
@@ -589,6 +595,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			0,
 			nil,
 			func(mut func(*tui.CompactionFacts)) { mut(&factsEm) },
+			nil, // shadowFor: no split
 		)
 		repEm, err := compEm(context.Background(), executor.ContextCompactionRequest{
 			Session:   sessEm,
@@ -631,6 +638,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			0,
 			nil,
 			func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+			nil, // shadowFor: no split
 		)
 		rep, err := comp(context.Background(), executor.ContextCompactionRequest{
 			Session:   sessFail,
@@ -660,6 +668,7 @@ func TestExecutorContextCompactorEmergencyFallbackEvictsWhenJevFreesNothing(t *t
 			0,
 			nil,
 			func(mut func(*tui.CompactionFacts)) { mut(&facts) },
+			nil, // shadowFor: no split
 		)
 		rep, err := comp(context.Background(), executor.ContextCompactionRequest{
 			Session:   sessNil,
@@ -711,7 +720,9 @@ func TestHistoryRunnerReadsTheHolderNotItsBirth(t *testing.T) {
 	store := compaction.NewStore()
 
 	live := newTestLive(appconfig.CompactionModeEnabled, 0.2, &compaction.GateConfig{MaxElideFraction: 0.5})
-	runner := newHistoryCompactionRunner(sess, fakeHistoryScorer{score: 0.3}, store, live, nil, 1, nil)
+	// shadowFor nil: no per-agent split, so the holder's single answer stands —
+	// which is the point of the test (the holder, not the birth values).
+	runner := newHistoryCompactionRunner(sess, fakeHistoryScorer{score: 0.3}, store, live, nil, 1, nil, nil)
 
 	first, err := runner(context.Background())
 	if err != nil {

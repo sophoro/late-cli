@@ -14,6 +14,7 @@ import (
 
 	"late/internal/client"
 	"late/internal/common"
+	"late/internal/compaction"
 	"late/internal/pathutil"
 	"late/internal/session"
 	"late/internal/skill"
@@ -116,6 +117,28 @@ type ToolResultCompactor interface {
 	CompactToolResult(ctx context.Context, toolName, result string) string
 }
 
+// ToolResultMeasurer is the optional scoring extension of the compaction
+// stage: it scores one tool result and writes the audit entry the report-only
+// ("shadow") mode exists to produce, WITHOUT rewriting the result and without
+// writing to the compaction store. *compaction.Pipeline implements it
+// (MeasureToolResult); the executor never names that type, it only type-asserts
+// this interface on the installed compactor.
+//
+// Optional ON PURPOSE. A compactor that implements it lets an agent the
+// per-agent apply policy DECLINES (see SetCompactionApplyPolicy — the root in
+// the root-report-only split) still contribute its scoring round trip and its
+// shadow-log entry, while its history stays byte-identical to the tool's
+// output. A compactor that does not implement it behaves exactly as it did
+// before: a declined result is skipped outright, with no measurement of any
+// kind.
+//
+// The executor calls it only from the deny path of maybeCompactToolResult and
+// IGNORES whatever it returns — the original text is what enters history — so
+// byte-identity never depends on an implementor honouring its own contract.
+type ToolResultMeasurer interface {
+	MeasureToolResult(ctx context.Context, toolName, result string) string
+}
+
 // ToolCallObserver is the optional supersession extension (P3) of the
 // compaction stage: it observes EVERY executed tool call — name plus raw
 // argument JSON — whether or not the result gets compacted, because an
@@ -140,6 +163,12 @@ func observeToolCall(tc client.ToolCall) {
 var (
 	toolResultCompactorMu sync.RWMutex
 	toolResultCompactor   ToolResultCompactor
+	// compactionApplyPolicy is the per-agent mutation decision read next to
+	// toolResultCompactor so both hooks are installed and read as one pair
+	// under the same RWMutex: the value is a plain func copy (no state behind
+	// it), so installing it once at startup and reading it on every tool
+	// result — from the root's goroutine and every subagent's — is race-clean.
+	compactionApplyPolicy func(agentID string) bool
 )
 
 // SetToolResultCompactor installs c as the process-wide compaction stage for
@@ -151,17 +180,84 @@ func SetToolResultCompactor(c ToolResultCompactor) {
 	toolResultCompactor = c
 }
 
+// SetCompactionApplyPolicy installs fn as the process-wide, PER-AGENT answer
+// to one question: "may compaction MUTATE this agent's tool results?". It is
+// consulted by maybeCompactToolResult with the calling agent's orchestrator id
+// (common.GetOrchestratorID: common.MainAgentID for the root, "sub-N" for a
+// subagent) before a result is handed to the compactor, and a false answer
+// returns the original text unchanged, byte for byte — measured first, never
+// rewritten (see the MUTATION paragraph below). Pass nil to remove it.
+//
+// The policy is a hook rather than a second pipeline because the process has
+// exactly ONE compaction.Pipeline and ONE SupersessionIndex shared by every
+// agent (observeToolCall feeds all agents' calls through it); splitting mode
+// therefore has to be a per-call decision, not a per-agent object.
+//
+// MUTATION, which here means "rewrite this agent's history entry" — NOT
+// "hand the result to the compactor at all". A false answer keeps that agent's
+// history byte-identical to what report-only ("shadow") mode guarantees, and it
+// is only the REWRITE that is withheld: the declined result is still MEASURED,
+// not skipped. When the installed compactor implements the optional
+// ToolResultMeasurer, maybeCompactToolResult hands it the original bytes, so the
+// agent still pays the scoring round trip and still writes its shadow-log entry
+// — that audit record is the entire point of report-only mode, and a root that
+// contributed none would make the split worthless. (A compactor that does not
+// implement it is not called at all, exactly as before.) Supersession
+// observations keep flowing either way, because observeToolCall is deliberately
+// NOT gated here — the index is shared. Conversely, the policy does not turn
+// scoring on for an agent whose pipeline is not scoring it: mode stays the
+// scoring switch, this hook is only ever a veto on rewriting history.
+//
+// UNSET (the default) preserves today's behaviour precisely: apply/no-apply is
+// whatever the single installed pipeline already does — relocation armed
+// (EnableRelocation) mutates, a shadow-only pipeline does not. The intended
+// wiring is the root installing a policy that returns false for
+// common.MainAgentID and true for everyone else, which keeps the root
+// conversation byte-identical to report-only while subagents sharing the same
+// pipeline get real relocation.
+func SetCompactionApplyPolicy(fn func(agentID string) bool) {
+	toolResultCompactorMu.Lock()
+	defer toolResultCompactorMu.Unlock()
+	compactionApplyPolicy = fn
+}
+
 // maybeCompactToolResult returns the (possibly compacted) form of result for
 // history. Fail-safe: an oversized result of the expand or recall tool is
 // never re-compacted (both exist to return originals — compacting them
 // again would make them unreachable), and results at or under the size
 // threshold pass through untouched.
+//
+// Order matters: the nil-compactor check, the size floor and the
+// expand/recall exemption all run BEFORE the apply policy is consulted, so an
+// uninstalled policy (or a result that was never going to be offered) costs
+// nothing beyond the one func-pointer copy already taken under the lock. The
+// policy is asked only for a result that would otherwise reach the compactor.
+//
+// A false answer MEASURES the result, it does not skip it: nothing is
+// relocated and no pointer enters history — the ORIGINAL text is returned,
+// byte for byte, whatever the measurement says — but if the compactor also
+// implements ToolResultMeasurer it is handed the result first, so a declined
+// agent still produces its scoring round trip and its shadow-log entry. That
+// returned string is deliberately discarded: byte-identity is enforced here,
+// not delegated to the compactor. A compactor without that optional method is
+// not called at all, which is precisely the pre-measurement behaviour.
 func maybeCompactToolResult(ctx context.Context, toolName, result string) string {
 	toolResultCompactorMu.RLock()
 	c := toolResultCompactor
+	policy := compactionApplyPolicy
 	toolResultCompactorMu.RUnlock()
 	if c == nil || len(result) <= MinCompactToolResultChars ||
 		toolName == tool.ExpandToolName || toolName == tool.RecallToolName {
+		return result
+	}
+	if policy != nil && !policy(common.GetOrchestratorID(ctx)) {
+		// Declined: the rewrite is withheld, the audit record is not. The
+		// measurer's answer is thrown away on purpose — the value the caller
+		// stores is this function's argument, unchanged, so a compactor that
+		// returned anything else could not corrupt history.
+		if m, ok := c.(ToolResultMeasurer); ok {
+			m.MeasureToolResult(ctx, toolName, result)
+		}
 		return result
 	}
 	return c.CompactToolResult(ctx, toolName, result)
@@ -233,11 +329,20 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 		// relation index (edits print nothing but still stale earlier
 		// outputs), and the call id rides the compaction context so the
 		// records relocation stores attribute back to this call.
+		//
+		// This call is UNCONDITIONAL and deliberately independent of the
+		// per-agent apply policy below: there is ONE supersession index for the
+		// whole process, so an agent whose results may not be mutated (the
+		// root, in the root-report-only split) must still contribute the
+		// observations its subagents' expand notes are computed from. Gating
+		// observation on apply would silently starve the shared index.
 		observeToolCall(tc)
 		// Compaction (stage 2): oversized results may be relocated into the
 		// compaction store before they enter history. Shadow mode scores and
 		// logs without changing the result; off mode has no compactor
-		// installed and passes through.
+		// installed and passes through. When a per-agent apply policy is
+		// installed (SetCompactionApplyPolicy) it decides PER AGENT whether
+		// this result may be rewritten at all.
 		result = maybeCompactToolResult(common.WithToolCallID(ctx, tc.ID), tc.Function.Name, result)
 		if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 			return err
@@ -924,6 +1029,20 @@ func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, c
 	// Stage 3A: subagents gracefully summarize progress via a single no-tools
 	// turn and hand back to the orchestrator when still at/above softLimit.
 	if sess.IsSubagent() && sess.CalibratedEstimatedTokens() >= softLimit {
+		// Stage 3A′ first: condensing the frozen head and the pure-prose turns is
+		// strictly less lossy than ending the run, so it gets one shot before the
+		// terminal handoff (see summariseToContinue for every refusal rule). With
+		// no summariser wired — the default — it returns (false, 0) and this
+		// ladder is byte-identical to what it was. When it does fire, the estimate
+		// is re-read: under softLimit the run keeps going and this round never
+		// reaches performSubagentHandoff, which stays reachable exactly once.
+		if applied, _ := summariseToContinue(ctx, ContextCompactionRequest{
+			Session:            sess,
+			SummariseCondensed: getContextSummariser(),
+			ElideStore:         getContextElideStore(),
+		}); applied && sess.CalibratedEstimatedTokens() < softLimit {
+			return "", false, nil
+		}
 		return performSubagentHandoff(ctx, sess, onStreamChunk, ctxSize, inputBudget), true, nil
 	}
 
@@ -931,14 +1050,21 @@ func enforcePreFlightContextBudget(ctx context.Context, sess *session.Session, c
 	// oversized tool-result archival and never calls StartStream past budget.
 	if !sess.IsSubagent() && sess.CalibratedEstimatedTokens() >= inputBudget {
 		truncTarget := max(1, inputBudget-inputBudget/10)
+		// The store is the difference between relocating oversized text and
+		// destroying it: with one wired (SetContextElideStore, threaded here on
+		// the request) the originals are archived and readable again through
+		// expand; with none, TruncateOversizedToolResults can only shorten them in
+		// place, which is what this call used to do unconditionally.
+		store := getContextElideStore()
 		if getContextCompactor() != nil {
 			runContextCompaction(ctx, ContextCompactionRequest{
 				Session:              sess,
 				TruncateTailToTokens: truncTarget,
+				ElideStore:           store,
 			})
 		}
 		if sess.CalibratedEstimatedTokens() >= inputBudget {
-			_, _ = sess.TruncateOversizedToolResults(nil, truncTarget)
+			_, _ = sess.TruncateOversizedToolResults(store, truncTarget)
 		}
 		if after := sess.CalibratedEstimatedTokens(); after >= inputBudget {
 			return "", false, &client.ContextExceededError{
@@ -993,7 +1119,12 @@ func performSubagentHandoff(ctx context.Context, sess *session.Session, onStream
 		acc, err := ConsumeStream(ctx, streamCh, errCh, onStreamChunk)
 		if err == nil && strings.TrimSpace(acc.Content) != "" {
 			_ = sess.AddAssistantMessageWithTools(acc.Content, acc.Reasoning, nil)
-			return acc.Content
+			// Provenance label on what the ORCHESTRATOR reads (the stored
+			// transcript is untouched, and so is this function's control flow:
+			// one stream, one return). A model wrote this handoff, and the parent
+			// is entitled to know that — and to know the harness still verified
+			// none of it.
+			return handoffProvenanceLine(AuthoredModel) + acc.Content
 		}
 	}
 
@@ -1003,18 +1134,33 @@ func performSubagentHandoff(ctx context.Context, sess *session.Session, onStream
 func buildLocalHandoffDigest(sess *session.Session) string {
 	history := sess.HistorySnapshot()
 	var b strings.Builder
+	// Provenance FIRST: before the parent reads a single claim, it must know this
+	// text was concatenated out of history by the harness and not written by a
+	// model that read the tree.
+	b.WriteString(handoffProvenanceLine(AuthoredLocal))
 	b.WriteString("## Completed Work\n")
 	b.WriteString("- Subagent stopped at context threshold before completing additional turns.\n")
 
 	var assistantSnippets []string
 	var toolCalls []string
-	var elidedIDs []string
+	var filesModified []string
 	seenTools := make(map[string]struct{})
-	seenIDs := make(map[string]struct{})
+	seenFile := make(map[string]struct{})
+
+	// Archived ids go through the compaction package's pointer grammar and
+	// nothing else — see harvestArchivedIDs for why the old "any token that
+	// starts with id=" scrape had to go. Harvested BEFORE the loop because the
+	// prose snippets below consult the result: an id the store vetoed must not
+	// survive anywhere in the digest, and the quoted snippets are the other
+	// place one can appear.
+	archive := harvestArchivedIDs(history, getContextElideStore())
 
 	for _, msg := range history {
 		if msg.Role == "assistant" {
 			if txt := strings.TrimSpace(msg.Content.String()); txt != "" {
+				// Redact BEFORE truncating: a 300-byte cut can leave half a
+				// dead pointer behind, and a fragment still carries the id.
+				txt = redactAbsentPointers(txt, archive.absent)
 				if len(txt) > 300 {
 					txt = strings.ToValidUTF8(txt[:300], "") + "..."
 				}
@@ -1029,19 +1175,34 @@ func buildLocalHandoffDigest(sess *session.Session) string {
 					seenTools[desc] = struct{}{}
 					toolCalls = append(toolCalls, desc)
 				}
-			}
-		}
-		txt := msg.Content.String()
-		for _, field := range strings.Fields(txt) {
-			if strings.HasPrefix(field, "id=") {
-				id := strings.TrimRight(strings.TrimPrefix(field, "id="), "],.;")
-				if id != "" {
-					if _, ok := seenIDs[id]; !ok {
-						seenIDs[id] = struct{}{}
-						elidedIDs = append(elidedIDs, id)
+				// The file list is the harness's own reading of the write-shaped
+				// tool calls (the same isWriteTool/filePaths pair summarise.go
+				// uses), not the model's claim about them.
+				if isWriteTool(tc.Function.Name) {
+					for _, p := range filePaths(tc.Function.Arguments) {
+						if _, ok := seenFile[p]; ok {
+							continue
+						}
+						seenFile[p] = struct{}{}
+						filesModified = append(filesModified, p)
 					}
 				}
 			}
+		}
+	}
+	b.WriteString("\n## Files Modified\n")
+	if len(filesModified) == 0 {
+		b.WriteString("- (none recorded: no write-shaped tool call in this history)\n")
+	} else {
+		// Bounded like the tool activity below: this digest exists BECAUSE the
+		// context is gone, so it must not spend the headroom it is trying to
+		// hand back. The omitted count is printed rather than the omission.
+		if n := len(filesModified); n > handoffFilesLimit {
+			fmt.Fprintf(&b, "- (%d earlier path(s) omitted)\n", n-handoffFilesLimit)
+			filesModified = filesModified[n-handoffFilesLimit:]
+		}
+		for _, f := range filesModified {
+			fmt.Fprintf(&b, "- %s\n", f)
 		}
 	}
 
@@ -1069,14 +1230,217 @@ func buildLocalHandoffDigest(sess *session.Session) string {
 		}
 	}
 
-	if len(elidedIDs) > 0 {
+	// The section is printed when there is a DROP to report too, not only when
+	// there are ids: an id that stopped parsing must not vanish quietly.
+	if len(archive.ids) > 0 || archive.dropped() > 0 {
 		b.WriteString("\n## Archived Records (recoverable via expand)\n")
-		for _, id := range elidedIDs {
+		// The drop count is part of the digest because a silent drop would hide a
+		// bug in the harvest: a good pointer that stopped parsing would simply
+		// never be listed, and the gap would surface as a parent failing to
+		// expand a record it needed.
+		b.WriteString(archive.dropNote())
+		if len(archive.ids) == 0 {
+			b.WriteString("- None. Every id-shaped token in this history failed the pointer grammar.\n")
+		}
+		for _, id := range archive.ids {
 			fmt.Fprintf(&b, "- id=%s\n", id)
 		}
 	}
 
 	b.WriteString("\n## Remaining Work & Next Steps\n")
 	b.WriteString("- Review the summary above and spawn a fresh subagent if further investigation or edits are required.\n")
+	return b.String()
+}
+
+// handoffFilesLimit bounds the Files Modified list on the mechanical digest.
+const handoffFilesLimit = 20
+
+// handoffProvenanceLine states WHO wrote a handoff, in the one vocabulary this
+// package already has for it: Summary.Authored in summarise.go, whose values are
+// AuthoredModel ("model") and AuthoredLocal ("local"). No third spelling.
+//
+// The line exists because a model's no-tools final turn and a digest assembled
+// by string concatenation otherwise read identically to the parent, and the
+// confidence a handoff carries is unearned by the mechanical one — a handoff
+// this session asserted a file was fine and that file had never been compiled.
+// The label therefore claims nothing about correctness; it says what KIND of
+// claim the parent is holding, so it can decide whether to re-check.
+func handoffProvenanceLine(authored string) string {
+	if authored == AuthoredModel {
+		return "Digest authored: " + AuthoredModel + " (the subagent's own no-tools final turn; the harness verified none of it)\n"
+	}
+	return "Digest authored: " + AuthoredLocal + " digest (mechanical: assembled from history text by the harness; every claim below is unverified)\n"
+}
+
+// elideOriginalReader is the READ side of the relocation store.
+// session.ElideStore is deliberately write-only (NextID/Put/PutRecord) while the
+// store the expand tool reads from can also read text back — and "is there
+// anything behind this id at all?" is the only question the harvest needs to
+// ask. A store that cannot answer is treated as "cannot check", NEVER as
+// "nothing stored", so wiring a write-only store can never drop a well-formed id.
+type elideOriginalReader interface {
+	Get(id string) (string, bool)
+}
+
+// archivedIDHarvest is one pass of harvestArchivedIDs: the ids safe to list, and
+// the two reasons the rest were not. The reasons are counted apart because they
+// mean different things — "that text never held a pointer" versus "that pointer
+// is well-formed but the store has no such record", the second being a wiring
+// bug worth chasing rather than noise.
+type archivedIDHarvest struct {
+	ids            []string
+	malformed      int
+	missingInStore int
+	// absent is the set missingInStore counts: well-formed pointers the store
+	// proved it cannot serve. The list exists because dropping the LISTING is
+	// not enough — the same id also rides along inside quoted assistant prose,
+	// and a parent that reads an id anywhere in a digest will try to expand it
+	// (see redactAbsentPointers).
+	absent map[string]bool
+}
+
+func (h archivedIDHarvest) dropped() int { return h.malformed + h.missingInStore }
+
+// dropNote renders the drop report, or "" when the harvest threw nothing away
+// (so a clean handoff carries no count and no implication).
+func (h archivedIDHarvest) dropNote() string {
+	var parts []string
+	if h.malformed > 0 {
+		parts = append(parts, fmt.Sprintf("%d malformed pointer(s)", h.malformed))
+	}
+	if h.missingInStore > 0 {
+		parts = append(parts, fmt.Sprintf("%d pointer(s) absent from the archive store", h.missingInStore))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Dropped %s during harvest.\n", strings.Join(parts, " and "))
+}
+
+// harvestArchivedIDs collects the archived-record ids a parent can ACTUALLY
+// expand out of a history snapshot.
+//
+// compaction.FindPointers is the only id source, on purpose, exactly as
+// ExtractFacts already treats it (see summarise.go): the real id grammar lives
+// in internal/compaction (pointerIDCharset is [A-Za-z0-9:_.-]+) and a pointer is
+// only a pointer inside its [[elided …]] wrapper. The harvest this replaces split
+// every message on whitespace and listed any token starting with "id=", so a
+// subagent that had merely READ source code harvested the compiler's own format
+// strings: live handoffs shipped `id=…)"` and a literal `id=%s` line, and the
+// parent then paid an expand call for a pointer that never existed. Anything that
+// is not a well-formed pointer is dropped, never listed and never "cleaned up"
+// into one.
+//
+// Validation is removal-only: an accepted id is listed verbatim, so a good
+// pointer can only ever disappear by being counted as dropped — it can never be
+// rewritten into a different pointer.
+//
+// When a store is wired AND readable it gets a veto of its own: a well-formed id
+// whose text was never Put is still a dead pointer the parent cannot expand, and
+// failing to list it is the same honesty as refusing to list `id=%s`. A
+// well-formed id is never dropped on a charset technicality, and never dropped
+// at all when nothing can prove it is dead.
+func harvestArchivedIDs(msgs []client.ChatMessage, store session.ElideStore) archivedIDHarvest {
+	var pointerIDs []string // well-formed, in document order, may repeat
+	var candidates []string // every token the OLD loose scrape would have listed
+	for _, m := range msgs {
+		txt := m.Content.String()
+		if txt == "" {
+			continue
+		}
+		for _, p := range compaction.FindPointers(txt) {
+			if p.ID != "" {
+				pointerIDs = append(pointerIDs, p.ID)
+			}
+		}
+		for _, field := range strings.Fields(txt) {
+			if strings.HasPrefix(field, "id=") {
+				candidates = append(candidates, strings.TrimRight(strings.TrimPrefix(field, "id="), "],.;"))
+			}
+		}
+	}
+
+	wellFormed := make(map[string]bool, len(pointerIDs))
+	for _, id := range pointerIDs {
+		wellFormed[id] = true
+	}
+
+	reader, _ := store.(elideOriginalReader) // nil or write-only store ⇒ nil ⇒ no store veto
+	h := archivedIDHarvest{}
+	seenID := make(map[string]bool, len(pointerIDs))
+	for _, id := range pointerIDs {
+		if seenID[id] {
+			continue
+		}
+		seenID[id] = true
+		if reader != nil {
+			// The veto fires on a DEFINITE "no" only: reader is nil unless the
+			// store can answer at all, and this branch needs a lookup that
+			// COMPLETED and returned nothing. seenID above is what makes the
+			// count one-per-id, so a pointer repeated through fifty lines is
+			// counted once, like the malformed case below.
+			if _, ok := reader.Get(id); !ok {
+				if h.absent == nil {
+					h.absent = make(map[string]bool)
+				}
+				h.absent[id] = true
+				h.missingInStore++
+				continue
+			}
+		}
+		h.ids = append(h.ids, id)
+	}
+	// Malformed: every id-shaped token the old harvest would have listed, minus
+	// the ids FindPointers proved well-formed. Deduplicated by token, so one
+	// `id=%s` repeated through fifty lines of source a subagent read is reported
+	// as the one junk line it is.
+	seenMalformed := make(map[string]bool)
+	for _, cand := range candidates {
+		if cand == "" || wellFormed[cand] || h.absent[cand] || seenMalformed[cand] {
+			continue
+		}
+		seenMalformed[cand] = true
+		h.malformed++
+	}
+	return h
+}
+
+// deadPointerNote stands in for a [[elided …]] pointer the store vetoed inside
+// quoted prose. It carries no id — that is the whole point — and no "id=", so it
+// can never be re-harvested as a pointer or as a malformed candidate.
+const deadPointerNote = "[pointer dropped: id absent from the archive store]"
+
+// redactAbsentPointers removes the [[elided …]] wrapper of every vetoed pointer
+// from a snippet of history prose and changes nothing else in it.
+//
+// The harvest already refuses to LIST such an id, but on a mechanical digest the
+// same id also rides along inside the quoted assistant prose, and the parent
+// cannot tell a listing from a quotation: either way it reads an id, calls
+// expand, and gets nothing. Redaction is removal-only, exactly like the harvest —
+// the dead wrapper goes, the sentence around it stays — and it is a no-op unless
+// the store actually vetoed something, so a clean or malformed-only digest is
+// byte-identical to the one this replaces.
+func redactAbsentPointers(txt string, absent map[string]bool) string {
+	if len(absent) == 0 || !strings.Contains(txt, "[[elided ") {
+		return txt
+	}
+	var b strings.Builder
+	copied := 0
+	for _, sp := range compaction.FindPointerLineSpans(txt) {
+		if sp[0] < copied || sp[1] > len(txt) {
+			continue
+		}
+		p, ok := compaction.ParsePointer(txt[sp[0]:sp[1]])
+		if !ok || !absent[p.ID] {
+			continue
+		}
+		b.WriteString(txt[copied:sp[0]])
+		b.WriteString(deadPointerNote)
+		copied = sp[1]
+	}
+	if copied == 0 {
+		return txt
+	}
+	b.WriteString(txt[copied:])
 	return b.String()
 }

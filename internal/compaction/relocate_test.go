@@ -665,3 +665,113 @@ func TestStore_ConcurrentAccess(t *testing.T) {
 		t.Error("Get(missing id) must report a miss")
 	}
 }
+
+// newMeasuredRig builds one armed pipeline (store + shadow log + the boundary
+// score map) for the measure-vs-apply comparisons below: the same fixture the
+// armed relocation tests use, so a declined pass and an applied pass over it
+// must produce byte-identical decisions.
+func newMeasuredRig(t *testing.T) (*Pipeline, *Store, *ShadowLog) {
+	t.Helper()
+	d := newDecisionsServer(t, fixedScoresHandler(boundaryScores(0.35)))
+	shadow, err := NewShadowLogAt(filepath.Join(t.TempDir(), "shadow.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPipeline(ResolvedBackend{Backend: Backend{Name: "test", URL: d.srv.URL, Model: "jev-latest"}, APIKey: "k"}, "k", shadow, PipelineOptions{})
+	applyTestGate(p, 0.35, 0.7)
+	store := NewStore()
+	p.EnableRelocation(store, 0.35)
+	return p, store, shadow
+}
+
+// TestPipeline_MeasureToolResultScoresWithoutApplying pins the declined
+// (report-only) pass that per-agent compaction needs: the agent's bytes come
+// back untouched and the store never moves, while the shadow log records
+// exactly what the armed path decided for the same input — every line tagged
+// with the decline reason, so a reader can tell a would-have-been decision
+// from one that applied. Measuring must also leave the pipeline usable: the
+// armed call that follows still relocates.
+func TestPipeline_MeasureToolResultScoresWithoutApplying(t *testing.T) {
+	output, _, _, _ := relocationOutput()
+	ctx := context.Background()
+
+	measP, measStore, measShadow := newMeasuredRig(t)
+	if got := measP.MeasureToolResult(ctx, "Bash", output); got != output {
+		t.Fatalf("MeasureToolResult() altered the tool result:\n got %q\nwant %q", got, output)
+	}
+	if n := measStore.Len(); n != 0 {
+		t.Fatalf("MeasureToolResult() wrote %d store records, want 0", n)
+	}
+
+	// The same input through the applying path, on its own rig.
+	appP, _, appShadow := newMeasuredRig(t)
+	if res, err := appP.CompactToolOutput(ctx, "Bash", output); err != nil {
+		t.Fatalf("CompactToolOutput() error = %v", err)
+	} else if len(res.Elided) == 0 {
+		t.Fatal("the fixture elided nothing, so the decision comparison below would prove nothing")
+	}
+
+	measured, err := measShadow.Snapshot()
+	if err != nil {
+		t.Fatalf("measured Snapshot() error = %v", err)
+	}
+	applied, err := appShadow.Snapshot()
+	if err != nil {
+		t.Fatalf("applied Snapshot() error = %v", err)
+	}
+	if len(measured.Entries) == 0 || len(measured.Entries) != len(applied.Entries) {
+		t.Fatalf("entry counts differ: measured %d, applied %d", len(measured.Entries), len(applied.Entries))
+	}
+	var measuredElides int
+	for i := range applied.Entries {
+		m, a := measured.Entries[i], applied.Entries[i]
+		if a.Declined != "" {
+			t.Errorf("applied entry %s carries Declined %q, want empty", a.SegmentID, a.Declined)
+		}
+		if m.Declined != DeclineReasonApplyPolicy {
+			t.Errorf("measured entry %s Declined = %q, want %q", m.SegmentID, m.Declined, DeclineReasonApplyPolicy)
+		}
+		if m.SegmentID != a.SegmentID || m.Score != a.Score || m.Threshold != a.Threshold || m.Decision != a.Decision {
+			t.Errorf("entry %d differs:\n measured %+v\n applied   %+v", i, m, a)
+		}
+		if m.Decision == DecisionElide {
+			measuredElides++
+		}
+	}
+	if measuredElides == 0 {
+		t.Error("the declined pass recorded no would-have-been elision; report-only mode would log nothing")
+	}
+
+	// Stats and Replay keep counting a declined elide as the would-have-been
+	// elision it is — that number is the whole point of report-only mode.
+	st, err := measShadow.Stats()
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if st.Decisions == 0 || st.ElidedDecisions == 0 {
+		t.Errorf("Stats() on the declined log = %+v, want decisions and would-have-been elisions counted", st)
+	}
+	report, err := measShadow.Replay(0.35)
+	if err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if report.Entries != len(measured.Entries) || report.ElidedEntries != measuredElides {
+		t.Errorf("Replay(0.35) = %+v, want %d entries with %d elided", report, len(measured.Entries), measuredElides)
+	}
+
+	// Measuring must not disarm or poison anything: the armed pass that
+	// follows on the SAME pipeline still relocates into the store.
+	res, err := measP.CompactToolOutput(ctx, "Bash", output)
+	if err != nil {
+		t.Fatalf("armed CompactToolOutput() after measuring error = %v", err)
+	}
+	if len(res.Elided) == 0 {
+		t.Fatal("armed CompactToolOutput() after measuring elided nothing — measuring disarmed or poisoned the pipeline")
+	}
+	if measStore.Len() == 0 {
+		t.Error("armed CompactToolOutput() after measuring stored nothing")
+	}
+	if !strings.Contains(res.CompactText, "[[elided id=") {
+		t.Errorf("compact text carries no pointer: %q", res.CompactText)
+	}
+}

@@ -419,3 +419,112 @@ func TestCompactionBarRetainedBytesOnlyWhenKnown(t *testing.T) {
 		t.Errorf("StoreBytes == 0 must render no retained clause: %q", without)
 	}
 }
+
+// compactionBadgeOf extracts the badge — the FIRST segment of the rendered bar,
+// split on the bar's own two-space separator. The two-mode badge's inner
+// separator is a single-spaced " · ", so it survives the split intact.
+func compactionBadgeOf(t *testing.T, m Model) string {
+	t.Helper()
+	return strings.TrimSpace(strings.Split(plainCompactionBar(m), "  ·  ")[0])
+}
+
+// dimBadgeStyle reproduces the badge's muted rendering (the bar's local `dim`
+// style) so a pin can compare the badge's actual ANSI bytes, not just its text.
+func dimBadgeStyle(s string) string {
+	return lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor).Render(s)
+}
+
+// goodBadgeStyle is the same for the green "applying" badge.
+func goodBadgeStyle(s string) string {
+	return statusSuccessStyle.Render(s)
+}
+
+// The resolved compaction mode is PER AGENT: the root can be report-only while
+// child agents apply real relocations through the same shared pipeline. A badge
+// printing one mode for the process is then a lie about one of them, so both
+// must appear.
+func TestCompactionBarBadgeNamesBothModes(t *testing.T) {
+	m := newCompactionBarModel(t)
+	m.Width = 175
+
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeShadow, SubagentMode: config.CompactionModeEnabled}
+	plain := plainCompactionBar(m)
+	for _, want := range []string{"jev shadow (main)", "enabled (subagents)"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("root-shadow / subagent-enabled bar missing %q: %q", want, plain)
+		}
+	}
+
+	// The other way round: applying root, report-only children.
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled, SubagentMode: config.CompactionModeShadow}
+	plain = plainCompactionBar(m)
+	for _, want := range []string{"jev enabled (main)", "shadow (subagents)"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("root-enabled / subagent-shadow bar missing %q: %q", want, plain)
+		}
+	}
+
+	// An off root with applying children is the same class of blend.
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeOff, SubagentMode: config.CompactionModeEnabled}
+	if plain = plainCompactionBar(m); !strings.Contains(plain, "jev off (main)") || !strings.Contains(plain, "enabled (subagents)") {
+		t.Errorf("root-off / subagent-enabled bar must show both: %q", plain)
+	}
+
+	// And the two-mode badge must still honour the bar's layout contract.
+	m.Compaction = CompactionFacts{Mode: config.CompactionModeShadow, SubagentMode: config.CompactionModeEnabled}
+	for _, w := range []int{24, 50, 80, 120, 180} {
+		m.SetSize(w, 30)
+		row := m.compactionBarView()
+		if strings.Contains(row, "\n") {
+			t.Fatalf("width %d: two-mode badge wrapped: %q", w, row)
+		}
+		if got := lipgloss.Width(row); got != w {
+			t.Fatalf("width %d: rendered width=%d, want %d", w, got, w)
+		}
+	}
+}
+
+// The byte-for-byte pin: SubagentMode is additive, so an empty one (children
+// follow the root) and one equal to Mode must render EXACTLY the historical
+// badge — no "(main)" qualifier, no suffix, same ANSI. Every existing badge and
+// status-string test reads that string; changing it here is what makes them all
+// fail at once.
+func TestCompactionBarBadgeByteIdenticalWhenModesAgree(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    string
+		sub     string
+		want    string
+		history func(string) string
+	}{
+		{"shadow empty", config.CompactionModeShadow, "", "jev shadow", dimBadgeStyle},
+		{"shadow equal", config.CompactionModeShadow, config.CompactionModeShadow, "jev shadow", dimBadgeStyle},
+		{"enabled empty", config.CompactionModeEnabled, "", "jev enabled", goodBadgeStyle},
+		{"enabled equal", config.CompactionModeEnabled, config.CompactionModeEnabled, "jev enabled", goodBadgeStyle},
+		{"off empty", config.CompactionModeOff, "", "jev off", dimBadgeStyle},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newCompactionBarModel(t)
+			m.Width = 175
+			m.Compaction = CompactionFacts{Mode: tc.mode}
+			baseline := m.compactionBarView()
+			m.Compaction = CompactionFacts{Mode: tc.mode, SubagentMode: tc.sub}
+			got := m.compactionBarView()
+
+			if got != baseline {
+				t.Errorf("SubagentMode=%q changed the whole bar:\n baseline %q\n      got %q", tc.sub, baseline, got)
+			}
+			if badge := compactionBadgeOf(t, m); badge != tc.want {
+				t.Errorf("badge = %q, want exactly %q", badge, tc.want)
+			}
+			// Byte-level: the historical styled badge is present verbatim.
+			if hist := tc.history(tc.want); !strings.Contains(got, hist) {
+				t.Errorf("row does not carry the historical badge bytes %q: %q", hist, got)
+			}
+			if strings.Contains(plainCompactionBar(m), "(main)") || strings.Contains(plainCompactionBar(m), "(subagents)") {
+				t.Errorf("one-mode badge must name no agent: %q", plainCompactionBar(m))
+			}
+		})
+	}
+}
