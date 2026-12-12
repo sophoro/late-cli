@@ -1,7 +1,5 @@
 # Architecture
 
-[English](architecture.md) | [简体中文](architecture.zh-CN.md)
-
 ## Design Goal
 
 Late treats **central context as the scarce resource**.
