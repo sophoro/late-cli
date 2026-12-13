@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"flag"
+	"fmt"
 	"strings"
 	"testing"
+
+	"late/internal/helptext"
 )
 
 // newHelpTestFlagSet mirrors main()'s root flag registrations (names and
@@ -42,22 +45,32 @@ func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 	return fs
 }
 
+// renderedFlagRowName returns the flag a rendered output line advertises, and
+// whether the line is a flag row at all: it must open with two spaces and a
+// dash, and the flag name is the token up to the first space or tab.
+// Token-boundary matching keeps "-system-prompt" from being miscounted against
+// the "-system-prompt-file" line, which a plain substring count ("  -"+name)
+// would wrongly attribute to both. This is the ONE shape rule the row helpers in
+// this file share — a note line, which the renderer indents at noteIndent, can
+// never satisfy it.
+func renderedFlagRowName(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, "  -")
+	if !ok {
+		return "", false
+	}
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest, true
+}
+
 // countRenderedFlagLines counts output lines that render the flag `name`:
 // a line starting with "  -" whose flag-name token (up to the first space
-// or tab) equals name exactly. Token-boundary matching keeps "-system-prompt"
-// from being miscounted against the "-system-prompt-file" line, which a
-// plain substring count ("  -"+name) would wrongly attribute to both.
+// or tab) equals name exactly. See renderedFlagRowName for the shape rule.
 func countRenderedFlagLines(out, name string) int {
 	n := 0
 	for _, line := range strings.Split(out, "\n") {
-		rest, ok := strings.CutPrefix(line, "  -")
-		if !ok {
-			continue
-		}
-		if i := strings.IndexAny(rest, " \t"); i >= 0 {
-			rest = rest[:i]
-		}
-		if rest == name {
+		if flagName, ok := renderedFlagRowName(line); ok && flagName == name {
 			n++
 		}
 	}
@@ -71,18 +84,115 @@ func countRenderedFlagLines(out, name string) int {
 func renderedFlagIndex(out, name string) int {
 	offset := 0
 	for _, line := range strings.Split(out, "\n") {
-		if rest, ok := strings.CutPrefix(line, "  -"); ok {
-			tok := rest
-			if i := strings.IndexAny(tok, " \t"); i >= 0 {
-				tok = tok[:i]
-			}
-			if tok == name {
-				return offset
-			}
+		if flagName, ok := renderedFlagRowName(line); ok && flagName == name {
+			return offset
 		}
 		offset += len(line) + 1
 	}
 	return -1
+}
+
+// renderedRowContinuation returns the text of a line that continues a rendered
+// row — one whose text begins at exactly helptext.DescColumn, the hanging indent
+// every wrapped description line and every next-line name cell uses — and
+// whether the line is such a continuation.
+func renderedRowContinuation(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, strings.Repeat(" ", helptext.DescColumn))
+	if !ok || rest == "" || strings.HasPrefix(rest, " ") {
+		return "", false
+	}
+	return rest, true
+}
+
+// renderedFlagRow reads one rendered flag row back out of help output: the value
+// name the row advertises ("" for a boolean, which renders none) and the row's
+// description text, with the renderer's wrapping undone by joining the lines that
+// hang at helptext.DescColumn with a single space.
+//
+// The split between name cell and description comes from helptext's geometry and
+// never from a hand-counted run of spaces: exactly ONE space joins a flag name to
+// its value name, while at least helptext.Gap spaces separate a finished name cell
+// from its description. A name cell wider than helptext.NameWidth owns its line,
+// so its description is picked up from the hanging lines below instead — which is
+// why the boolean check cannot be a "line ends after the name" substring test the
+// way it was while the renderer emitted a TAB.
+func renderedFlagRow(t *testing.T, out, name string) (typeName, desc string, ok bool) {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		flagName, isRow := renderedFlagRowName(line)
+		if !isRow || flagName != name {
+			continue
+		}
+		rest := line[helptext.Indent+len(name)+1:]
+		if lead := len(rest) - len(strings.TrimLeft(rest, " ")); lead == 1 {
+			// The single space is the name/value separator, so the word after
+			// it is the value name rather than description text.
+			body := rest[1:]
+			typeName = body
+			if j := strings.IndexByte(body, ' '); j >= 0 {
+				typeName = body[:j]
+			}
+			rest = body[len(typeName):]
+		}
+		var parts []string
+		if text := strings.TrimLeft(rest, " "); text != "" {
+			parts = append(parts, text)
+		}
+		for j := i + 1; j < len(lines); j++ {
+			hanging, isHanging := renderedRowContinuation(lines[j])
+			if !isHanging {
+				break
+			}
+			parts = append(parts, hanging)
+		}
+		return typeName, strings.Join(parts, " "), true
+	}
+	return "", "", false
+}
+
+// renderedRowColumnProblem explains how the row starting at lines[i] — whose name
+// cell is nameCell, the text that follows the row indent with no padding — fails
+// to start its description at helptext.DescColumn, and returns "" when it is
+// correct. A name cell wider than helptext.NameWidth legitimately owns its line
+// and must put its description at the same column on the line below; that is the
+// fallback, not a violation, so the long `plugin remove …` row is checked by the
+// same rule as every short one instead of being excluded.
+func renderedRowColumnProblem(lines []string, i int, nameCell string) string {
+	line := lines[i]
+	cellEnd := helptext.Indent + len(nameCell)
+	if len(line) < cellEnd {
+		return fmt.Sprintf("row rendered shorter than the name cell %q it was rendered from: %q", nameCell, line)
+	}
+	if len(nameCell) > helptext.NameWidth {
+		if strings.TrimLeft(line[cellEnd:], " ") != "" {
+			return fmt.Sprintf("name cell %q is wider than helptext.NameWidth so it must own its line, but text follows it: %q", nameCell, line)
+		}
+		if i+1 >= len(lines) {
+			return fmt.Sprintf("row %q has no following line to hold its description", nameCell)
+		}
+		if _, hanging := renderedRowContinuation(lines[i+1]); !hanging {
+			return fmt.Sprintf("row %q overflows the name cell, so its description must start at column %d on the next line, got: %q",
+				nameCell, helptext.DescColumn, lines[i+1])
+		}
+		return ""
+	}
+	desc := strings.TrimLeft(line[cellEnd:], " ")
+	if desc == "" {
+		return fmt.Sprintf("row %q fits helptext.NameWidth but renders no description on its own line: %q", nameCell, line)
+	}
+	if start := len(line) - len(desc); start != helptext.DescColumn {
+		return fmt.Sprintf("row %q starts its description at column %d, want helptext.DescColumn (%d): %q",
+			nameCell, start, helptext.DescColumn, line)
+	}
+	return ""
+}
+
+// normaliseHelpProse collapses every run of whitespace to a single space, so
+// rendered help prose can be compared to the paragraph it was rendered from with
+// the renderer's line breaks made irrelevant.
+func normaliseHelpProse(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 // groupBlock returns the slice of out that belongs to the flag group `heading`:
@@ -153,8 +263,16 @@ func TestWriteGroupedFlagsCoversAllGroupedFlagsOnce(t *testing.T) {
 		t.Errorf("all grouped flags were listed, unexpected Other section:\n%s", out)
 	}
 	// Boolean flags must not render a value name; string flags render "string".
-	if !strings.Contains(out, "  -enable-bash\n") {
-		t.Errorf("bool flag should render with no value name:\n%s", out)
+	// The shape check goes through renderedFlagRow rather than looking for a line
+	// that ends after the name: a boolean now shares its line with its
+	// description, so it is the empty value-name cell that says "takes no
+	// argument", not the absence of a description.
+	if typeName, desc, ok := renderedFlagRow(t, out, "enable-bash"); !ok {
+		t.Errorf("bool flag -enable-bash did not render:\n%s", out)
+	} else if typeName != "" {
+		t.Errorf("bool flag should render with no value name, got %q (row: %q):\n%s", typeName, desc, out)
+	} else if !strings.Contains(desc, "usage of enable-bash") {
+		t.Errorf("bool flag -enable-bash lost its description, got %q:\n%s", desc, out)
 	}
 	if !strings.Contains(out, "  -system-prompt string") {
 		t.Errorf("string flag should render with 'string' value name:\n%s", out)
@@ -203,24 +321,44 @@ func TestWriteGroupedFlagsShowsTrueDefaultsWhenMutated(t *testing.T) {
 	}
 
 	out := mutated.String()
-	// True non-zero defaults must survive the mutation; usage strings are
-	// "usage of <name>", so each pattern matches exactly one flag's line.
-	for _, want := range []string{
-		"\tusage of use-tools (default true)\n",
-		"\tusage of subagent-max-turns (default 500)\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("mutated render missing %q:\n%s", want, out)
+	// True non-zero defaults must survive the mutation. Read back through
+	// renderedFlagRow: the description is padded out to the description column
+	// and wrapped there, so a tab-delimited literal is no longer the shape to
+	// look for (and no tab is emitted at all).
+	if typeName, desc, ok := renderedFlagRow(t, out, "use-tools"); !ok {
+		t.Fatalf("flag -use-tools did not render:\n%s", out)
+	} else {
+		if typeName != "" {
+			t.Errorf("-use-tools is a boolean and must advertise no value name, got %q", typeName)
+		}
+		if !strings.Contains(desc, "usage of use-tools") {
+			t.Errorf("mutated render lost -use-tools usage text, got %q:\n%s", desc, out)
+		}
+		if !strings.Contains(desc, "(default true)") {
+			t.Errorf("mutated render must still advertise -use-tools' true default, got %q:\n%s", desc, out)
+		}
+	}
+	if typeName, desc, ok := renderedFlagRow(t, out, "subagent-max-turns"); !ok {
+		t.Fatalf("flag -subagent-max-turns did not render:\n%s", out)
+	} else {
+		if typeName != "int" {
+			t.Errorf("-subagent-max-turns should advertise its int value name, got %q (row: %q)", typeName, desc)
+		}
+		if !strings.HasSuffix(desc, "(default 500)") {
+			t.Errorf("mutated render must still advertise '(default 500)', got %q:\n%s", desc, out)
 		}
 	}
 	// Flags whose true default is the zero value must still render none.
-	for _, want := range []string{
-		"\tusage of show-cwd\n",
-		"\tusage of theme\n",
-		"\tusage of zzz-future-flag\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("mutated render missing %q:\n%s", want, out)
+	for _, name := range []string{"show-cwd", "theme", "zzz-future-flag"} {
+		_, desc, ok := renderedFlagRow(t, out, name)
+		if !ok {
+			t.Fatalf("flag -%s did not render:\n%s", name, out)
+		}
+		if desc == "" {
+			t.Errorf("flag -%s rendered with no description:\n%s", name, out)
+		}
+		if strings.Contains(desc, "(default") {
+			t.Errorf("flag -%s has a zero-value default and must render none, got %q:\n%s", name, desc, out)
 		}
 	}
 	// Parsed values must not leak in as advertised defaults ("(default 1)"
@@ -327,17 +465,22 @@ func TestWriteHelp_PlacesRecoveryFlagsInTheirGroups(t *testing.T) {
 // TestWriteHelp_ShowsRecoveryNote guards the "Session & startup" note, the one
 // place -h explains why -recover is not just another -continue. The note opens
 // with the word "Crash recovery:" and then says -recover resumes from the crash
-// journal, not only the history file: it synthesises a tool result for every
-// tool call the dead run committed but never answered (backends reject such a
-// history with HTTP 400, which is what makes -continue unusable after a crash),
-// restores the todo list, and tells the model what was lost — while
-// `late recover` is the read-only side, never editing. The wanted phrases are
-// single-line so a re-wrap of the note cannot break them. Two layout
-// invariants are asserted too: writeGroupedFlags prefixes only the first line,
-// so continuation lines must stay pre-indented; and the first line must not
-// begin with "-", because that shape identifies a flag line in help output and
-// a dash-initial note is counted as a rendered flag duplicating the name it
-// starts with.
+// journal, not only the history file: it synthesises a tool result for every tool
+// call the dead run committed but never answered (backends reject such a history
+// with HTTP 400, which is what makes -continue unusable after a crash), restores
+// the todo list, and tells the model what was lost — while `late recover` is the
+// read-only side, never editing.
+//
+// The note is authored as ONE unwrapped paragraph and writeGroupNote breaks its
+// lines, so the wording is asserted with whitespace normalised on BOTH sides: the
+// words and their order are pinned, the wrap points are not, and no phrase list
+// can be broken by a re-wrap (a whole-note containment already implies every
+// phrase the old test listed by hand). Two layout invariants stay asserted: the
+// note's first word must not be a dash, because "-flagname" is the shape that
+// identifies a flag row in help output; and every rendered note line must sit one
+// indent step deeper than a flag row (at least 4 columns), which is what makes
+// that collision impossible for any line however the note is reworded or
+// re-wrapped.
 func TestWriteHelp_ShowsRecoveryNote(t *testing.T) {
 	note := ""
 	for _, g := range flagGroups {
@@ -348,38 +491,59 @@ func TestWriteHelp_ShowsRecoveryNote(t *testing.T) {
 	if note == "" {
 		t.Fatal(`"Session & startup" has no note in flagGroups`)
 	}
-	// Invariant: the note's first line must not begin with a dash.
-	// writeGroupedFlags renders the note with a two-space prefix, so a
-	// dash-initial first line takes the exact shape of a flag line and
-	// countRenderedFlagLines would count it as the flag it names.
+	// Invariant: the note's first line must not begin with a dash. A dash-initial
+	// line takes the exact shape of a flag line and countRenderedFlagLines would
+	// count it as the flag it names.
 	if first, _, _ := strings.Cut(note, "\n"); strings.HasPrefix(first, "-") {
 		t.Errorf(`the note's first line must not begin with "-": %q`, first)
-	}
-	for i, line := range strings.Split(note, "\n") {
-		if i == 0 {
-			continue
-		}
-		if !strings.HasPrefix(line, "  ") {
-			t.Errorf("note continuation line %d is not pre-indented and would render at the left margin: %q", i, line)
-		}
 	}
 
 	var buf bytes.Buffer
 	writeHelp(&buf, newHelpTestFlagSet(t))
 	out := buf.String()
-	if !strings.Contains(out, "  "+note) {
-		t.Errorf("the Session & startup note must render verbatim after that group's flags:\n%s", out)
-	}
 	session := groupBlock(t, out, "Session & startup")
-	for _, want := range []string{
-		"Crash recovery:", "crash journal", "history file",
-		"synthesises a tool result", "HTTP", "-continue is unusable",
-		"todo list", "what was lost", "late recover", "read-only",
-		"never edits",
-	} {
-		if !strings.Contains(session, want) {
-			t.Errorf("Session & startup note must mention %q, got:\n%s", want, session)
+
+	// The whole note must render inside its own group's block, wrapping ignored.
+	if got, want := normaliseHelpProse(session), normaliseHelpProse(note); !strings.Contains(got, want) {
+		t.Errorf("the Session & startup note must render in full after that group's flags\n--- note ---\n%s\n--- rendered block ---\n%s", want, got)
+	}
+
+	// Structural invariant, checked against the geometry and not against
+	// noteIndent alone so that lowering noteIndent cannot quietly retire it:
+	// a note sits one full indent step (2 columns) deeper than a flag row, i.e.
+	// at least 4 columns, which is what makes the "  -flagname" shape of a
+	// rendered flag unreachable for any line of a note.
+	const minNoteIndent = helptext.Indent + 2
+	if noteIndent < minNoteIndent {
+		t.Fatalf("noteIndent is %d, want at least %d (one step deeper than the flag-row indent helptext.Indent): a note line at the flag-row indent can be read as a rendered flag",
+			noteIndent, minNoteIndent)
+	}
+	// Pull the rendered note back out of the block: it opens with the note's
+	// first words and runs to the blank line that closes the group.
+	rendered := strings.Split(session, "\n")
+	start := -1
+	for i, line := range rendered {
+		if strings.Contains(line, "Crash recovery:") {
+			start = i
+			break
 		}
+	}
+	if start < 0 {
+		t.Fatalf("the rendered Session & startup block carries no note:\n%s", session)
+	}
+	noteLines := 0
+	for _, line := range rendered[start:] {
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+		noteLines++
+		if indent := len(line) - len(strings.TrimLeft(line, " ")); indent < minNoteIndent {
+			t.Errorf("rendered note line %d is indented %d spaces, want at least %d (noteIndent is %d): a note line at the flag-row indent can be read as a rendered flag: %q",
+				noteLines, indent, minNoteIndent, noteIndent, line)
+		}
+	}
+	if noteLines == 0 {
+		t.Fatalf("the rendered Session & startup note is empty:\n%s", session)
 	}
 }
 
@@ -440,5 +604,183 @@ func TestWriteHelp_ListsRecoverAndProjectCommands(t *testing.T) {
 	}
 	if recoverIdx, projectIdx := strings.Index(block, "  late recover"), strings.Index(block, "  late project"); recoverIdx > projectIdx {
 		t.Errorf("`late recover` must be listed before `late project`:\n%s", block)
+	}
+}
+
+// TestWriteHelp_RendersFlagsInDeclaredGroupOrder pins that the flag block follows
+// flagGroups instead of the alphabetical order flag.PrintDefaults used to impose:
+// inside every group, the byte offsets of the rendered rows must strictly ascend
+// in the order g.flags lists them.
+//
+// "Model & streaming" is then asserted again by name, because it is the one group
+// whose declared order is deliberately NOT alphabetical — max-stream-retries
+// before loop-threshold. Every other group happens to read in near-alphabetical
+// order, so without that pair an implementation that quietly sorted would pass.
+func TestWriteHelp_RendersFlagsInDeclaredGroupOrder(t *testing.T) {
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+
+	for _, g := range flagGroups {
+		block := groupBlock(t, out, g.heading)
+		prevName, prev := "", -1
+		for _, name := range g.flags {
+			idx := renderedFlagIndex(block, name)
+			if idx < 0 {
+				t.Fatalf("flag -%s must render inside the %q block:\n%s", name, g.heading, block)
+			}
+			if prev >= 0 && idx <= prev {
+				t.Errorf("flag -%s (offset %d) must render after -%s (offset %d) in the %q block: the group's flag list IS the render order\n%s",
+					name, idx, prevName, prev, g.heading, block)
+			}
+			prevName, prev = name, idx
+		}
+	}
+
+	model := groupBlock(t, out, "Model & streaming")
+	retries := renderedFlagIndex(model, "max-stream-retries")
+	loop := renderedFlagIndex(model, "loop-threshold")
+	if retries < 0 || loop < 0 || retries >= loop {
+		t.Errorf("-max-stream-retries must render before -loop-threshold; alphabetical output would invert them (got %d and %d):\n%s",
+			retries, loop, model)
+	}
+}
+
+// TestWriteHelp_AllRowsShareOneColumn pins the geometry of the whole `late -h`
+// output: every row of the flag block and of the Commands block starts its
+// description at exactly helptext.DescColumn, no TAB survives anywhere, no line
+// runs past helptext.TextWidth, and no line ends with a space.
+//
+// The rows are checked against the data they are rendered from — each flag's name
+// cell as flag.UnquoteUsage derives it, and commandRows — rather than against a
+// guessed gap, so a row is pinned whether its name cell fits helptext.NameWidth
+// or takes the documented next-line fallback (the two `plugin install …` /
+// `plugin remove …` rows today). Those rows are checked, not excluded: their
+// description must land at the same column on the line below.
+//
+// The one over-wide line allowed is the verbatim `[[elided …]]` pointer example,
+// allow-listed by its content because it is printed exactly as the emitter
+// produces it. The test also pins that exactly one such line exists, so the
+// allow-list cannot stop matching anything and silently excuse every line.
+func TestWriteHelp_AllRowsShareOneColumn(t *testing.T) {
+	fs := newHelpTestFlagSet(t)
+	var buf bytes.Buffer
+	writeHelp(&buf, fs)
+	out := buf.String()
+	lines := strings.Split(out, "\n")
+
+	if strings.Contains(out, "\t") {
+		t.Errorf("help output must be padded with spaces, never a TAB:\n%s", out)
+	}
+	elidedLines := 0
+	for _, line := range lines {
+		if strings.HasSuffix(line, " ") {
+			t.Errorf("line ends with a space (every help surface is right-trimmed): %q", line)
+		}
+		if len(line) <= helptext.TextWidth {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimLeft(line, " "), "[[elided id=") {
+			t.Errorf("line is %d bytes, over helptext.TextWidth (%d): %q", len(line), helptext.TextWidth, line)
+		}
+		elidedLines++
+	}
+	if elidedLines != 1 {
+		t.Errorf("expected exactly 1 over-wide line, the [[elided …]] example, got %d:\n%s", elidedLines, out)
+	}
+
+	// Flag rows: the name cell is "-name", plus the value name the registration
+	// advertises for anything that is not a boolean.
+	nameCells := make(map[string]string)
+	fs.VisitAll(func(f *flag.Flag) {
+		cell := "-" + f.Name
+		if valueName, _ := flag.UnquoteUsage(f); valueName != "" {
+			cell += " " + valueName
+		}
+		nameCells[f.Name] = cell
+	})
+	checked := 0
+	for i, line := range lines {
+		name, isRow := renderedFlagRowName(line)
+		if !isRow {
+			continue
+		}
+		cell, registered := nameCells[name]
+		if !registered {
+			t.Errorf("output renders flag row -%s, which the test FlagSet does not register: %q", name, line)
+			continue
+		}
+		checked++
+		if problem := renderedRowColumnProblem(lines, i, cell); problem != "" {
+			t.Error(problem)
+		}
+	}
+	if checked != len(nameCells) {
+		t.Errorf("checked %d flag rows, want one per registered flag (%d)", checked, len(nameCells))
+	}
+
+	// Commands rows, scoped to the block so the `late recover [<verb>]` synopsis
+	// line in Usage: cannot be mistaken for the row of the same name.
+	start := strings.Index(out, "Commands:")
+	end := strings.Index(out, "Retrieving elided output:")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate the Commands block in:\n%s", out)
+	}
+	rowsStart := start + len("Commands:")
+	if nl := strings.Index(out[rowsStart:], "\n"); nl >= 0 {
+		rowsStart += nl + 1
+	}
+	cmdLines := strings.Split(out[rowsStart:end], "\n")
+	for _, r := range commandRows {
+		idx := -1
+		for i, line := range cmdLines {
+			if strings.HasPrefix(line, "  "+r.Name) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			t.Fatalf("Commands block lost row %q:\n%s", r.Name, strings.Join(cmdLines, "\n"))
+		}
+		if problem := renderedRowColumnProblem(cmdLines, idx, r.Name); problem != "" {
+			t.Errorf("Commands block: %s", problem)
+		}
+	}
+}
+
+// TestWriteHelp_NotesNeverTakeTheShapeOfAFlagRow pins the structural rule that
+// replaced the old hand-wrapping discipline: a group note is rendered at
+// noteIndent, one level deeper than a flag row, so no wording and no wrap of a
+// note can ever produce a line in the "  -flagname" shape that
+// countRenderedFlagLines counts as a rendered flag. Every grouped flag must
+// therefore be counted exactly once over the whole help, notes included.
+//
+// -continue and -recover are asserted again on their own because the "Session &
+// startup" note spells both with a leading dash while explaining what they do:
+// they are the two names for which a duplicate count is a real possibility rather
+// than a hypothetical one.
+func TestWriteHelp_NotesNeverTakeTheShapeOfAFlagRow(t *testing.T) {
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+
+	grouped := 0
+	for _, g := range flagGroups {
+		for _, name := range g.flags {
+			grouped++
+			if n := countRenderedFlagLines(out, name); n != 1 {
+				t.Errorf("flag -%s rendered %d times over the whole help, want exactly 1", name, n)
+			}
+		}
+	}
+	if grouped != 43 {
+		t.Errorf("flagGroups holds %d grouped flags, want the full 43-flag surface", grouped)
+	}
+
+	for _, name := range []string{"continue", "recover"} {
+		if n := countRenderedFlagLines(out, name); n != 1 {
+			t.Errorf("the Session & startup note mentions -%s, which must still appear as exactly 1 rendered flag row, got %d:\n%s",
+				name, n, groupBlock(t, out, "Session & startup"))
+		}
 	}
 }

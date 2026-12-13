@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"late/internal/helptext"
 	"late/internal/projectmem"
 	"late/internal/recovery"
 )
@@ -609,24 +610,53 @@ func recoverWriteJSON(stdout, stderr io.Writer, payload recoverReportJSON) int {
 // every error path (usage there explains a mistake and must stay cheap to
 // read — there is no flag-package dump to mute because the verbs are matched by
 // hand) and to stdout for `recover help`.
-func recoverUsage(stderr io.Writer) {
-	fmt.Fprint(stderr, `usage: late recover [list | show <session id> [--json] [--repair] | clear <session id> | prune | help]
+//
+// The verb rows go through helptext rather than a hand-padded literal: this
+// block used to pad its descriptions to column 21 while every other help surface
+// in the binary moved to helptext.DescColumn, so `late recover` was a misaligned
+// table. The synopsis stays a column-0 headline (recover_project_test.go's
+// lineHasPrefix helper asserts it as a LINE starting at the left margin, so an
+// indent here would break the pin) and says `Usage:` with a capital U because
+// that is what the rest of the binary says.
+func recoverUsage(w io.Writer) {
+	fmt.Fprintln(w, recoverSynopsis)
+	fmt.Fprintln(w)
+	helptext.WriteRows(w, recoverVerbRows)
+	for _, note := range recoverNotes {
+		fmt.Fprintln(w)
+		helptext.WriteParagraph(w, note)
+	}
+}
 
-  list [--project]   one row per journal, newest first (the default; --project limits it to this repo)
-  show <id>          what the journal can prove about one run
-  show <id> --json   the same report as one JSON document (schema_version 1), stdout only
-  show <id> --repair print the repair plan without running it
-  clear <id>         delete that journal (journals only — never a session history)
-  prune              delete journals older than the retention window
+// recoverSynopsis is recover's headline line. It is long (102 bytes, past
+// helptext.TextWidth) because dropping any alternative from it would remove a
+// form the reader can actually type; a synopsis is one line by convention, and
+// the column-0 pin above can only be satisfied by a single unbroken line.
+const recoverSynopsis = "Usage: late recover [list | show <session id> [--json] [--repair] | clear <session id> | prune | help]"
 
-CRASHED in a listing means "no run_finished record": killed, or dead before it
-could write one. A journal survives the session it describes.
+// recoverVerbRows is the verb table: every verb `handleRecoverCommand`
+// dispatches, in dispatch order, with the three `show` flag forms listed apart
+// because they are three different answers (a digest, a document, a plan). The
+// name cells are what the user types, so they are kept verbatim rather than
+// normalised to one shape.
+var recoverVerbRows = []helptext.Row{
+	{Name: "list [--project]", Desc: "one row per journal, newest first (the default; --project limits it to this repo)"},
+	{Name: "show <id>", Desc: "what the journal can prove about one run"},
+	{Name: "show <id> --json", Desc: "the same report as one JSON document (schema_version 1), stdout only"},
+	{Name: "show <id> --repair", Desc: "print the repair plan without running it"},
+	{Name: "clear <id>", Desc: "delete that journal (journals only — never a session history)"},
+	{Name: "prune", Desc: "delete journals older than the retention window"},
+}
 
---project matches the git repository root a journal last ran in, so a run started in a subdirectory counts as this project's.
-
-late recover never edits a history file and never needs an API key. Repairing a
-session happens where its history is already loaded: run "late -recover".
-`)
+// recoverNotes is the prose tail: three rules a first-time caller needs, each
+// one unwrapped paragraph handed to helptext.WriteParagraph so the wrapping is
+// the renderer's and never a hand-counted literal. Order is what a reader hits
+// first: the marker in the listing, then the flag that scopes it, then the
+// read-only promise that decides where a repair actually happens.
+var recoverNotes = []string{
+	`CRASHED in a listing means "no run_finished record": killed, or dead before it could write one. A journal survives the session it describes.`,
+	"--project matches the git repository root a journal last ran in, so a run started in a subdirectory counts as this project's.",
+	`late recover never edits a history file and never needs an API key. Repairing a session happens where its history is already loaded: run "late -recover".`,
 }
 
 // recoverDisplayTS renders a journal timestamp for reading, falling back to the

@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
 	"late/internal/compaction"
+	"late/internal/helptext"
 	"late/internal/pathutil"
 )
 
@@ -443,10 +445,179 @@ func TestExpandCLIArgumentErrors(t *testing.T) {
 			if tc.name == "no args" && !strings.HasPrefix(stderr, "Error: nothing to do") {
 				t.Errorf("stderr=%q, want the error line first", stderr)
 			}
-			if tc.name == "no args" && !strings.Contains(stderr, "usage: late expand") {
-				t.Errorf("stderr=%q, want the subcommand usage after the error", stderr)
+			if tc.name == "no args" && !strings.Contains(stderr, "\nUsage: late expand") {
+				// The leading "\n" is the assertion: the synopsis is the first line
+				// of the hint block and must sit at column 0, and it now says
+				// `Usage:` with a capital U like every other subcommand in the binary.
+				t.Errorf("stderr=%q, want the subcommand usage at column 0 after the error", stderr)
 			}
 		})
+	}
+}
+
+// expandRenderedFlagNames returns the flags a rendered usage block advertises. A
+// row is a line opening with two spaces and a dash, and its name is the token up
+// to the first space, so the short form's "-search <q>" and the long form's
+// "-search string" both yield "search". Wrapped continuation lines cannot match
+// (they begin at helptext.DescColumn, so their third character is a space), and
+// the "<id>" positional row opens with "<" — a positional is not a flag, so it is
+// excluded by the same rule instead of needing a special case.
+func expandRenderedFlagNames(out string) []string {
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(line, "  -")
+		if !ok {
+			continue
+		}
+		if i := strings.IndexByte(rest, ' '); i >= 0 {
+			rest = rest[:i]
+		}
+		names = append(names, rest)
+	}
+	return names
+}
+
+// expandRowFlagNames applies that same name-cell rule to the static short table
+// itself, so the drift pin compares the data behind the hint against the live
+// registrations rather than one render against another render of the same data.
+func expandRowFlagNames(rows []helptext.Row) []string {
+	names := make([]string, 0, len(rows))
+	for _, r := range rows {
+		rest, ok := strings.CutPrefix(r.Name, "-")
+		if !ok {
+			continue
+		}
+		names = append(names, strings.Fields(rest)[0])
+	}
+	return names
+}
+
+// expandSameNames reports whether two name sets hold exactly the same entries,
+// ignoring order (VisitAll is alphabetical, the hint table is mnemonic).
+func expandSameNames(a, b []string) bool {
+	x := append([]string(nil), a...)
+	y := append([]string(nil), b...)
+	sort.Strings(x)
+	sort.Strings(y)
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// expandAssertHelpLayout checks the shape every expand help surface must have:
+// no tabs, no line over the text budget, no trailing space, and every flag row's
+// description beginning at the binary's ONE description column. The layout used
+// to fail this twice over — the hand-padded hint aligned at column 18 and the
+// flag.PrintDefaults dump behind a TAB, so the same flags appeared twice in two
+// styles.
+func expandAssertHelpLayout(t *testing.T, what, out string) {
+	t.Helper()
+	if strings.Contains(out, "\t") {
+		t.Errorf("%s: output contains a TAB:\n%s", what, out)
+	}
+	seen := make(map[string]int)
+	for _, line := range strings.Split(out, "\n") {
+		if len(line) > helptext.TextWidth && !strings.Contains(line, "[[elided") {
+			t.Errorf("%s: line is %d chars, over the %d budget: %q", what, len(line), helptext.TextWidth, line)
+		}
+		if strings.HasSuffix(line, " ") {
+			t.Errorf("%s: line ends with a space: %q", what, line)
+		}
+		if !strings.HasPrefix(line, "  -") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "  -"))
+		if len(fields) == 0 {
+			t.Errorf("%s: rendered flag row with no name cell: %q", what, line)
+			continue
+		}
+		seen[fields[0]]++
+		if len(line) <= helptext.DescColumn {
+			t.Errorf("%s: flag row carries no description: %q", what, line)
+			continue
+		}
+		if line[helptext.DescColumn-1] != ' ' || line[helptext.DescColumn] == ' ' {
+			t.Errorf("%s: description does not start at column %d: %q", what, helptext.DescColumn, line)
+		}
+	}
+	for name, count := range seen {
+		if count != 1 {
+			t.Errorf("%s: flag %q is listed %d times, want exactly once", what, name, count)
+		}
+	}
+}
+
+// TestExpandUsageListsEveryRegisteredFlagOnce pins what the old two-block layout
+// broke. (a) `-h` must list each flag exactly ONCE, in one aligned table — it used
+// to print the short rows and then a flag.PrintDefaults dump of the same seven
+// flags, worded differently, at a second column. (b) The cheap hint printed on an
+// error path must cover exactly the flags the live FlagSet registers, so the two
+// surfaces can never drift when a flag is added or removed. (c) The facts that
+// used to exist only in the short block survive in the long form, which is now
+// rendered from the registrations.
+func TestExpandUsageListsEveryRegisteredFlagOnce(t *testing.T) {
+	expandSandbox(t)
+
+	code, longOut, longErr := runExpand(t, "-h")
+	if code != 0 {
+		t.Fatalf("-h: exit=%d, want 0 (stderr=%q)", code, longErr)
+	}
+	if longErr != "" {
+		t.Errorf("-h: stderr=%q, want empty — help is not an error", longErr)
+	}
+	if !strings.HasPrefix(longOut, "Usage: late expand ") {
+		t.Errorf("-h: stdout=%q, want the synopsis first and at column 0", longOut)
+	}
+	expandAssertHelpLayout(t, "-h", longOut)
+
+	// The two closing rules must survive the renderer: they answer the two
+	// mistakes this command actually gets, and the pointer-line example must stay
+	// byte-exact rather than be re-wrapped.
+	for _, want := range []string{
+		"Flags must come before the id.",
+		`[[elided id=r:1a2b3c4d lines=12-40 tokens=310 ...]]`,
+		"<id>",                          // the positional operand is documented in the long form too
+		"(ceiling 500)",                 // -limit's ceiling: registration prose, not the short block
+		"(default <data dir>/expanded)", // -out's real default, stated where DefValue is empty
+	} {
+		if !strings.Contains(longOut, want) {
+			t.Errorf("-h: stdout missing %q:\n%s", want, longOut)
+		}
+	}
+	// The renderer prints -limit's default; the registration must not also say it.
+	if got := strings.Count(longOut, "(default 50)"); got != 1 {
+		t.Errorf("-h: %q appears %d times, want exactly once (no prose duplicate):\n%s", "(default 50)", got, longOut)
+	}
+
+	// The cheap hint: no args, exit 2, nothing on stdout, "Error:" first.
+	code, hintStdout, hintStderr := runExpand(t)
+	if code != 2 {
+		t.Fatalf("no args: exit=%d, want 2 (stderr=%q)", code, hintStderr)
+	}
+	if hintStdout != "" {
+		t.Errorf("no args: stdout=%q, want empty", hintStdout)
+	}
+	if !strings.HasPrefix(hintStderr, "Error: ") {
+		t.Errorf("no args: stderr=%q, want the error line before the hint", hintStderr)
+	}
+	expandAssertHelpLayout(t, "usage hint", hintStderr)
+
+	// The drift pin, in both directions: a registered flag missing from the short
+	// table (undocumented but usable) and a short-table row for a flag that is no
+	// longer registered (advertised but unusable) both fail this.
+	if names := expandRowFlagNames(expandShortRows); !expandSameNames(names, expandRenderedFlagNames(longOut)) {
+		t.Errorf("short table flags %v, want the flags the live FlagSet registers %v",
+			names, expandRenderedFlagNames(longOut))
+	}
+	if names := expandRenderedFlagNames(hintStderr); !expandSameNames(names, expandRenderedFlagNames(longOut)) {
+		t.Errorf("rendered hint flags %v, want the flags the long form lists %v",
+			names, expandRenderedFlagNames(longOut))
 	}
 }
 

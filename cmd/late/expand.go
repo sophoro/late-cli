@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"late/internal/compaction"
+	"late/internal/helptext"
 	"late/internal/pathutil"
 )
 
@@ -62,10 +63,10 @@ func handleExpandCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(&parseOut)
 	fs.Usage = func() {}
 	listFlag := fs.Bool("list", false, "list the compaction archive, newest first")
-	searchFlag := fs.String("search", "", "lexical search over archived ids, summaries, purposes, tools")
-	explainFlag := fs.String("explain", "", "explain one archived id, without its body")
-	limitFlag := fs.Int("limit", expandDefaultLimit, "max rows -list/-search print")
-	fileFlag := fs.Bool("file", false, "force a file spill instead of inline output")
+	searchFlag := fs.String("search", "", "lexical search over archived ids, summaries, purposes, tools, kinds (no ranking)")
+	explainFlag := fs.String("explain", "", "explain one archived id as a one-line digest, without its body")
+	limitFlag := fs.Int("limit", expandDefaultLimit, fmt.Sprintf("max rows -list/-search print (ceiling %d)", compaction.MaxListArchivedLimit))
+	fileFlag := fs.Bool("file", false, "force a file spill even when the original would fit inline")
 	outFlag := fs.String("out", "", "directory to spill into (default <data dir>/expanded)")
 	helpFlag := fs.Bool("h", false, "print the full flag list (the long form is opt-in; an error costs the short hint)")
 	fs.BoolVar(helpFlag, "help", false, "same as -h")
@@ -86,9 +87,9 @@ func handleExpandCommand(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	// -h/-help is the opt-in long form, on stdout, and succeeds: help was
-	// asked for and help was given. This is the ONLY place PrintDefaults runs,
-	// because the error path deliberately prints the short hint instead.
+	// -h/-help is the opt-in long form, on stdout, and succeeds: help was asked
+	// for and help was given. It is the only path that prints every flag, and it
+	// prints them once, straight from the registrations (see expandUsageDetail).
 	if *helpFlag {
 		expandUsageDetail(stdout, fs)
 		return 0
@@ -435,42 +436,95 @@ func expandSpillDir(override string) (dir string, tempFallback bool) {
 	return filepath.Join(lateDir, "expanded"), false
 }
 
-// expandUsage prints the subcommand's SHORT usage: the synopsis, one line per
-// verb/flag, and the two rules a first-time caller actually needs. The error
-// paths pass stderr — usage there is an explanation of a mistake — and a
-// mistake must stay cheap to read, which is why this does NOT call
-// fs.PrintDefaults(); the flag dump belongs to `-h`, see expandUsageDetail.
-func expandUsage(stderr io.Writer) {
-	fmt.Fprint(stderr, `usage: late expand [-list] [-search <q>] [-explain <id>] [-limit N] [-file] [-out <dir>] [-h] [<id>]
+// expandSynopsis is expand's headline line. It stays at column 0 — a synopsis is
+// a headline, not a row, and every other subcommand prints its own at column 0 —
+// and it says `Usage:` with a capital U because that is what the rest of the
+// binary says; expand was the last lowercase holdout.
+const expandSynopsis = "Usage: late expand [-list] [-search <q>] [-explain <id>] [-limit N] [-file] [-out <dir>] [-h] [<id>]"
 
-  <id>            print one archived original (inline when small, a file when large)
-  -list           list the archive, newest first
-  -search <q>     lexical filter over id/summary/for/tool/kind (no ranking)
-  -explain <id>   one-line digest of one id, without its body
-  -limit N        rows for -list/-search (default 50, ceiling 500)
-  -file           spill to a file even when the original would fit inline
-  -out <dir>      spill directory (default <data dir>/expanded)
+// expandRules is the pair of rules a first-time caller actually needs. It is
+// printed verbatim at column 0 rather than through helptext.WriteParagraph: the
+// second line quotes the pointer-line shape byte for byte, and re-wrapping it
+// would make the help document an id that no longer reads like a real one — the
+// same reason cmd/late/help.go prints its own "[[elided …]]" example raw.
+const expandRules = `Flags must come before the id. An id comes from a pointer line's id= clause,
+e.g. the "r:1a2b3c4d" in "[[elided id=r:1a2b3c4d lines=12-40 tokens=310 ...]]".`
 
-Flags must come before the id. An id comes from a pointer line's id= clause,
-e.g. the "r:1a2b3c4d" in "[[elided id=r:1a2b3c4d lines=12-40 tokens=310 ...]]".
-`)
+// expandArgRow documents the positional operand. It is not a flag, so it is the
+// one row that no FlagSet can supply; both forms print it, and it is the row a
+// reader needs most, since an id is the normal way to invoke the command.
+var expandArgRow = helptext.Row{
+	Name: "<id>",
+	Desc: "print one archived original (inline when small, a file when large)",
 }
 
-// expandUsageDetail is the LONG form: the short hint plus the flag package's
-// own per-flag block. Only `-h`/`-help` reaches here, and it goes to stdout —
-// help was asked for, so it is not an error and must not be billed as one.
-// This is the sole PrintDefaults call in the file: keeping the dump opt-in is
-// what lets an argument mistake cost a hint instead of a screenful, and it is
-// why fs.Usage is muted while parsing (the flag package would otherwise append
-// this same block to its own parse error).
-func expandUsageDetail(stdout io.Writer, fs *flag.FlagSet) {
-	expandUsage(stdout)
-	// PrintDefaults writes to the FlagSet's own output, which is the parse
-	// buffer during parsing; pointing it at stdout is what keeps help on
-	// stdout and parse noise off it. Parsing is over by the time help runs,
-	// so nothing else can be routed to the wrong writer.
-	fs.SetOutput(stdout)
-	fmt.Fprintln(stdout)
-	fmt.Fprintln(stdout, "Flags:")
-	fs.PrintDefaults()
+// expandShortRows is the CHEAP flag table: what an error path prints without a
+// FlagSet in hand and without spending a screen on a mistake. The order is
+// mnemonic (verb, then the modifiers of that verb) rather than the alphabetical
+// order the flag package would give, and the text is deliberately terser than
+// the registration prose.
+//
+// Two rules keep it honest, both pinned by
+// TestExpandUsageListsEveryRegisteredFlagOnce: every registered flag must have
+// exactly one row here (a new flag must never be listable but undocumented), and
+// a row here must not be the ONLY place a fact is written down — the durable
+// wording lives in the registration usage string, which is what `-h` renders.
+// The two "(default …)" mentions below are the exception the rule allows: this
+// table is not rendered from DefValue, so it has to state them or say nothing.
+var expandShortRows = []helptext.Row{
+	{Name: "-list", Desc: "list the archive, newest first"},
+	{Name: "-search <q>", Desc: "lexical filter over id/summary/for/tool/kind (no ranking)"},
+	{Name: "-explain <id>", Desc: "one-line digest of one id, without its body"},
+	{Name: "-limit N", Desc: "rows for -list/-search (default 50, ceiling 500)"},
+	{Name: "-file", Desc: "spill to a file even when the original would fit inline"},
+	{Name: "-out <dir>", Desc: "spill directory (default <data dir>/expanded)"},
+	{Name: "-h", Desc: "print the full flag list (the long form is opt-in; an error costs the short hint)"},
+	{Name: "-help", Desc: "same as -h"},
+}
+
+// expandUsage prints the subcommand's SHORT usage: the synopsis, one line per
+// verb/flag, and the two closing rules. Every usage-error path passes stderr —
+// usage there explains a mistake, and a mistake must stay cheap to read, which
+// is why this is the terse table and never the whole flag dump.
+//
+// The rows go through helptext rather than a hand-padded literal: this block used
+// to pad its descriptions to column 18 while every other help surface in the
+// binary moved to helptext.DescColumn, so `late expand` was the one misaligned
+// table left.
+func expandUsage(w io.Writer) {
+	expandUsageWithRows(w, expandShortRows)
+}
+
+// expandUsageDetail is the LONG form. Only `-h`/`-help` reaches here, and it goes
+// to stdout — help was asked for, so it is not an error and must not be billed as
+// one.
+//
+// It prints the same synopsis and the same closing rules as the short hint, but
+// ONE flag table, built from the live FlagSet via VisitAll, in place of the short
+// rows. That is the fix for the old shape, which printed the short block AND a
+// flag.PrintDefaults() dump: the same seven flags twice, in two styles, worded
+// differently, with the dump's TAB-indented descriptions landing at a column of
+// its own. Deriving the rows from the registrations means the value names come
+// from UnquoteUsage and the "(default X)" clause from DefValue — the long form can
+// no longer contradict the flags it documents, and a registration edit shows up in
+// help by construction. Rows come from cmd/late/help.go's flagRow, which is in
+// this same package, so there is one row-building implementation, not two.
+func expandUsageDetail(w io.Writer, fs *flag.FlagSet) {
+	rows := make([]helptext.Row, 0, fs.NFlag())
+	fs.VisitAll(func(f *flag.Flag) {
+		rows = append(rows, flagRow(f))
+	})
+	expandUsageWithRows(w, rows)
+}
+
+// expandUsageWithRows renders the fixed parts of expand's help around one flag
+// table, so the short and long forms can never diverge in their synopsis, their
+// blank lines, or their closing rules. The positional row is prepended here
+// because neither the static table nor the FlagSet carries it.
+func expandUsageWithRows(w io.Writer, flags []helptext.Row) {
+	fmt.Fprintln(w, expandSynopsis)
+	fmt.Fprintln(w)
+	helptext.WriteRows(w, append([]helptext.Row{expandArgRow}, flags...))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, expandRules)
 }

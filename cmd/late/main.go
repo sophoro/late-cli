@@ -27,6 +27,7 @@ import (
 	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
+	"late/internal/helptext"
 	"late/internal/mcp"
 	"late/internal/pathutil"
 	"late/internal/plugin"
@@ -351,9 +352,9 @@ func main() {
 	// -recover is the recovery counterpart of -continue/-continue-project: it
 	// resumes from the crash journal instead of from a history file alone.
 	recoverReq := flag.Bool("recover", false, "Resume with crash recovery: pick a journaled session, synthesise a tool result for every tool call it committed but never answered, and restore its todo list. The journal itself is never modified. See 'late recover'.")
-	projectMemoryReq := flag.Bool("project-memory", true, "Enable project-level memory: inject .late/NOTES.md and recent learnings into the main and subagent prompts and register the project_memory tool. Disable with -project-memory=false; env LATE_PROJECT_MEMORY=off disables it too.")
+	projectMemoryReq := flag.Bool("project-memory", true, "Enable project-level memory: inject .late/NOTES.md and recent learnings into the main and subagent prompts and register the project_memory tool. Disable with -project-memory=false; Env: LATE_PROJECT_MEMORY=off disables it too.")
 	showCWDReq := flag.Bool("show-cwd", true, "Show the git branch / working directory in the status bar.")
-	themeReq := flag.String("theme", "", "Plugin theme id ('plugin:name' or bare name); env: LATE_THEME.")
+	themeReq := flag.String("theme", "", "Plugin theme id ('plugin:name' or bare name); Env: LATE_THEME.")
 	promptReq := flag.String("prompt", "", "Start the agent immediately with this prompt.")
 	logitBiasReq := flag.String("logit-bias", "", "Main-agent token bias: JSON object or comma-separated TOKEN_ID:BIAS pairs.")
 	suppressThinkingWordsReq := flag.Bool("suppress-thinking-words", false, "Bias anti-overthinking tokens (requires the same model for main agent and subagents).")
@@ -364,12 +365,12 @@ func main() {
 	// low-scoring segments out of oversized tool results (registers the
 	// expand tool so originals stay retrievable).
 	compactionModeReq := flag.String("compaction-mode", "", "Tool-output compaction stage: off, shadow (score + shadow log only), or enabled (also relocate low-scoring segments; adds the expand tool). Overrides config.json compaction-mode. Default: shadow.")
-	compactionThresholdReq := flag.Float64("compaction-threshold", compaction.DefaultRelocationThreshold, "Score (0-1] below which tool-output segments are elided when -compaction-mode=enabled. Overrides config.json compaction-threshold; default 0.35.")
+	compactionThresholdReq := flag.Float64("compaction-threshold", compaction.DefaultRelocationThreshold, "Score (0-1] below which tool-output segments are elided when -compaction-mode=enabled. Overrides config.json compaction-threshold.")
 	replayShadowReq := flag.String("replay-shadow", "", "Replay the default shadow log at the given comma-separated thresholds (e.g. 0.10,0.35,0.50): print the kept/relocated/tokens-saved/still-missed table plus the false-negative rate, then exit. Read-only; the TUI does not start.")
 	calibrateReq := flag.Bool("calibrate-compaction", false, "Fit per-source keep thresholds to what the agent actually used (expand/hit outcomes in the default shadow log): print the fitted default plus the per-tool overrides as paste-ready compaction-threshold / compaction-thresholds JSON, then exit. Read-only; the TUI does not start.")
 	calibrateSamplesReq := flag.String("calibrate-samples", "", "With -calibrate-compaction: read usage samples from this JSONL file ({\"source\",\"kind\",\"score\",\"tokens\",\"used\"} per line) instead of the shadow log.")
-	calibrateMaxLossReq := flag.Float64("calibrate-max-loss", 0.1, "With -calibrate-compaction: largest share (0-1) of used segments the fitted thresholds may still elide. Default 0.1.")
-	calibrateMinUsedReq := flag.Int("calibrate-min-used", 10, "With -calibrate-compaction: fewest used samples a group needs for its own threshold; thinner groups inherit. Default 10.")
+	calibrateMaxLossReq := flag.Float64("calibrate-max-loss", 0.1, "With -calibrate-compaction: largest share (0-1) of used segments the fitted thresholds may still elide.")
+	calibrateMinUsedReq := flag.Int("calibrate-min-used", 10, "With -calibrate-compaction: fewest used samples a group needs for its own threshold; thinner groups inherit.")
 	calibrateCurveReq := flag.Bool("calibrate-curve", false, "With -calibrate-compaction: also print the per-group elided/lost curves behind the fit.")
 	// Compaction setup flow (assess -> plan -> apply, see compaction_plan.go).
 	// The dispatch that consumes them is the single block below the last
@@ -3849,15 +3850,29 @@ func resolveContinueProjectSession() (*session.SessionMeta, error) {
 	return session.GetLatestSessionForDir(projectDir)
 }
 
+// sessionHelpRows is the `late session` verb table. It is a package-level var
+// so bare `late session`, `late session -h` and the unknown-command path all
+// render the same rows rather than three hand-padded copies.
+var sessionHelpRows = []helptext.Row{
+	{Name: "list [-v]", Desc: "List all saved sessions (use -v for verbose/detailed view)"},
+	{Name: "load <id>", Desc: "Load a session by ID (can use prefix)"},
+	{Name: "delete <id>", Desc: "Delete a session by ID"},
+}
+
+// sessionHelpUsage prints the `late session` usage block. Padding, wrapping and
+// the description column come from helptext.WriteRows, so the strings below are
+// content only — no alignment spaces.
+func sessionHelpUsage() {
+	fmt.Println("Usage: late session <list|load|delete> [args...]")
+	fmt.Println("")
+	fmt.Println("Commands:")
+	helptext.WriteRows(os.Stdout, sessionHelpRows)
+}
+
 // handleSessionCommand processes session subcommands.
 func handleSessionCommand(args []string) sessionCommandResult {
 	if len(args) == 0 {
-		fmt.Println("Usage: late session <list|load|delete> [args...]")
-		fmt.Println("")
-		fmt.Println("Commands:")
-		fmt.Println("  list [-v]      List all saved sessions (use -v for verbose/detailed view)")
-		fmt.Println("  load <id>      Load a session by ID (can use prefix)")
-		fmt.Println("  delete <id>    Delete a session by ID")
+		sessionHelpUsage()
 		return sessionCommandResult{}
 	}
 
@@ -3869,6 +3884,11 @@ func handleSessionCommand(args []string) sessionCommandResult {
 	case "list":
 		// Parse flags for list command
 		fs := flag.NewFlagSet("list", flag.ContinueOnError)
+		// Our own one-line usage instead of the flag package's "Usage of list:"
+		// header plus PrintDefaults table: the subcommand's single -v flag does
+		// not need a flag-package-shaped block, and this is the same shape the
+		// error paths below print.
+		fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: late session list [-v]") }
 		verbosePtr := fs.Bool("v", false, "Verbose output")
 		_ = fs.Parse(args[1:])
 		verbose = *verbosePtr
@@ -3902,6 +3922,12 @@ func handleSessionCommand(args []string) sessionCommandResult {
 			os.Exit(1)
 		}
 		handleSessionDelete(commandArgs[0])
+		return sessionCommandResult{ShouldExit: true}
+	case "-h", "--help", "help":
+		// An explicit help request is an answer, not an unknown verb: print the
+		// usage block and exit (the caller in main() returns on ShouldExit)
+		// instead of falling through into the TUI.
+		sessionHelpUsage()
 		return sessionCommandResult{ShouldExit: true}
 	default:
 		fmt.Printf("Unknown session command: %s\n", args[0])
@@ -3994,17 +4020,34 @@ func handleSessionDelete(id string) {
 	fmt.Printf("Deleted session: %s\n", meta.Title)
 }
 
+// worktreeHelpRows is the `late worktree` verb table, shared by the no-args
+// usage block, the unknown-command path and `late worktree -h` so the three
+// cannot drift.
+var worktreeHelpRows = []helptext.Row{
+	{Name: "list", Desc: "List all worktrees"},
+	{Name: "create <path> [branch]", Desc: "Create a new worktree at given path (defaults to current branch)"},
+	{Name: "remove <path>", Desc: "Remove a worktree"},
+	{Name: "active", Desc: "Show current worktree"},
+}
+
+// worktreeHelpUsage prints the `late worktree` usage block. helptext.WriteRows
+// owns the padding and the description column, so the rows above hold content
+// only.
+func worktreeHelpUsage() {
+	fmt.Println("Usage: late worktree <command> [args...]")
+	fmt.Println("")
+	fmt.Println("Commands:")
+	helptext.WriteRows(os.Stdout, worktreeHelpRows)
+}
+
 // handleWorktreeCommand processes worktree subcommands
 // Returns: true if a valid command was handled, false otherwise
 func handleWorktreeCommand(args []string) bool {
 	if len(args) == 0 {
-		fmt.Println("Usage: late worktree <command> [args...]")
-		fmt.Println("")
-		fmt.Println("Commands:")
-		fmt.Println("  list              List all worktrees")
-		fmt.Println("  create <path> [branch]  Create a new worktree at given path (defaults to current branch)")
-		fmt.Println("  remove <path>     Remove a worktree")
-		fmt.Println("  active            Show current worktree")
+		// Returning false here is existing intended behaviour: bare
+		// `late worktree` prints the usage block and carries on into the TUI.
+		// Only an explicit help request (below) exits.
+		worktreeHelpUsage()
 		return false
 	}
 
@@ -4036,16 +4079,15 @@ func handleWorktreeCommand(args []string) bool {
 	case "active":
 		handleWorktreeActive()
 		return true
+	case "-h", "--help", "help":
+		// An explicit help request must NOT reach the TUI: returning true makes
+		// the caller in main() return instead of continuing to LoadConfig and
+		// starting the program.
+		worktreeHelpUsage()
+		return true
 	default:
 		fmt.Printf("Unknown worktree command: %s\n", args[0])
-		fmt.Println("")
-		fmt.Println("Usage: late worktree <command> [args...]")
-		fmt.Println("")
-		fmt.Println("Commands:")
-		fmt.Println("  list              List all worktrees")
-		fmt.Println("  create <path> [branch]  Create a new worktree at given path (defaults to current branch)")
-		fmt.Println("  remove <path>     Remove a worktree")
-		fmt.Println("  active            Show current worktree")
+		worktreeHelpUsage()
 		return false
 	}
 }

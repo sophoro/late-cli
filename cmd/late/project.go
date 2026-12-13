@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"late/internal/helptext"
 	"late/internal/projectmem"
 )
 
@@ -106,8 +107,8 @@ func resolveProjectCmdRoot() (string, error) {
 // handleProjectCommand dispatches `late project` over the project memory
 // directory (<project root>/.late: NOTES.md curated, learnings.jsonl
 // append-only, state.json a sidecar) and returns the process exit code —
-// main() os.Exit's with it, exactly like handleExpandCommand (expand.go:53)
-// and handleConfigCommand (config_cmd.go:102). Writing only to the injected
+// main() os.Exit's with it, exactly like `handleExpandCommand` in expand.go and
+// `handleConfigCommand` in config_cmd.go. Writing only to the injected
 // writers is what makes that possible: a verb that printed on os.Stdout or
 // called os.Exit itself would be untestable and would skip the deferred
 // cleanup the process relies on.
@@ -191,11 +192,11 @@ func handleProjectCommand(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// projectRejectArgs gates the verbs that take nothing (recover.go:427 is the
-// precedent). Ignoring `late project notes extra` would render a file the user
-// did not ask about; rejecting it is one line of noise that keeps the listing
-// trustworthy. Returns false after printing the reason and the usage — the
-// caller turns that into exit 2.
+// projectRejectArgs gates the verbs that take nothing (`recoverRejectArgs` in
+// recover.go is the precedent). Ignoring `late project notes extra` would render
+// a file the user did not ask about; rejecting it is one line of noise that keeps
+// the listing trustworthy. Returns false after printing the reason and the
+// usage — the caller turns that into exit 2.
 func projectRejectArgs(verb string, args []string, stderr io.Writer) bool {
 	if len(args) == 0 {
 		return true
@@ -305,8 +306,8 @@ func projectStatLine(stdout io.Writer, path string) {
 //
 // stdout carries the file's bytes and NOTHING else, so `late project notes >
 // NOTES.md` round-trips exactly and `late project notes | grep` sees no header:
-// the root line and every note go to stderr. That is expand.go's inline-mode
-// contract (expand.go:380-391) applied to the file this command curates.
+// the root line and every note go to stderr. That is the inline-mode contract of
+// `expandOriginal` in expand.go, applied to the file this command curates.
 //
 // It reads the file itself rather than projectmem.LoadNotes, because LoadNotes
 // caps the read at NotesBudget (8192 bytes) — correct for prompt injection,
@@ -450,9 +451,10 @@ func (l *projectStringList) Set(value string) error {
 // paste still lands as one parseable record.
 func projectLearn(stdout, stderr io.Writer, args []string) int {
 	fs := flag.NewFlagSet("learn", flag.ContinueOnError)
-	// The flag package's own output and Usage are muted, as in expand.go:56-61:
-	// ContinueOnError would otherwise append the whole per-flag dump to its own
-	// parse message, and a one-word typo should cost a hint, not a screenful.
+	// The flag package's own output and Usage are muted, exactly as
+	// `handleExpandCommand` mutes them in expand.go: ContinueOnError would
+	// otherwise append the whole per-flag dump to its own parse message, and a
+	// one-word typo should cost a hint, not a screenful.
 	var parseOut bytes.Buffer
 	fs.SetOutput(&parseOut)
 	fs.Usage = func() {}
@@ -484,9 +486,10 @@ func projectLearn(stdout, stderr io.Writer, args []string) int {
 		}
 	}
 
-	// The text is validated before the root is resolved: an error about the
-	// command line must not depend on the filesystem (expand.go:126 is the same
-	// rule), and a refusal must not have touched anything.
+	// The text is validated before the root is resolved — the same rule
+	// `handleExpandCommand` states before it opens the archive store: an error
+	// about the command line must not depend on the filesystem, and a refusal
+	// must not have touched anything.
 	text := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if text == "" {
 		fmt.Fprintln(stderr, `Error: late project learn needs the text to remember: late project learn "<one line>" — nothing was written`)
@@ -603,9 +606,10 @@ func projectFacetSuffix(l projectmem.Learning) string {
 // storage-shaped answer.
 func projectLearnings(stdout, stderr io.Writer, args []string) int {
 	fs := flag.NewFlagSet("learnings", flag.ContinueOnError)
-	// The flag package's own output and Usage are muted, as in expand.go:56-61:
-	// ContinueOnError would otherwise append the whole per-flag dump to its own
-	// parse message, and a one-word typo should cost a hint, not a screenful.
+	// The flag package's own output and Usage are muted, exactly as
+	// `handleExpandCommand` mutes them in expand.go: ContinueOnError would
+	// otherwise append the whole per-flag dump to its own parse message, and a
+	// one-word typo should cost a hint, not a screenful.
 	var parseOut bytes.Buffer
 	fs.SetOutput(&parseOut)
 	fs.Usage = func() {}
@@ -736,7 +740,8 @@ func projectSearch(stdout, stderr io.Writer, args []string) int {
 		projectUsage(stderr)
 		return 2
 	}
-	// Validated before the root is resolved (expand.go:126's rule): a bad kind is
+	// Validated before the root is resolved, by `handleExpandCommand`'s rule that
+	// a command-line error must not depend on the filesystem: a bad kind is
 	// a command-line mistake, and an unknown kind would also match nothing —
 	// reporting an empty search for a typo would blame the memory for the typo.
 	kindWanted := ""
@@ -1011,7 +1016,7 @@ type projectSearchJSON struct {
 }
 
 // projectWriteSearchJSON encodes the result as one document, imitating
-// recoverWriteJSON (recover.go:595): two-space indent for whoever cats it into a
+// `recoverWriteJSON` in recover.go: two-space indent for whoever cats it into a
 // pager, plus the trailing newline MarshalIndent does not write. Hits is built
 // as an empty slice, never a nil one, so an empty answer encodes as [] and not
 // as null — "no hits" and "no such field" are different statements.
@@ -1094,28 +1099,72 @@ func projectPlural(n int) string {
 // committed). It goes to stdout for `help` and to stderr on every error path,
 // where it explains a mistake and must stay cheap to read — there is no
 // flag-package dump here because the verbs are matched by hand.
+//
+// The verb rows go through helptext rather than a hand-padded literal: this
+// block used to pad its descriptions to column 25 while every other help surface
+// in the binary moved to helptext.DescColumn. The synopsis stays a column-0
+// headline, and says `Usage:` with a capital U because that is what the rest of
+// the binary says.
 func projectUsage(w io.Writer) {
-	fmt.Fprint(w, `usage: late project [status | notes | note | learn [flags] "<text>" | learnings [--limit N] | search [flags] "<text>" | help]
+	fmt.Fprintln(w, projectSynopsis)
+	fmt.Fprintln(w)
+	helptext.WriteRows(w, projectVerbRows)
+	for _, note := range projectUsageNotes {
+		fmt.Fprintln(w)
+		helptext.WriteParagraph(w, note)
+	}
+}
 
-  status                 what this project remembers (the default; read-only, creates nothing)
-  notes                  print .late/NOTES.md verbatim (bytes on stdout, notes on stderr)
-  note                   read ALL of stdin and REPLACE NOTES.md (empty stdin is refused)
-  learn "<text>"         append one learning, source "cli" (append-only, never rewrites)
-                         flags BEFORE the text: --key K --kind KIND --path P --tag T (P and T repeatable)
-  learnings [--limit N]  print learnings newest first (default 30, clamped to 1..200)
-  search ["<text>"]      search the log: full text, ranked best first, plus filters
-                         --path P --key K --kind KIND --limit N (default 8, max 50)
-                         --explain (why each hit matched) --json (document on stdout only)
-                         no text needs a filter; a filtered listing is newest-first, NOT ranked
-  help                   this text
+// projectSynopsis is project's headline line. It is long (125 bytes, past
+// helptext.TextWidth) because every verb and both flag-carrying shapes have to
+// be visible at once, and because a synopsis is one unbroken line printed at
+// column 0 — wrapping it would put a continuation line at the margin and read as
+// a second synopsis.
+const projectSynopsis = `Usage: late project [status | notes | note | learn [flags] "<text>" | learnings [--limit N] | search [flags] "<text>" | help]`
 
-Project memory lives in <project root>/.late — NOTES.md (curated, rewritten whole
-by `+"`note`"+`), learnings.jsonl (append-only), state.json (which session wrote
-last). The root is the git repository root when the current directory is inside
-one, and the current directory otherwise.
+// projectSubIndent is how far a second-level row sits below the verb it belongs
+// to. It is helptext.Row.Indent rather than a run of hand-typed spaces: the
+// renderer shifts the name cell and the hanging indent together, so a
+// continuation stays a column when the geometry changes — and it is what keeps
+// `learn`'s flag list from being read as a verb of its own.
+const projectSubIndent = 2
 
-That directory is COMMITTED BY DEFAULT: it is shared memory, diffed and reviewed
-like source. Every verb prints the root it acted on. Exit codes: 0 success,
-1 unreadable or refused, 2 bad subcommand or flag.
-`)
+// projectVerbRows is the verb table, in dispatch order. `learn` and `search`
+// each carry a second-level row (or three) because their flags cannot fit inside
+// one description without turning the row into a paragraph; an empty Name makes
+// those rows pure continuations, so the description column stays at
+// helptext.DescColumn+projectSubIndent for the whole sub-list.
+var projectVerbRows = []helptext.Row{
+	{Name: "status", Desc: "what this project remembers (the default; read-only, creates nothing)"},
+	{Name: "notes", Desc: "print .late/NOTES.md verbatim (bytes on stdout, notes on stderr)"},
+	{Name: "note", Desc: "read ALL of stdin and REPLACE NOTES.md (empty stdin is refused)"},
+	{Name: `learn "<text>"`, Desc: `append one learning, source "cli" (append-only, never rewrites)`},
+	{
+		Indent: projectSubIndent,
+		Desc:   "flags BEFORE the text: --key K --kind KIND --path P --tag T (P and T repeatable)",
+	},
+	{Name: "learnings [--limit N]", Desc: "print learnings newest first (default 30, clamped to 1..200)"},
+	{Name: `search ["<text>"]`, Desc: "search the log: full text, ranked best first, plus filters"},
+	{
+		Indent: projectSubIndent,
+		Desc:   "--path P --key K --kind KIND --limit N (default 8, max 50)",
+	},
+	{
+		Indent: projectSubIndent,
+		Desc:   "--explain (why each hit matched) --json (document on stdout only)",
+	},
+	{
+		Indent: projectSubIndent,
+		Desc:   "no text needs a filter; a filtered listing is newest-first, NOT ranked",
+	},
+	{Name: "help", Desc: "this text"},
+}
+
+// projectUsageNotes is the prose tail: where the memory lives, and what that means
+// for a shared checkout. Each is one unwrapped paragraph handed to
+// helptext.WriteParagraph, so the line breaks are the renderer's and the
+// sentences cannot be silently re-flowed out of existence.
+var projectUsageNotes = []string{
+	"Project memory lives in <project root>/.late — NOTES.md (curated, rewritten whole by `note`), learnings.jsonl (append-only), state.json (which session wrote last). The root is the git repository root when the current directory is inside one, and the current directory otherwise.",
+	"That directory is COMMITTED BY DEFAULT: it is shared memory, diffed and reviewed like source. Every verb prints the root it acted on. Exit codes: 0 success, 1 unreadable or refused, 2 bad subcommand or flag.",
 }

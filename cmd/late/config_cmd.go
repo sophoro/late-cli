@@ -42,18 +42,18 @@ import (
 	"late/internal/compaction"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
+	"late/internal/helptext"
 )
-
-// configVerbColumn is the width of the verb cell in the verb list, chosen so
-// the summaries start at the same column the `Commands:` block in help.go uses
-// (index 37) and the two lists read as one table. help.go repeats these verb
-// lines because it renders before any command dispatch exists;
-// TestConfigVerbListMatchesHelp pins the two against each other.
-const configVerbColumn = 35
 
 // configVerbs is the `late config` verb list. Slice 2 adds the write verbs
 // (diff, sync, the setup menu) to this same slice; help.go's Commands block
 // repeats these lines because it renders before any command dispatch exists.
+//
+// The column these summaries start at is not a width counted here: the list
+// goes through internal/helptext, the same renderer help.go's `Commands:` block
+// uses, so root help and `late config help` are aligned by construction instead
+// of by two hand-counted literals. TestConfigVerbListMatchesHelp pins the two
+// against each other.
 var configVerbs = []struct{ usage, summary string }{
 	{"config where [--json]", "Which config file is in force, and where to edit it"},
 	{"config path", "Print the loaded config.json path only"},
@@ -198,16 +198,20 @@ func handleConfigCommand(args []string, out, errOut io.Writer) int {
 	}
 }
 
-// writeConfigVerbList prints the verb list. It goes to stdout for `help`/no
-// args and to stderr after an unknown verb, which is what makes `late config
-// frobnicate` self-correcting instead of a bare error.
+// writeConfigVerbList prints the verb list through helptext.WriteRows — the
+// same renderer the root `Commands:` block uses, so the two share one
+// description column. It goes to stdout for `help`/no args and to stderr after
+// an unknown verb, which is what makes `late config frobnicate`
+// self-correcting instead of a bare error.
 func writeConfigVerbList(w io.Writer) {
 	fmt.Fprintln(w, "Usage: late config <command> [args...]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
+	rows := make([]helptext.Row, 0, len(configVerbs))
 	for _, v := range configVerbs {
-		fmt.Fprintf(w, "  %-*s%s\n", configVerbColumn, v.usage, v.summary)
+		rows = append(rows, helptext.Row{Name: v.usage, Desc: v.summary})
 	}
+	helptext.WriteRows(w, rows)
 }
 
 // configJSONFlag consumes the one verb-local flag this slice defines. It is

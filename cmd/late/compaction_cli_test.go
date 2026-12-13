@@ -690,14 +690,18 @@ func compactSpace(s string) string {
 // renders with no "Other:" section — the assertion that fails the moment a
 // name is dropped from the group table but left in help_test.go's mirror.
 func TestCompactionSetupFlagsGroupedUnderCompaction(t *testing.T) {
+	// The compaction surface is spread over THREE groups — "Context compaction",
+	// "Compaction calibration" and "Compaction setup & assessment" — so
+	// membership is the UNION of every group whose heading says compaction,
+	// matched on the substring all three share rather than on one exact heading.
 	var group []string
 	for _, g := range flagGroups {
-		if g.heading == "Context compaction" {
-			group = g.flags
+		if strings.Contains(g.heading, "ompaction") {
+			group = append(group, g.flags...)
 		}
 	}
 	if group == nil {
-		t.Fatal(`no "Context compaction" group in flagGroups`)
+		t.Fatal(`no group whose heading contains "ompaction" in flagGroups`)
 	}
 	for _, name := range compactionSetupFlagNames {
 		found := false
@@ -725,9 +729,13 @@ func TestCompactionSetupFlagsGroupedUnderCompaction(t *testing.T) {
 		if n := countRenderedFlagLines(out, name); n != 1 {
 			t.Errorf("flag -%s rendered %d times, want exactly 1", name, n)
 		}
-		// Boolean flags render as "  -name\n" (no value name), so this is an
-		// exact line match and cannot be satisfied by a longer name.
-		idx := strings.Index(out, "  -"+name+"\n")
+		// A flag row is "  -name" padded with SPACES out to the description
+		// column, so the name cell ends in the renderer's >=2-space gap and not
+		// in a newline: a boolean no longer owns its whole line. The gap is still
+		// a token boundary — a sibling like -compaction-assess-json has a "-"
+		// after "-compaction-assess", never a space — so this cannot be matched
+		// by a longer name.
+		idx := strings.Index(out, "  -"+name+"  ")
 		if idx < start || idx > end {
 			t.Errorf("flag -%s must render inside the Context compaction block, got index %d (block %d..%d)", name, idx, start, end)
 		}

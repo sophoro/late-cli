@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+
+	"late/internal/helptext"
 )
 
 // HandlePluginCommand dispatches `late plugin <subcommand>` to the appropriate handler.
@@ -124,19 +126,32 @@ func hasHelpFlag(args []string) bool {
 	return false
 }
 
+// pluginCommandRows is the `Commands:` table of `late plugin` help. The rows
+// are data, not a padded literal: the previous hand-padded block aligned its
+// descriptions at column 24 while every other help surface in the binary uses
+// helptext.DescColumn, so `late plugin -h` was the one misaligned block. The
+// alias spellings ("list, ls") stay in the name cell, which is where a reader
+// looks for them.
+var pluginCommandRows = []helptext.Row{
+	{Name: "list, ls", Desc: "List installed plugins"},
+	{Name: "install, i <src>", Desc: "Install a plugin (npm package, git url, or local path)"},
+	{Name: "remove, rm <name>", Desc: "Remove a plugin"},
+	{Name: "link <path>", Desc: "Link a local directory as a plugin (dev mode)"},
+	{Name: "update [name]", Desc: "Update plugins (all or specific)"},
+	{Name: "enable <name>", Desc: "Enable a plugin"},
+	{Name: "disable <name>", Desc: "Disable a plugin"},
+}
+
 func printPluginUsage() {
-	fmt.Fprintf(os.Stderr, `Usage: late plugin <command> [args...]
-
-Commands:
-  list, ls              List installed plugins
-  install, i <src>      Install a plugin (npm package, git url, or local path)
-  remove, rm <name>     Remove a plugin
-  link <path>           Link a local directory as a plugin (dev mode)
-  update [name]         Update plugins (all or specific)
-  enable <name>         Enable a plugin
-  disable <name>        Disable a plugin
-
-Examples:
+	// The header stays at column 0 (tests pin "Usage: late plugin <command>"),
+	// and the Examples: block stays verbatim prose — only the verb table is
+	// rendered. Writer stays os.Stderr: that is this command's contract.
+	fmt.Fprintln(os.Stderr, "Usage: late plugin <command> [args...]")
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, "Commands:")
+	helptext.WriteRows(os.Stderr, pluginCommandRows)
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintf(os.Stderr, `Examples:
   late plugin install @late/plugin-graph-rag
   late plugin install https://github.com/user/late-plugin.git
   late plugin install github:user/late-plugin
@@ -394,4 +409,3 @@ func handlePluginEnable(pm *PluginManager, args []string, enable bool) {
 	}
 	fmt.Printf("%s %s\n", plugin.Name, state)
 }
-

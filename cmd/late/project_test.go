@@ -322,7 +322,7 @@ func TestProjectUnknownSubcommandExitsTwo(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("unknown subcommand exit code = %d, want 2: stderr=%q", code, stderr)
 	}
-	if !strings.Contains(stderr, "unknown late project subcommand") || !strings.Contains(stderr, "usage: late project") {
+	if !strings.Contains(stderr, "unknown late project subcommand") || !strings.Contains(stderr, "Usage: late project") {
 		t.Errorf("usage was not printed on stderr:\n%s", stderr)
 	}
 	if stdout != "" {
@@ -343,7 +343,7 @@ func TestProjectHelpExitsZeroOnStdout(t *testing.T) {
 		if code != 0 {
 			t.Errorf("%s exit code = %d, want 0: stderr=%q", verb, code, stderr)
 		}
-		if !strings.Contains(stdout, "usage: late project") || !strings.Contains(stdout, "learnings") {
+		if !strings.Contains(stdout, "Usage: late project") || !strings.Contains(stdout, "learnings") {
 			t.Errorf("%s did not print the usage on stdout:\n%s", verb, stdout)
 		}
 		if stderr != "" {
@@ -870,7 +870,7 @@ func TestProjectSearchWithNoQueryAndNoFilterExitsTwo(t *testing.T) {
 	if stdout != "" {
 		t.Errorf("a usage error printed on stdout:\n%s", stdout)
 	}
-	if !strings.Contains(stderr, "needs something to look for") || !strings.Contains(stderr, "usage: late project") {
+	if !strings.Contains(stderr, "needs something to look for") || !strings.Contains(stderr, "Usage: late project") {
 		t.Errorf("bare `search` did not explain itself on stderr:\n%s", stderr)
 	}
 	if _, err := os.Stat(projectmem.Dir(root)); !os.IsNotExist(err) {

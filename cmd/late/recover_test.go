@@ -404,7 +404,7 @@ func TestRecoverUsageErrors(t *testing.T) {
 	if code != 0 || stdout == "" || stderr != "" {
 		t.Errorf("`recover help`: code = %d stdout %d bytes stderr %q", code, len(stdout), stderr)
 	}
-	if !strings.Contains(stdout, "usage: late recover") || !strings.Contains(stdout, "never edits a history") {
+	if !strings.Contains(stdout, "Usage: late recover") || !strings.Contains(stdout, "never edits a history") {
 		t.Errorf("help text incomplete:\n%s", stdout)
 	}
 	if code, stdout, stderr = runRecover(t, "-h"); code != 0 || stdout == "" || stderr != "" {
@@ -430,7 +430,7 @@ func TestRecoverUsageErrors(t *testing.T) {
 		if stdout != "" {
 			t.Errorf("%s: wrote to stdout: %q", tc.name, stdout)
 		}
-		if !strings.Contains(stderr, "usage: late recover") {
+		if !strings.Contains(stderr, "Usage: late recover") {
 			t.Errorf("%s: stderr has no usage:\n%s", tc.name, stderr)
 		}
 	}

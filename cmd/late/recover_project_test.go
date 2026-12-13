@@ -273,8 +273,8 @@ func TestRecoverListProjectFlagParsing(t *testing.T) {
 		if !strings.Contains(stderr, "--project") && !strings.Contains(stderr, "at most one flag") {
 			t.Errorf("%s: stderr does not name the flag: %q", tc.name, stderr)
 		}
-		if !lineHasPrefix(stderr, "usage: late recover") {
-			t.Errorf("%s: stderr must carry the usage line starting `usage: late recover`, got %q", tc.name, stderr)
+		if !lineHasPrefix(stderr, "Usage: late recover") {
+			t.Errorf("%s: stderr must carry the usage line starting `Usage: late recover`, got %q", tc.name, stderr)
 		}
 	}
 
@@ -285,7 +285,7 @@ func TestRecoverListProjectFlagParsing(t *testing.T) {
 	if code != 2 {
 		t.Errorf("`prune --project`: code = %d, want 2 (stdout %q stderr %q)", code, stdout, stderr)
 	}
-	if stdout != "" || !strings.Contains(stderr, "usage: late recover") {
+	if stdout != "" || !strings.Contains(stderr, "Usage: late recover") {
 		t.Errorf("`prune --project`: stdout = %q, stderr must carry usage, got %q", stdout, stderr)
 	}
 
