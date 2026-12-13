@@ -83,6 +83,13 @@ func TestNoticeHookNilIsInert(t *testing.T) {
 // TestCompactionNoticeFromKinds pins the Kind table — the one place that decides
 // which mechanism a line names. Error and shadow overwrite the requested lever:
 // a failed pass did not elide anything, and a report-only pass rewrote nothing.
+//
+// The same table asserts the FIGURES for every case. Kind and the counts come out
+// of the same function, and a field dropped there is invisible in Kind — it just
+// prints "0 segments" and "(0 → 0)" on the transcript. So every case states what
+// its pass reported, and the cases that model a real mechanism deliberately
+// report non-zero figures: a want of 0 cannot tell "the port reported nothing"
+// from "the notice forgot to copy it".
 func TestCompactionNoticeFromKinds(t *testing.T) {
 	sess := session.NewSubagentSession(mustContextClient(t, "http://127.0.0.1:1", 1234), "",
 		[]client.ChatMessage{{Role: "user", Content: client.TextContent("t")}}, "sys")
@@ -96,26 +103,70 @@ func TestCompactionNoticeFromKinds(t *testing.T) {
 		wantKind    string
 		wantWindow  int
 		wantAgentID string
+		// the pass's own figures, which must land on the notice unchanged
+		wantSegments int
+		wantBefore   int
+		wantAfter    int
+		wantEvicted  int
+		wantArchive  string
 	}{
 		{name: "standard pass", req: ContextCompactionRequest{Session: sess},
-			outcome:  contextCompactionOutcome{report: CompactionReport{TokensSaved: 500, MessagesCompacted: 3}},
-			wantKind: common.CompactionNoticeElide, wantWindow: 1234, wantAgentID: "sub-9"},
+			outcome: contextCompactionOutcome{report: CompactionReport{TokensSaved: 500, MessagesCompacted: 3,
+				SegmentsElided: 6, TokensBefore: 12000, TokensAfter: 11500}},
+			wantKind: common.CompactionNoticeElide, wantWindow: 1234, wantAgentID: "sub-9",
+			wantSegments: 6, wantBefore: 12000, wantAfter: 11500},
 		{name: "truncate pass", req: ContextCompactionRequest{Session: sess, TruncateTailToTokens: 900},
-			outcome:    contextCompactionOutcome{report: CompactionReport{TokensSaved: 200, MessagesCompacted: 1}},
+			outcome: contextCompactionOutcome{report: CompactionReport{TokensSaved: 200, MessagesCompacted: 1,
+				TokensBefore: 9000, TokensAfter: 8800, ArchiveID: "t7"}},
+			// the oversized-tool-result pass archives tool OUTPUTS, so it reports no
+			// segments and no evicted turns — but it does report its archive id,
+			// which is the whole point of its line.
 			wantKind:   common.CompactionNoticeTruncate,
-			wantWindow: 1234, wantAgentID: "sub-9"},
+			wantWindow: 1234, wantAgentID: "sub-9",
+			wantBefore: 9000, wantAfter: 8800, wantArchive: "t7"},
 		{name: "emergency pass reports elide", req: ContextCompactionRequest{Session: sess, Emergency: true},
-			outcome:    contextCompactionOutcome{report: CompactionReport{TokensSaved: 900, MessagesCompacted: 4}},
+			outcome: contextCompactionOutcome{report: CompactionReport{TokensSaved: 900, MessagesCompacted: 4,
+				SegmentsElided: 12, TokensBefore: 40000, TokensAfter: 39100}},
 			wantKind:   common.CompactionNoticeElide,
-			wantWindow: 1234, wantAgentID: "sub-9"},
+			wantWindow: 1234, wantAgentID: "sub-9",
+			wantSegments: 12, wantBefore: 40000, wantAfter: 39100},
 		{name: "shadow overwrites the lever", req: ContextCompactionRequest{Session: sess, Emergency: true},
-			outcome:    contextCompactionOutcome{report: CompactionReport{TokensSaved: 900, ShadowOnly: true}},
+			outcome: contextCompactionOutcome{report: CompactionReport{TokensSaved: 900, ShadowOnly: true,
+				SegmentsElided: 4, TokensBefore: 20000, TokensAfter: 19100}},
+			// a report-only pass still shows the numbers a mutating run would have
+			// produced; the Kind says nothing was applied, the figures are not zeroed.
 			wantKind:   common.CompactionNoticeShadow,
-			wantWindow: 1234, wantAgentID: "sub-9"},
+			wantWindow: 1234, wantAgentID: "sub-9",
+			wantSegments: 4, wantBefore: 20000, wantAfter: 19100},
 		{name: "error overwrites everything", req: ContextCompactionRequest{Session: sess, TruncateTailToTokens: 900},
 			outcome:    contextCompactionOutcome{err: fmt.Errorf("scorer exploded")},
 			wantKind:   common.CompactionNoticeFailed,
 			wantWindow: 1234, wantAgentID: "sub-9"},
+		// The case the old port could not represent, and the one the deleted
+		// comment in compactionNoticeFrom deferred: "when the port grows an
+		// EvictedTurns field, the evict Kind belongs here". An emergency pass that
+		// archived whole turns must be drawn as eviction — not as the "lossless
+		// elision / expand to restore" promise it used to inherit from Emergency.
+		{name: "emergency pass that archived turns evicts",
+			req: ContextCompactionRequest{Session: sess, Emergency: true},
+			outcome: contextCompactionOutcome{report: CompactionReport{TokensSaved: 27000,
+				TokensBefore: 118000, TokensAfter: 91000, MessagesCompacted: 3,
+				EvictedTurns: 3, ArchiveID: "a1"}},
+			wantKind:   common.CompactionNoticeEvict,
+			wantWindow: 1234, wantAgentID: "sub-9",
+			wantBefore: 118000, wantAfter: 91000, wantEvicted: 3, wantArchive: "a1"},
+		// The switch's order is load-bearing in both directions: the LOSSY lever
+		// outranks the requested one, but a report-only run outranks even that.
+		{name: "eviction outranks the truncate lever",
+			req:         ContextCompactionRequest{Session: sess, TruncateTailToTokens: 1000},
+			outcome:     contextCompactionOutcome{report: CompactionReport{EvictedTurns: 2}},
+			wantKind:    common.CompactionNoticeEvict,
+			wantEvicted: 2, wantWindow: 1234, wantAgentID: "sub-9"},
+		{name: "shadow outranks eviction",
+			req:         ContextCompactionRequest{Session: sess, Emergency: true},
+			outcome:     contextCompactionOutcome{report: CompactionReport{ShadowOnly: true, EvictedTurns: 2}},
+			wantKind:    common.CompactionNoticeShadow,
+			wantEvicted: 2, wantWindow: 1234, wantAgentID: "sub-9"},
 		{name: "nil session is survivable", req: ContextCompactionRequest{}, nilSession: true,
 			outcome:  contextCompactionOutcome{report: CompactionReport{TokensSaved: 1}},
 			wantKind: common.CompactionNoticeElide, wantWindow: 0, wantAgentID: ""},
@@ -136,7 +187,73 @@ func TestCompactionNoticeFromKinds(t *testing.T) {
 			if got.AgentID != tc.wantAgentID {
 				t.Errorf("AgentID = %q, want %q", got.AgentID, tc.wantAgentID)
 			}
+			for _, f := range []struct {
+				name      string
+				got, want int
+			}{
+				{"SegmentsElided", got.SegmentsElided, tc.wantSegments},
+				{"TokensBefore", got.TokensBefore, tc.wantBefore},
+				{"TokensAfter", got.TokensAfter, tc.wantAfter},
+				{"EvictedTurns", got.EvictedTurns, tc.wantEvicted},
+			} {
+				if f.got != f.want {
+					t.Errorf("%s = %d, want %d", f.name, f.got, f.want)
+				}
+			}
+			if got.ArchiveID != tc.wantArchive {
+				t.Errorf("ArchiveID = %q, want %q", got.ArchiveID, tc.wantArchive)
+			}
+			// Emergency mirrors the REQUEST, not the Kind: the evict line has to say
+			// the pass was forced even though the lever named is eviction.
+			if got.Emergency != tc.req.Emergency {
+				t.Errorf("Emergency = %v, want the request's %v", got.Emergency, tc.req.Emergency)
+			}
 		})
+	}
+}
+
+// TestCompactionNoticeCarriesEveryReportField pins the copy itself, for the
+// fields the Kind table above does not name one by one: the reasoning strip and
+// the write-arg archive are the provenance the transcript line prints after the
+// dash, and they arrive only if compactionNoticeFrom copies them. Every field is
+// set to a DIFFERENT number, so a swap fails as loudly as a drop.
+func TestCompactionNoticeCarriesEveryReportField(t *testing.T) {
+	sess := session.NewSubagentSession(mustContextClient(t, "http://127.0.0.1:1", 1234), "",
+		[]client.ChatMessage{{Role: "user", Content: client.TextContent("t")}}, "sys")
+	got := compactionNoticeFrom(context.Background(),
+		ContextCompactionRequest{Session: sess, Emergency: true},
+		contextCompactionOutcome{report: CompactionReport{
+			TokensSaved: 27000, MessagesCompacted: 3,
+			SegmentsElided: 11, TokensBefore: 118000, TokensAfter: 91000,
+			EvictedTurns: 3, ArchiveID: "a1",
+			ReasoningStripped: 9, ReasoningBytes: 1200,
+			WriteArgsElided: 4, WriteArgsBytes: 900,
+		}})
+	for _, f := range []struct {
+		name string
+		got  int
+		want int
+	}{
+		{"TokensSaved", got.TokensSaved, 27000},
+		{"MessagesCompacted", got.MessagesCompacted, 3},
+		{"SegmentsElided", got.SegmentsElided, 11},
+		{"TokensBefore", got.TokensBefore, 118000},
+		{"TokensAfter", got.TokensAfter, 91000},
+		{"EvictedTurns", got.EvictedTurns, 3},
+		{"ReasoningStripped", got.ReasoningStripped, 9},
+		{"ReasoningBytes", got.ReasoningBytes, 1200},
+		{"WriteArgsElided", got.WriteArgsElided, 4},
+		{"WriteArgsBytes", got.WriteArgsBytes, 900},
+	} {
+		if f.got != f.want {
+			t.Errorf("%s = %d, want %d", f.name, f.got, f.want)
+		}
+	}
+	if got.ArchiveID != "a1" {
+		t.Errorf("ArchiveID = %q, want the report's a1", got.ArchiveID)
+	}
+	if !got.Emergency {
+		t.Error("Emergency = false, want the request's true")
 	}
 }
 
@@ -161,7 +278,11 @@ func TestReactivePassAndEscalationEachEmitOneNotice(t *testing.T) {
 	installMinFreedProvider(t, nil)
 	var r noticeRecorder
 	r.install(t)
-	compactor := &scriptedCompactor{report: CompactionReport{TokensSaved: 100, MessagesCompacted: 1}}
+	// A FULL report, not just the two decision fields: the pass's own figures have
+	// to survive the port and land on the notice the transcript draws, and this is
+	// the one end-to-end site that reads the notice the guard actually emitted.
+	compactor := &scriptedCompactor{report: CompactionReport{TokensSaved: 100, MessagesCompacted: 1,
+		SegmentsElided: 5, TokensBefore: 9000, TokensAfter: 8900}}
 	installCompactor(t, compactor.compact)
 	installHandoffHook(t, func(string) {})
 
@@ -209,6 +330,10 @@ func TestReactivePassAndEscalationEachEmitOneNotice(t *testing.T) {
 	}
 	if pass.TokensSaved != 100 {
 		t.Errorf("pass notice TokensSaved = %d, want the report's 100", pass.TokensSaved)
+	}
+	if pass.SegmentsElided != 5 || pass.TokensBefore != 9000 || pass.TokensAfter != 8900 {
+		t.Errorf("pass notice figures = %d segments, %d → %d, want the report's 5 segments and 9000 → 8900",
+			pass.SegmentsElided, pass.TokensBefore, pass.TokensAfter)
 	}
 	if escalated.MinFreedPercent != defaultMinFreedPercent {
 		t.Errorf("escalated notice MinFreedPercent = %d, want the floor in force (%d)", escalated.MinFreedPercent, defaultMinFreedPercent)

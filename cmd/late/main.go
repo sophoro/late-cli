@@ -2951,19 +2951,47 @@ func runCalibrate(samplesPath string, maxLoss float64, minUsed int, showCurve bo
 // re-sending the identical over-limit request. Kept as a named function so
 // the seam test (compaction_seam_test.go) pins the mapping directly.
 //
-// The map is deliberately still three fields after the session report grew
-// FrozenPrefix: the guard's only decision is "did the conversation shrink",
-// and a frozen-prefix count cannot answer it — the port type carries no such
-// field, and inventing one there would put display state inside a recovery
-// contract. FrozenPrefix reaches the footer through countCompactionRun below,
-// which reads the session report directly. When a new session field IS guard
-// material, add it to executor.CompactionReport and to this map together;
-// compaction_seam_test.go pins the three that exist.
+// THREE fields decide recovery — TokensSaved, MessagesCompacted, ShadowOnly,
+// the ones the guard's retry and escalation logic reads — and the rest are
+// reported straight through, because the transcript's compaction line is drawn
+// from this port and the guard is its only producer for the passes it mediates:
+// anything dropped here is a figure the line can never print. FrozenPrefix
+// stays out because it is footer display state with no place in a recovery
+// contract; it reaches the footer via recordCompactionRun, which reads the
+// session report directly. Any new session.CompactionReport field the
+// transcript line names must be added to executor.CompactionReport AND to this
+// map in the same commit — cmd/late/compaction_seam_test.go pins the mapping.
 func toExecutorCompactionReport(r session.CompactionReport) executor.CompactionReport {
 	return executor.CompactionReport{
 		TokensSaved:       r.TokensSaved,
 		MessagesCompacted: r.MessagesCompacted,
 		ShadowOnly:        r.ShadowOnly,
+		SegmentsElided:    r.SegmentsElided,
+		TokensBefore:      r.TokensBefore,
+		TokensAfter:       r.TokensAfter,
+		EvictedTurns:      r.EvictedTurns,
+		ArchiveID:         r.ArchiveID,
+		ReasoningStripped: r.ReasoningStripped,
+		ReasoningBytes:    r.ReasoningBytes,
+		WriteArgsElided:   r.WriteArgsElided,
+		WriteArgsBytes:    r.WriteArgsBytes,
+	}
+}
+
+// toExecutorTruncationReport maps the oversized-tool-result pass onto the same
+// executor port. It is its own function because that pass reports a different
+// type (session.EvictionReport) and its archive id is the whole point of the
+// line: "oversized tool results archived" without `expand id=` names a loss and
+// hides the way back. EvictedTurns stays zero on purpose - this mechanism
+// archives tool OUTPUTS, not whole turns - so the notice's Kind still comes from
+// the request, and SegmentsElided stays zero because no segment walk ran.
+func toExecutorTruncationReport(r session.EvictionReport) executor.CompactionReport {
+	return executor.CompactionReport{
+		TokensSaved:       r.TokensSaved,
+		TokensBefore:      r.TokensBefore,
+		TokensAfter:       r.TokensAfter,
+		MessagesCompacted: r.MessagesEvicted,
+		ArchiveID:         r.ArchiveID,
 	}
 }
 
@@ -3467,10 +3495,7 @@ func newExecutorContextCompactor(rootSess *session.Session, scorer session.Histo
 		}
 		if req.TruncateTailToTokens > 0 {
 			rep, err := target.TruncateOversizedToolResults(store, req.TruncateTailToTokens)
-			return executor.CompactionReport{
-				TokensSaved:       rep.TokensSaved,
-				MessagesCompacted: rep.MessagesEvicted,
-			}, err
+			return toExecutorTruncationReport(rep), err
 		}
 		s := live.snapshot()
 		params := historyCompactionParams{

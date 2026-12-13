@@ -407,3 +407,100 @@ func TestCompactionNoticeElideLineUnchangedWithoutProvenance(t *testing.T) {
 		t.Errorf("zero provenance must not change the line\n got: %q\nwant: %q", line, want)
 	}
 }
+
+// A known window and no totals is a real combination — the guard path narrows the
+// session report to a handful of fields, so TokensSaved and ContextWindow survive
+// and the before/after sums do not — and it must NOT print `0 → 0`. That reads as
+// a history that was empty and stayed empty, which contradicts the 27k the very
+// same line just reported freeing. The share of the window is still fully
+// supported by TokensSaved/ContextWindow, so the parenthetical keeps exactly that
+// much and nothing more.
+func TestCompactionNoticeNeverPrintsZeroTotals(t *testing.T) {
+	m, _ := newViewportBenchmarkModel(nil)
+	line := m.compactionNoticeText(common.CompactionNotice{
+		Kind: common.CompactionNoticeElide, SegmentsElided: 4,
+		TokensSaved: 27000, ContextWindow: 131072,
+		// TokensBefore / TokensAfter deliberately left zero: no totals.
+	})
+	for _, want := range []string{"−27k tokens", "20.6%", "131k window"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the saving and its share of the window must still be stated; %q missing from %q", want, line)
+		}
+	}
+	for _, forbidden := range []string{"0 → 0", "→ 0", " 0 tokens"} {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("a producer with no totals must not invent zero totals; %q leaked into %q", forbidden, line)
+		}
+	}
+}
+
+// `0 segments → store (expand to restore)` makes two claims, and a producer that
+// reported no segment walk falsifies both: nothing was relocated, so there is
+// nothing for "expand to restore" to give back. The elide line now names whichever
+// lever actually reported work and reserves `nothing relocated` for the pass that
+// relocated nothing at all.
+func TestCompactionNoticeElideLineDropsEmptyElisionClause(t *testing.T) {
+	m, _ := newViewportBenchmarkModel(nil)
+	cases := []struct {
+		kind   string
+		notice common.CompactionNotice
+		want   []string
+		never  []string
+	}{
+		{kind: "no segments and no other lever", notice: common.CompactionNotice{
+			Kind: common.CompactionNoticeElide, SegmentsElided: 0, TokensSaved: 300, ContextWindow: 131072,
+		}, want: []string{"nothing relocated"},
+			// The restore promise is the part that matters: it is a claim about
+			// relocated material, and with zero segments it is false.
+			never: []string{"segments → store", "expand to restore"}},
+		{kind: "no segments, write-arg archival did the work", notice: common.CompactionNotice{
+			Kind: common.CompactionNoticeElide, SegmentsElided: 0,
+			WriteArgsElided: 4, WriteArgsBytes: 900,
+			TokensSaved: 27000, TokensBefore: 118000, TokensAfter: 91000, ContextWindow: 131072,
+		}, want: []string{"4 write args archived", "−27k tokens (118k → 91k · 20.6% of 131k window)"},
+			// The shape of the reported bug: the 27k came from write-arg archival,
+			// not from a segment walk. That clause names it, so the line says
+			// nothing about segments — no `0 segments`, and no restore promise for
+			// material the walk never touched.
+			never: []string{"0 segments", "expand to restore", "nothing relocated"}},
+		{kind: "a real segment walk still says so", notice: common.CompactionNotice{
+			Kind: common.CompactionNoticeElide, SegmentsElided: 6,
+			TokensSaved: 2400, TokensBefore: 20000, TokensAfter: 17600, ContextWindow: 20000,
+		}, want: []string{"6 segments → store (expand to restore)"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			line := m.compactionNoticeText(tc.notice)
+			for _, want := range tc.want {
+				if !strings.Contains(line, want) {
+					t.Errorf("%s notice must contain %q, got %q", tc.kind, want, line)
+				}
+			}
+			for _, never := range tc.never {
+				if strings.Contains(line, never) {
+					t.Errorf("%s notice must not contain %q, got %q", tc.kind, never, line)
+				}
+			}
+		})
+	}
+}
+
+// And the lossy mechanism keeps its own wording: an emergency pass that archived
+// whole turns is not a "lossless elision", and it must not borrow the elide
+// line's restore promise. Its handle is the `expand id=` on the archived clause,
+// which is why the eviction line renders that and nothing about segments.
+func TestCompactionNoticeEvictLineIsNotLosslessElision(t *testing.T) {
+	m, _ := newViewportBenchmarkModel(nil)
+	line := m.compactionNoticeText(common.CompactionNotice{
+		Kind: common.CompactionNoticeEvict, EvictedTurns: 3, ArchiveID: "a1",
+		TokensSaved: 27000, TokensBefore: 118000, TokensAfter: 91000, ContextWindow: 131072,
+	})
+	if !strings.Contains(line, "3 turns archived (expand id=a1)") {
+		t.Errorf("an eviction must name what it archived and where it went, got %q", line)
+	}
+	for _, forbidden := range []string{"lossless elision", "segments → store", "nothing relocated"} {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("an emergency eviction must not claim %q, got %q", forbidden, line)
+		}
+	}
+}

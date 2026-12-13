@@ -874,7 +874,8 @@ func insertNoticesInOrder(entries []transcriptEntry, notices []compactionNoticeV
 // Every clause is conditional on the producer having actually reported it: no
 // window ⇒ no percentage, no archive id ⇒ no `expand id=`, no archived turns ⇒
 // no archived clause. A line that invented either would be worse than a shorter
-// one — the reader acts on it.
+// one — the reader acts on it. So a pass that reported no segment count says
+// `nothing relocated` rather than `0 segments`, which is the honest zero.
 //
 // The clauses on offer are: the mechanism, the token delta, the window
 // percentage, the archived-turns + `expand id=` clause, the reasoning-stripped
@@ -910,12 +911,22 @@ func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
 			compactionGlyphStop, m.formatTokenCount(n.TokensSaved), m.formatTokenCount(n.ContextWindow), n.MinFreedPercent, target)
 	}
 
-	// The mutating mechanisms: one shape, three mechanisms.
+	// The mutating mechanisms: one shape, three mechanisms. Totals and segment
+	// counts appear only when the producer reports them.
 	recovered := fmt.Sprintf("· −%s tokens", m.formatTokenCount(n.TokensSaved))
 	if n.ContextWindow > 0 {
 		pct := float64(n.TokensSaved) * 100 / float64(n.ContextWindow)
-		recovered = fmt.Sprintf("· −%s tokens (%s → %s · %.1f%% of %s window)",
-			m.formatTokenCount(n.TokensSaved), m.formatTokenCount(n.TokensBefore), m.formatTokenCount(n.TokensAfter), pct, m.formatTokenCount(n.ContextWindow))
+		if n.TokensBefore > 0 {
+			recovered = fmt.Sprintf("· −%s tokens (%s → %s · %.1f%% of %s window)",
+				m.formatTokenCount(n.TokensSaved), m.formatTokenCount(n.TokensBefore), m.formatTokenCount(n.TokensAfter), pct, m.formatTokenCount(n.ContextWindow))
+		} else {
+			// No totals is not an empty context: a producer that reported no
+			// before/after sum has no totals to show, and "0 → 0" would read as a
+			// history that was empty and then stayed empty. The share of the
+			// window is still fully supported by TokensSaved/ContextWindow, so the
+			// parenthetical keeps exactly that.
+			recovered = fmt.Sprintf("· −%s tokens (%.1f%% of %s window)", m.formatTokenCount(n.TokensSaved), pct, m.formatTokenCount(n.ContextWindow))
+		}
 	}
 	archived := ""
 	if n.EvictedTurns > 0 {
@@ -958,8 +969,19 @@ func (m *Model) compactionNoticeText(n common.CompactionNotice) string {
 		return fmt.Sprintf("%s context compacted · emergency eviction · %d turns archived %s",
 			compactionGlyphPass, n.EvictedTurns, recovered)
 	default: // CompactionNoticeElide — the lossless mechanism.
-		return fmt.Sprintf("%s context compacted · lossless elision · %d segments → store (expand to restore)%s%s %s",
-			compactionGlyphPass, n.SegmentsElided, archived, provenance, recovered)
+		parts := []string{compactionGlyphPass + " context compacted", "lossless elision"}
+		switch {
+		case n.SegmentsElided > 0:
+			parts = append(parts, fmt.Sprintf("%d segments → store (expand to restore)", n.SegmentsElided))
+		case n.ReasoningBytes > 0 || n.WriteArgsElided > 0 || n.EvictedTurns > 0:
+			// Some other lever did the work and says so in its own clause below;
+			// staying silent about segments is honest, "0 segments" is noise — and
+			// "(expand to restore)" over zero relocated segments is a promise about
+			// material that was never relocated.
+		default:
+			parts = append(parts, "nothing relocated")
+		}
+		return strings.Join(parts, " · ") + archived + provenance + " " + recovered
 	}
 }
 

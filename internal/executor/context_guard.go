@@ -76,6 +76,14 @@ type ContextCompactor func(ctx context.Context, req ContextCompactionRequest) (C
 // subset of the compaction PR's session.CompactionReport the executor
 // needs. Keeping it executor-local keeps this branch buildable standalone;
 // the compaction PR's integration maps its report onto it.
+//
+// The executor REPORTS more than it DECIDES on. Exactly three fields —
+// TokensSaved, MessagesCompacted, ShadowOnly — drive recovery below
+// (freedSomething, freedEnoughForWindow, ranButFreedTooLittle); every other
+// field carries the pass's own figures onward to the transcript line this
+// guard is the sole producer of. A zero in one of those reporting fields means
+// "the pass reported nothing of that kind" — never "assume a value", and never
+// a number a decision may lean on.
 type CompactionReport struct {
 	// TokensSaved is the estimated token delta the pass achieved.
 	TokensSaved int
@@ -84,6 +92,21 @@ type CompactionReport struct {
 	// ShadowOnly marks a report-only run: it computed would-save numbers
 	// and rewrote nothing, so it cannot recover an over-limit request.
 	ShadowOnly bool
+
+	// --- Reporting fields: what the pass actually did, for the transcript
+	// line this guard is the sole producer of (compactionNoticeFrom). None of
+	// them is read by a recovery decision — freedSomething, freedEnoughForWindow
+	// and ranButFreedTooLittle answer "did the conversation shrink" from
+	// TokensSaved/MessagesCompacted/ShadowOnly alone, and they must stay that
+	// way. They are here because the pass's own report is the ONLY source of
+	// these numbers, and the guard sits between that report and the line.
+	SegmentsElided                    int    // segments relocated into the store
+	TokensBefore                      int    // history token sum before the pass
+	TokensAfter                       int    // history token sum after the pass
+	EvictedTurns                      int    // whole turns archived by the emergency fallback
+	ArchiveID                         string // store id holding archived material (`expand id=`)
+	ReasoningStripped, ReasoningBytes int
+	WriteArgsElided, WriteArgsBytes   int
 }
 
 // ErrCompactionUnavailable is returned by the installed compactor closure
@@ -261,13 +284,18 @@ func notifyCompactionNotice(notice common.CompactionNotice) {
 	}
 }
 
-// compactionNoticeFrom builds the notice for one guard-mediated pass. Kind comes
-// from the REQUEST and the REPORT, because that pair is what says which lever ran:
-// TruncateTailToTokens is the oversized-tool-result pass (Stage 3B), Emergency is
-// the ladder's aggressive step, and a report with archived turns is the only
-// evidence of eviction the executor holds. A shadow run and an error overwrite
-// everything else — a report-only pass rewrote nothing, and calling a failed pass
-// by the mechanism it intended would describe work that did not happen.
+// compactionNoticeFrom builds the notice for one guard-mediated pass. The notice
+// carries the pass's own counts — the history sums either side of the run,
+// relocated segments, archived turns, the archive id, and the per-mechanism
+// provenance — copied straight out of the report, which is the only place those
+// figures exist. Kind comes from the REQUEST and the REPORT, because that pair is
+// what says which lever ran: TruncateTailToTokens is the oversized-tool-result
+// pass (Stage 3B), Emergency is the ladder's aggressive step, and the report's
+// archived-turn count — which the port now carries — is the evidence of eviction,
+// so an emergency pass that removed whole turns is no longer reported as a
+// lossless elision. A shadow run and an error overwrite everything else — a
+// report-only pass rewrote nothing, and calling a failed pass by the mechanism it
+// intended would describe work that did not happen.
 //
 // ContextWindow is read off the session's own client (nil-session and nil-client
 // guarded): the window is per-agent here, since a subagent may point at a
@@ -276,34 +304,36 @@ func notifyCompactionNotice(notice common.CompactionNotice) {
 func compactionNoticeFrom(ctx context.Context, req ContextCompactionRequest, o contextCompactionOutcome) common.CompactionNotice {
 	notice := common.CompactionNotice{
 		AgentID:           common.GetOrchestratorID(ctx),
-		Kind:              common.CompactionNoticeElide,
 		Emergency:         req.Emergency,
 		TokensSaved:       o.report.TokensSaved,
+		TokensBefore:      o.report.TokensBefore,
+		TokensAfter:       o.report.TokensAfter,
 		MessagesCompacted: o.report.MessagesCompacted,
+		SegmentsElided:    o.report.SegmentsElided,
+		EvictedTurns:      o.report.EvictedTurns,
+		ArchiveID:         o.report.ArchiveID,
+		ReasoningStripped: o.report.ReasoningStripped,
+		ReasoningBytes:    o.report.ReasoningBytes,
+		WriteArgsElided:   o.report.WriteArgsElided,
+		WriteArgsBytes:    o.report.WriteArgsBytes,
 	}
+	// One table, one order, and the same order internal/tui's own producer uses
+	// (update.go compactionNoticeFromReport): an error names neither lever, a
+	// report-only pass rewrote nothing whatever was requested, and among the
+	// mutating mechanisms the LOSSY one wins the wording, because "whole turns
+	// archived" is the fact a reader must not miss under a promise that
+	// everything is expandable.
 	switch {
 	case o.err != nil:
-		// An error overwrites the intended lever: naming the pass by what it was
-		// going to do would describe work that did not happen.
 		notice.Kind = common.CompactionNoticeFailed
 	case o.report.ShadowOnly:
-		// Report-only rewrote nothing, whatever lever was requested.
 		notice.Kind = common.CompactionNoticeShadow
+	case o.report.EvictedTurns > 0:
+		notice.Kind = common.CompactionNoticeEvict
 	case req.TruncateTailToTokens > 0:
 		notice.Kind = common.CompactionNoticeTruncate
-	}
-	// The remaining case is elide — INCLUDING an Emergency request. The guard's
-	// port type (CompactionReport) carries no archived-turn count, so a request
-	// that was ALLOWED to evict cannot be REPORTED as having evicted: the line
-	// would claim "N turns archived" for a pass that only relocated segments.
-	// req.Emergency is still carried on the notice's own flag, so a renderer can
-	// say "the aggressive step" without inventing an eviction; when the port
-	// grows an EvictedTurns field, the evict Kind belongs here.
-	if o.err == nil && !o.report.ShadowOnly {
+	default:
 		notice.Kind = common.CompactionNoticeElide
-		if req.TruncateTailToTokens > 0 {
-			notice.Kind = common.CompactionNoticeTruncate
-		}
 	}
 	if req.Session != nil {
 		if c := req.Session.Client(); c != nil {
