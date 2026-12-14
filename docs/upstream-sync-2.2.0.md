@@ -34,7 +34,7 @@ grafted in blindly.
 | Dynamic subagents (#165) | `internal/subagent` (spec / loader / registry), `late subagent list\|show\|init\|validate`, Markdown agent files under `<config>/late/subagents` and `.late/subagents`, built-ins at `internal/assets/subagents/{coder,researcher}.md` | Upstream deleted `assets.SubagentConfig` / `assets.GetSubagents()`. The fork's spawn-argument validator was retyped onto `subagent.Spec`; `cmd/late/config_models.go` was rebuilt over `subagent.BuiltInSpecs()`; `internal/agent/agent.go` now funnels four constructors through one body so no path can lose the fork's `SubagentOptions{Store, Notes, Recall}`; the fork spawn path calls `NewSubagentOrchestratorWithRegistryAndOptions` |
 | Folder trust gate (#169) | `internal/trust`, `cmd/late/project_trust.go`, `internal/tui/trustgate.go`, `--trust-folder`, env `LATE_TRUST_EPHEMERAL` | Untrusted folders stop reading project-local `.late` state (plugins, skills, `mcp_config.json`, allowlists) |
 | Message menu | menu with copy / copy code block / rewind, double-click guard, VTE and layout width sync, `internal/tui/cellwidth.go` | See deviation 4 |
-| `/rewind-compose` (#171) | new slash command | See known gaps |
+| `/rewind-compose` (#171) | new slash command | See post-merge fork changes |
 | Queued messages preempt pending tool calls (#172) | orchestrator queue behaviour | Rewritten to keep the fork's queue invariant, see deviation 6 |
 | Auto-switch view on spawn (#163) | TUI view switch | — |
 | MCP bootstrap gate (#164) | startup gate | — |
@@ -106,10 +106,17 @@ reason.
 
 ## Known gaps / follow-ups
 
-- **`/rewind-compose` lacks the fork's stale-index protection.** It uses
-  upstream's `rewindEntriesFromHistory`, which does not skip the fork's
-  eviction-marker rows, has no `CompactionRunning` guard and no
-  history-generation reset. Follow-up: port those three onto that path.
+- **`/rewind-compose` stale-index protection — closed.** The compose path now
+  shares `buildRewindEntries` with `/rewind`, so the synthetic eviction-marker
+  rows are never offered, and it refuses while a context compaction is
+  running. It pins the history generation when the picker opens and re-checks
+  it both when the picker confirms and after `$EDITOR` closes, and applies the
+  same post-rewind resets: pinned generation cleared, `compactionEpoch`
+  raised, the one-shot 413 payload-recovery compaction re-armed, token count
+  refreshed. If the history moved while the editor was open, the composed text
+  is kept in the input and nothing is truncated, with a warning toast.
+  Upstream's `rewindEntriesFromHistory` helper was deleted as dead code.
+  Implementation: `internal/tui/update.go`; see post-merge fork changes.
 - **`test/late-mock-llm-test.sh` fails 3 scenarios — pre-existing.** `ctx400`
   expects a >10% request shrink while the guard gives ~8.9% (assertion at
   `test/late-mock-llm-test.sh:472`); `profiled` and `gateway` expect an
@@ -136,6 +143,40 @@ All of this was run on the resolved merge.
 | Help surfaces (`-h`, `config help`, `subagent -h`, `expand -h`, `recover -h`, `project -h`, `session -h`, `worktree -h`, `plugin -h`) | no tabs, no trailing whitespace, descriptions at column 38, no `Other:` section, every new flag listed once |
 | `late subagent list\|validate\|show coder` | OK |
 | `make build` + `./bin/late --version` | stamps the composed fork version |
+| **Post-merge fork change** — `/rewind-compose` protections only: `go test ./internal/tui/ -count=1 -run 'Rewind\|PC03\|PC04'` (`TestRewindCompose_*`, `TestAdversarial_PC03_TUI`, `TestAdversarial_PC04`, `TestAdversarial_PC03Compose`, `TestAdversarial_PC04Compose`, `TestRewindCompose_FinishedMessageAfterHistoryShiftRefuses`, `TestRewindCompose_FinishedMessageAppliesForkResets`), full `go test ./internal/tui/ -count=1`, `go test -race ./internal/tui/` | pass — 20 rewind/compaction-race tests, full internal/tui 4.284s, -race 16.362s; dependent packages cmd/late, internal/agent, internal/tool, internal/orchestrator ok; make build + ./bin/late --version = 2.2.0+sophoro.13 (commit 6038d92) |
+
+## Post-merge fork changes
+
+Fork-side work on top of the merge commit `6038d92`, not covered by the merge
+review above.
+
+### `/rewind-compose` rewind protections
+
+`internal/tui/update.go` only: `/rewind-compose` shares `buildRewindEntries`
+with `/rewind`, refuses while a context compaction is running, pins the history
+generation and re-checks it at picker-confirm and after `$EDITOR`, applies the
+fork's post-rewind resets, and upstream's `rewindEntriesFromHistory` is deleted
+as dead code. Covered by two adversarial tests in
+`internal/tui/tui_compaction_race_adversarial_test.go`
+(`TestAdversarial_PC03Compose`, `TestAdversarial_PC04Compose`) and two
+finish-handler tests in `internal/tui/rewind_compose_test.go`
+(`TestRewindCompose_FinishedMessageAfterHistoryShiftRefuses`,
+`TestRewindCompose_FinishedMessageAppliesForkResets`); results in the
+verification table above. `internal/tui/rewind_compose_test.go` also gained a
+`HistoryGen()` method on its shared rewind mock, without which the re-check
+could not be exercised at all.
+
+**Committed locally as part of `1519e439958f8c18bd0827614a00410bc87d70fd`,
+which carries `FORK_VERSION` 13 → 14, so stamped binaries report
+`2.2.0+sophoro.14`. Nothing was pushed.** The repo convention is to
+record the commit as `fork: <commit> <summary>` after the push; the local
+SHA is used here so the change is traceable now, and that line becomes the
+push-time ledger entry:
+
+`fork: 1519e439958f8c18bd0827614a00410bc87d70fd /rewind-compose: share buildRewindEntries, pin the history generation, refuse during compaction`
+
+This docs-only commit does not bump again — the hook skips
+`docs/` and `*.md`.
 
 ## How to redo this sync
 
