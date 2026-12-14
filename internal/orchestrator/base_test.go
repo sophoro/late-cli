@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -513,4 +515,658 @@ func TestBaseOrchestrator_CancelDuringRunDoesNotCommitQueuedMessages(t *testing.
 			t.Fatalf("turn 2 was committed to session history despite cancellation")
 		}
 	}
+}
+
+// TestSetBootstrapGateClosedChannelIsNoOp pins the --prompt path contract:
+// the gate channel is closed before the first run, so the worker-goroutine
+// wait must return immediately instead of blocking or panicking.
+func TestSetBootstrapGateClosedChannelIsNoOp(t *testing.T) {
+	o := NewBaseOrchestrator("gate-test", nil, nil, 0)
+	ready := make(chan struct{})
+	close(ready)
+
+	o.SetBootstrapGate(ready)
+
+	select {
+	case <-o.bootstrapGate:
+		// already closed: the worker's <-gate returns immediately
+	default:
+		t.Fatal("gate channel was closed, but receiving from it blocked")
+	}
+}
+
+// TestSubmitGatedWithholdsRequestUntilGateCloses drives the gate end to
+// end: while the gate is open, run() must not let a request out, and once
+// the gate closes the withheld run must proceed and complete.
+func TestSubmitGatedWithholdsRequestUntilGateCloses(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-withhold", sess, nil, 1)
+
+	ready := make(chan struct{})
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("hello", nil); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM requests while the gate is open, got %d", got)
+	}
+
+	close(ready)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("orchestrator is still running after the gate closed")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 LLM request after the gate closed, got %d", got)
+	}
+}
+
+// TestSubmitGatedCancelDuringGateAbortsBeforeRequest pins the stop-during-
+// bootstrap contract: a Cancel() while run() is waiting on the gate aborts
+// the run before any request goes out, and the stop is still honored
+// (StopRequestedEvent) instead of being silently dropped.
+func TestSubmitGatedCancelDuringGateAbortsBeforeRequest(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-abort", sess, nil, 1)
+
+	var notifyMu sync.Mutex
+	notified := []bool{}
+	o.SetBootstrapGateWaitNotifier(func(isWaiting bool) {
+		notifyMu.Lock()
+		notified = append(notified, isWaiting)
+		notifyMu.Unlock()
+	})
+
+	ready := make(chan struct{})
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("hello", nil); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM requests while the gate is open, got %d", got)
+	}
+
+	o.Cancel()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("orchestrator is still running after Cancel()")
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM requests after a stop during the gate wait, got %d", got)
+	}
+
+	stopRequested := false
+drain:
+	for {
+		select {
+		case ev := <-o.Events():
+			if _, ok := ev.(common.StopRequestedEvent); ok {
+				stopRequested = true
+			}
+		default:
+			break drain
+		}
+	}
+	if !stopRequested {
+		t.Fatal("expected a StopRequestedEvent after a stop during the gate wait")
+	}
+
+	notifyMu.Lock()
+	gotNotified := append([]bool{}, notified...)
+	notifyMu.Unlock()
+	if len(gotNotified) != 2 || gotNotified[0] != true || gotNotified[1] != false {
+		t.Fatalf("gate-wait notifier fired %v, want exactly [true false] on the stop path", gotNotified)
+	}
+}
+
+// TestSubmitGatedProceedsOnTimeoutWithoutWedging pins the degraded path: a
+// gate that never closes must not wedge the first request or the TUI —
+// run() proceeds on the bootstrapGateTimeout, degraded, with a diagnostic.
+func TestSubmitGatedProceedsOnTimeoutWithoutWedging(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-timeout", sess, nil, 1)
+	o.bootstrapGateTimeout = 50 * time.Millisecond
+
+	ready := make(chan struct{}) // never closed
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("hello", nil); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("run wedged on the never-closing gate")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 LLM request after the gate timeout, got %d", got)
+	}
+}
+
+// TestSubmitGatedTimeoutClearsGateForSubsequentRuns pins the one-shot
+// contract: a gate that times out on the first wait is consumed (the
+// field is cleared), so a later submit passes through immediately instead
+// of paying the full timeout again.
+func TestSubmitGatedTimeoutClearsGateForSubsequentRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-one-shot", sess, nil, 1)
+	o.bootstrapGateTimeout = 100 * time.Millisecond
+
+	ready := make(chan struct{}) // never closed
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("first", nil); err != nil {
+		t.Fatalf("first Submit failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	gateCleared := o.bootstrapGate == nil
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("first run still running after the gate timeout")
+	}
+	if !gateCleared {
+		t.Fatal("timed-out gate was not consumed: bootstrapGate is still set")
+	}
+
+	// Simulate the 30s default scale: with the gate still installed the
+	// second run would block 10s on the open gate; the one-shot clear must
+	// let it through immediately.
+	o.bootstrapGateTimeout = 10 * time.Second
+	if err := o.Submit("second", nil); err != nil {
+		t.Fatalf("second Submit failed: %v", err)
+	}
+	deadline = time.Now().Add(1 * time.Second)
+	for {
+		o.mu.RLock()
+		running = o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running = o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("second run wedged on a gate that was already consumed")
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 LLM requests, got %d", got)
+	}
+}
+
+// TestBootstrapGateWaitNotifierFiresOnStartAndTimeoutEnd pins the
+// gate-wait notification on the timeout outcome: the notifier fires true
+// when run() starts waiting and false when the wait times out, and the
+// timeout diagnostic still lands after the clear.
+func TestBootstrapGateWaitNotifierFiresOnStartAndTimeoutEnd(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-notify-timeout", sess, nil, 1)
+	o.bootstrapGateTimeout = 50 * time.Millisecond
+
+	var notifyMu sync.Mutex
+	notified := []bool{}
+	o.SetBootstrapGateWaitNotifier(func(isWaiting bool) {
+		notifyMu.Lock()
+		notified = append(notified, isWaiting)
+		notifyMu.Unlock()
+	})
+
+	var diagMu sync.Mutex
+	var diags []string
+	o.SetDiagnostics(func(msg string) {
+		diagMu.Lock()
+		diags = append(diags, msg)
+		diagMu.Unlock()
+	})
+
+	ready := make(chan struct{}) // never closed
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("hello", nil); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("run wedged on the never-closing gate")
+	}
+
+	notifyMu.Lock()
+	gotNotified := append([]bool{}, notified...)
+	notifyMu.Unlock()
+	if len(gotNotified) != 2 || gotNotified[0] != true || gotNotified[1] != false {
+		t.Fatalf("gate-wait notifier fired %v, want exactly [true false]", gotNotified)
+	}
+
+	diagMu.Lock()
+	gotDiags := append([]string{}, diags...)
+	diagMu.Unlock()
+	timedOutReported := false
+	for _, line := range gotDiags {
+		if strings.Contains(line, "bootstrap did not finish") {
+			timedOutReported = true
+		}
+	}
+	if !timedOutReported {
+		t.Fatalf("expected the gate-timeout diagnostic, got %q", gotDiags)
+	}
+
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 LLM request, got %d", got)
+	}
+}
+
+// TestBootstrapGateWaitNotifierFiresOnStartWhenGateCloses pins the
+// gate-close outcome: the notifier fires true when the wait starts and
+// false when the gate closes, and no timeout diagnostic is reported.
+func TestBootstrapGateWaitNotifierFiresOnStartWhenGateCloses(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalSessionDir := session.SessionDir
+	session.SessionDir = func() (string, error) { return tmpDir, nil }
+	t.Cleanup(func() { session.SessionDir = originalSessionDir })
+
+	// Only the LLM request itself is counted: a turn also issues auxiliary
+	// /props and /v1/models GETs that are not the request the gate holds.
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer ts.Close()
+
+	historyPath := filepath.Join(tmpDir, "session.json")
+	c := client.NewClient(client.Config{BaseURL: ts.URL})
+	sess := session.New(c, historyPath, nil, "", false)
+	o := NewBaseOrchestrator("gate-notify-close", sess, nil, 1)
+	o.bootstrapGateTimeout = 5 * time.Second // must NOT fire: the gate closes first
+
+	var notifyMu sync.Mutex
+	notified := []bool{}
+	o.SetBootstrapGateWaitNotifier(func(isWaiting bool) {
+		notifyMu.Lock()
+		notified = append(notified, isWaiting)
+		notifyMu.Unlock()
+	})
+
+	var diagMu sync.Mutex
+	var diags []string
+	o.SetDiagnostics(func(msg string) {
+		diagMu.Lock()
+		diags = append(diags, msg)
+		diagMu.Unlock()
+	})
+
+	ready := make(chan struct{})
+	o.SetBootstrapGate(ready)
+
+	if err := o.Submit("hello", nil); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(ready)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		o.mu.RLock()
+		running := o.isRunning
+		o.mu.RUnlock()
+		if !running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.RLock()
+	running := o.isRunning
+	o.mu.RUnlock()
+	if running {
+		t.Fatalf("run wedged after the gate closed")
+	}
+
+	notifyMu.Lock()
+	gotNotified := append([]bool{}, notified...)
+	notifyMu.Unlock()
+	if len(gotNotified) != 2 || gotNotified[0] != true || gotNotified[1] != false {
+		t.Fatalf("gate-wait notifier fired %v, want exactly [true false]", gotNotified)
+	}
+
+	diagMu.Lock()
+	gotDiags := append([]string{}, diags...)
+	diagMu.Unlock()
+	for _, line := range gotDiags {
+		if strings.Contains(line, "bootstrap did not finish") {
+			t.Fatalf("gate closed before the timeout, but a timeout diagnostic was reported: %q", gotDiags)
+		}
+	}
+
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 LLM request, got %d", got)
+	}
+}
+
+// sentinelToolResult is what the recording middleware installed by the queue-gate
+// tests returns. It is deliberately unlike queuedToolDeferralResult so a test can
+// tell which side of the gate produced the result.
+const sentinelToolResult = "sentinel middleware executed the tool call"
+
+// newPendingToolCall is the dummy tool call pushed through the middleware chain.
+// The gate never inspects the call, so the fields only need to be shaped like a
+// real function call.
+func newPendingToolCall() client.ToolCall {
+	return client.ToolCall{
+		Index:    0,
+		ID:       "call_queue_gate_probe",
+		Type:     "function",
+		Function: client.FunctionCall{Name: "read_file", Arguments: "{}"},
+	}
+}
+
+// newQueueGateOrchestrator returns an orchestrator whose only inner middleware is
+// a sentinel that counts every invocation and returns sentinelToolResult. The
+// count is what a test reads to see whether the queue gate let the call through.
+// The session is nil on purpose: toolMiddlewares, hasQueuedMessages, Submit's busy
+// branch and DrainQueuedMessages never touch it.
+func newQueueGateOrchestrator(t *testing.T) (*BaseOrchestrator, *atomic.Int32) {
+	t.Helper()
+
+	sentinelInvocations := &atomic.Int32{}
+	// The sentinel never calls next: it is the innermost wrapper, so reaching it
+	// means the whole chain ran.
+	sentinel := func(_ common.ToolRunner) common.ToolRunner {
+		return func(_ context.Context, _ client.ToolCall) (string, error) {
+			sentinelInvocations.Add(1)
+			return sentinelToolResult, nil
+		}
+	}
+
+	return NewBaseOrchestrator("queue-gate", nil, []common.ToolMiddleware{sentinel}, 1), sentinelInvocations
+}
+
+// queueMessageWhileRunning simulates the user sending a message mid-run: isRunning
+// is set under mu first so Submit takes its busy branch, which appends to
+// pendingMsgs and emits MessageQueuedEvent on the buffered eventCh without
+// dereferencing the session.
+func queueMessageWhileRunning(t *testing.T, orchestrator *BaseOrchestrator, text string) {
+	t.Helper()
+
+	orchestrator.mu.Lock()
+	orchestrator.isRunning = true
+	orchestrator.mu.Unlock()
+
+	if err := orchestrator.Submit(text, nil); err != nil {
+		t.Fatalf("Submit(%q) error = %v, want nil", text, err)
+	}
+}
+
+// runPendingToolCall wraps the orchestrator's middleware chain the way
+// executor.ExecuteToolCalls does — in reverse order, so the first middleware is
+// outermost — and runs a dummy tool call through it.
+func runPendingToolCall(orchestrator *BaseOrchestrator) (string, error) {
+	baseRunner := common.ToolRunner(func(_ context.Context, tc client.ToolCall) (string, error) {
+		return "executed " + tc.Function.Name, nil
+	})
+
+	middlewares := orchestrator.toolMiddlewares()
+	runner := baseRunner
+	for index := len(middlewares) - 1; index >= 0; index-- {
+		runner = middlewares[index](runner)
+	}
+	return runner(context.Background(), newPendingToolCall())
+}
+
+// requireGateDeferral runs a tool call and requires the gate's deferral result,
+// with no error and the sentinel unreached.
+func requireGateDeferral(t *testing.T, orchestrator *BaseOrchestrator, sentinelInvocations *atomic.Int32) {
+	t.Helper()
+
+	result, err := runPendingToolCall(orchestrator)
+	if err != nil {
+		t.Fatalf("tool call error = %v, want nil", err)
+	}
+	if result != queuedToolDeferralResult {
+		t.Fatalf("tool call result = %q, want the deferral result %q", result, queuedToolDeferralResult)
+	}
+	if got := sentinelInvocations.Load(); got != 0 {
+		t.Fatalf("sentinel invocations = %d, want 0: a queued message must preempt the tool call", got)
+	}
+}
+
+// TestToolMiddlewares_QueueGate pins the queue gate toolMiddlewares() prepends: a
+// message queued while a tool call is pending replaces that call's result with
+// queuedToolDeferralResult and never reaches the inner middlewares, and draining
+// the queue lets calls through again.
+func TestToolMiddlewares_QueueGate(t *testing.T) {
+	t.Run("empty queue passes the call through", func(t *testing.T) {
+		orchestrator, sentinelInvocations := newQueueGateOrchestrator(t)
+
+		result, err := runPendingToolCall(orchestrator)
+
+		if err != nil {
+			t.Fatalf("tool call error = %v, want nil", err)
+		}
+		if got := sentinelInvocations.Load(); got != 1 {
+			t.Fatalf("sentinel invocations = %d, want 1: the gate must not defer on an empty queue", got)
+		}
+		if result != sentinelToolResult {
+			t.Fatalf("tool call result = %q, want the sentinel result %q, not the deferral result %q",
+				result, sentinelToolResult, queuedToolDeferralResult)
+		}
+	})
+
+	t.Run("queued message defers the call", func(t *testing.T) {
+		orchestrator, sentinelInvocations := newQueueGateOrchestrator(t)
+		queueMessageWhileRunning(t, orchestrator, "stop and listen to me")
+
+		requireGateDeferral(t, orchestrator, sentinelInvocations)
+	})
+
+	t.Run("gate is outermost in the chain", func(t *testing.T) {
+		orchestrator, sentinelInvocations := newQueueGateOrchestrator(t)
+		queueMessageWhileRunning(t, orchestrator, "stop and listen to me")
+
+		// The chain is the installed chain plus the gate as one extra link.
+		chain := orchestrator.toolMiddlewares()
+		if len(chain) != len(orchestrator.Middlewares())+1 {
+			t.Fatalf("len(toolMiddlewares()) = %d, want len(Middlewares())+1 = %d",
+				len(chain), len(orchestrator.Middlewares())+1)
+		}
+
+		// The ordering pin. The sentinel is the only installed middleware, so a
+		// gate appended after it (or no gate at all) would run the sentinel first
+		// and this assertion would fail; only an outermost gate defers.
+		requireGateDeferral(t, orchestrator, sentinelInvocations)
+	})
+
+	t.Run("draining the queue stops the gate deferring", func(t *testing.T) {
+		orchestrator, sentinelInvocations := newQueueGateOrchestrator(t)
+		queueMessageWhileRunning(t, orchestrator, "stop and listen to me")
+
+		requireGateDeferral(t, orchestrator, sentinelInvocations)
+
+		drained := orchestrator.DrainQueuedMessages()
+		if len(drained) != 1 || drained[0] != "stop and listen to me" {
+			t.Fatalf("DrainQueuedMessages() = %v, want [stop and listen to me]", drained)
+		}
+
+		result, err := runPendingToolCall(orchestrator)
+		if err != nil {
+			t.Fatalf("tool call error after drain = %v, want nil", err)
+		}
+		if got := sentinelInvocations.Load(); got != 1 {
+			t.Fatalf("sentinel invocations after drain = %d, want 1: the gate must not block forever", got)
+		}
+		if result != sentinelToolResult {
+			t.Fatalf("tool call result after drain = %q, want the sentinel result %q", result, sentinelToolResult)
+		}
+	})
 }

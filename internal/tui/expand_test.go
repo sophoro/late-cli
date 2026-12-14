@@ -269,12 +269,12 @@ func TestBuildExpandEntries(t *testing.T) {
 }
 
 func TestRenderExpandTableAlignment(t *testing.T) {
-	if renderExpandTable(nil, 120, 0) != "" {
+	if renderExpandTable(nil, 120, 0, cellWidth{}) != "" {
 		t.Errorf("empty input must render an empty table")
 	}
 
 	entries := expandTableEntries()
-	lines := expandLines(t, renderExpandTable(entries, 120, 1))
+	lines := expandLines(t, renderExpandTable(entries, 120, 1, cellWidth{}))
 
 	aligned := ansi.StringWidth(lines[0])
 	for i, ln := range lines {
@@ -312,21 +312,21 @@ func TestRenderExpandTableAlignment(t *testing.T) {
 		}
 		return n
 	}
-	selectedTable := renderExpandTable(entries, 120, 1)
+	selectedTable := renderExpandTable(entries, 120, 1, cellWidth{})
 	if got := countMarkers(selectedTable); got != 1 {
 		t.Errorf("marker count = %d, want exactly 1", got)
 	}
 	if line := expandLineWith(t, expandLines(t, selectedTable), "›"); !strings.Contains(line, "r:normal0001") {
 		t.Errorf("marker is not on the selected row: %q", line)
 	}
-	if got := countMarkers(renderExpandTable(entries, 120, -1)); got != 0 {
+	if got := countMarkers(renderExpandTable(entries, 120, -1, cellWidth{})); got != 0 {
 		t.Errorf("selected = -1 must render no marker, got %d", got)
 	}
 
 	// The renderer hands the whole shortfall to the preview column and never
 	// squeezes a fact column, so below the fixed-column budget the table cannot
 	// shrink further — it must stay readable instead of chopping an id.
-	narrow := expandLines(t, renderExpandTable(entries, 40, 0))
+	narrow := expandLines(t, renderExpandTable(entries, 40, 0, cellWidth{}))
 	if got, wide := expandMaxWidth(narrow), expandMaxWidth(lines); got >= wide {
 		t.Errorf("width 40 produced lines %d wide, want narrower than the 120 render (%d)", got, wide)
 	}
@@ -478,10 +478,10 @@ func TestExpandTableWidthBudgetUnderResize(t *testing.T) {
 
 	// Width 1 clamps the preview column to its floor, which is the renderer's
 	// fixed budget: marker + the six fact columns + the minimum preview.
-	floor := expandMaxWidth(expandLines(t, renderExpandTable(entries, 1, 0)))
+	floor := expandMaxWidth(expandLines(t, renderExpandTable(entries, 1, 0, cellWidth{})))
 
 	for _, width := range []int{40, 80, 120, 200} {
-		lines := expandLines(t, renderExpandTable(entries, width, 0))
+		lines := expandLines(t, renderExpandTable(entries, width, 0, cellWidth{}))
 		limit := width
 		if floor > limit {
 			limit = floor
@@ -493,7 +493,7 @@ func TestExpandTableWidthBudgetUnderResize(t *testing.T) {
 		}
 	}
 
-	if table := renderExpandTable(entries, 120, 0); !strings.Contains(table, "r:") {
+	if table := renderExpandTable(entries, 120, 0, cellWidth{}); !strings.Contains(table, "r:") {
 		t.Errorf("at width 120 the id column vanished:\n%s", table)
 	}
 }

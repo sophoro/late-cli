@@ -34,7 +34,9 @@ import (
 	"late/internal/projectmem"
 	"late/internal/recovery"
 	"late/internal/session"
+	"late/internal/subagent"
 	"late/internal/tool"
+	"late/internal/trust"
 	"late/internal/tui"
 
 	"encoding/json"
@@ -71,6 +73,7 @@ type pluginInlineTool struct {
 }
 
 func (p pluginInlineTool) Name() string                { return p.name }
+func (p pluginInlineTool) ToolSource() string          { return "plugin" }
 func (p pluginInlineTool) Description() string         { return p.description }
 func (p pluginInlineTool) Parameters() json.RawMessage { return p.parameters }
 
@@ -315,7 +318,9 @@ func main() {
 	useToolsReq := flag.Bool("use-tools", true, "Offer tools to the main agent at all.")
 	enableBashReq := flag.Bool("enable-bash", true, "Enable the bash tool.")
 	injectCWDReq := flag.Bool("inject-cwd", true, "Replace ${{CWD}} in the system prompt with the working directory.")
+	injectSubagentsReq := flag.Bool("inject-subagents", true, "Add the '## Available Subagents' list to the system prompt (at ${{SUBAGENTS}}, else appended).")
 	enableSubagentsReq := flag.Bool("enable-subagents", true, "Allow the agent to spawn subagents.")
+	limitPlannerReq := flag.Bool("limit-orchestrator-as-planner", false, "Limit the orchestrator to a pure planner: planning, todos, and skill tools remain available, spawn_subagent is forced on, and direct file, shell, search, or external/MCP tool access is removed.")
 	gemmaThinkingReq := flag.Bool("gemma-thinking", false, "Prepend the Gemma <|think|> token to the system prompt.")
 	subagentMaxTurns := flag.Int("subagent-max-turns", 500, "Maximum turns per subagent.")
 	// LATE_MAX_STREAM_RETRIES optionally overrides the default retry budget
@@ -345,7 +350,10 @@ func main() {
 	appendSystemPromptReq := flag.String("append-system-prompt", "", "Append this text to the final system prompt.")
 	versionReq := flag.Bool("version", false, "Print the version and exit.")
 	unsupervisedReq := flag.Bool("i-promise-i-have-backups-and-will-not-file-issues", false, "UNSUPPORTED: run every tool without user confirmation.")
+	flag.BoolVar(unsupervisedReq, "yolo", false, "Alias for -i-promise-i-have-backups-and-will-not-file-issues.")
 	askForUserApprovalReq := flag.Bool("ask-for-user-approval", false, askForUserApprovalUsage)
+	safeMode := flag.Bool("safe-mode", false, "ignore every project-local .late source (plugins, skills, MCP servers, allowlists); never prompt")
+	trustFolder := flag.Bool("trust-folder", false, "mark the current folder as trusted, load .late normally; never prompt")
 	enableImagesReq := flag.Bool("enable-images", false, "Force-enable image attachments even if the backend does not advertise vision support.")
 	continueReq := flag.Bool("continue", false, "Resume the most recently updated session, regardless of which project directory it was started in.")
 	continueProjectReq := flag.Bool("continue-project", false, "Resume the most recently updated session for the current project (git repo root of the working directory, or the working directory outside a repo); mutually exclusive with -continue.")
@@ -354,6 +362,7 @@ func main() {
 	recoverReq := flag.Bool("recover", false, "Resume with crash recovery: pick a journaled session, synthesise a tool result for every tool call it committed but never answered, and restore its todo list. The journal itself is never modified. See 'late recover'.")
 	projectMemoryReq := flag.Bool("project-memory", true, "Enable project-level memory: inject .late/NOTES.md and recent learnings into the main and subagent prompts and register the project_memory tool. Disable with -project-memory=false; Env: LATE_PROJECT_MEMORY=off disables it too.")
 	showCWDReq := flag.Bool("show-cwd", true, "Show the git branch / working directory in the status bar.")
+	vteCompatReq := flag.String("vte-compat", "", "Background fix for VTE terminals (GNOME Terminal, Ptyxis, Tilix): auto (on when $VTE_VERSION is set), on or off. Env: LATE_VTE_COMPAT.")
 	themeReq := flag.String("theme", "", "Plugin theme id ('plugin:name' or bare name); Env: LATE_THEME.")
 	promptReq := flag.String("prompt", "", "Start the agent immediately with this prompt.")
 	logitBiasReq := flag.String("logit-bias", "", "Main-agent token bias: JSON object or comma-separated TOKEN_ID:BIAS pairs.")
@@ -386,13 +395,61 @@ func main() {
 	compactionSetupProjectConfigReq := flag.Bool("compaction-setup-project-config", false, "With -compaction-setup-apply or -compaction-setup: write the plan to the PROJECT config layer instead of the user layer — it selects the write destination, it does not change the plan. The write is REFUSED when that layer cannot persist it (a read-only mount or a container copy). The TUI does not start.")
 	checkCompactionReq := flag.Bool("check-compaction", false, "Run the compaction preflight against the resolved System One backend — real requests checking (1) decisions answers and parse, (2) the gate relocates something from a real tool output, (3) a pointer expands back byte for byte — print the per-stage report and exit (0 pass, 1 fail; the TUI does not start). Pairs with -compaction-mode. With config.json compaction-backend \"offline\" the same three stages run against the deterministic local scripted scorer: no key, no network.")
 	maxAsyncSubagentsReq := flag.Int("max-async-subagents", 0, "Maximum number of concurrent subagents (default: 1, or from config)")
+	autoSwitchViewOnSpawnReq := flag.Bool("auto-switch-view-on-spawn", false, "Switch the view to a newly spawned subagent automatically (default: off, or from config).")
 
-	flag.Usage = func() {
-		writeHelp(os.Stderr, flag.CommandLine)
-	}
-	flag.Parse()
+	writeUsage := func() { writeHelp(os.Stderr, flag.CommandLine) }
+	flag.Usage = writeUsage
+	// Two of the flag package's answers leave the process from INSIDE Parse():
+	// an undefined -h prints usage and exits 0 (flag.ErrHelp under the default
+	// ExitOnError), and any other complaint prints its own line plus usage and
+	// exits 2. A rule asked after such a call is a rule the offending command
+	// line never hears — which is exactly `late --trust-folder --safe-mode -h`:
+	// help would answer while the request contradicts itself. So parse under
+	// ContinueOnError with the usage func muted (the package still prints its
+	// own error line for a bad flag), judge the command line, then print what
+	// the package would have printed and leave with the code it would have
+	// used: 0 for a help request, 2 for a bad command line. (The package-level
+	// flag.Parse() cannot do this: it discards the error and assumes
+	// ExitOnError.)
+	flag.CommandLine.Init(os.Args[0], flag.ContinueOnError)
+	flag.Usage = func() {}
+	parseErr := flag.CommandLine.Parse(os.Args[1:])
+	flag.Usage = writeUsage
 
 	tool.SetSqzEnabled(*enableSqzReq)
+
+	// A command line the flag package rejected outranks everything below: its
+	// message is already on stderr, so only the muted usage block is added here.
+	if parseErr != nil && !errors.Is(parseErr, flag.ErrHelp) {
+		writeUsage()
+		os.Exit(2)
+	}
+
+	// -safe-mode and -trust-folder are opposite answers to the same question,
+	// so asking for both is ambiguous (same rule and messaging as the
+	// --continue/--continue-project pair below).
+	//
+	// This check runs FIRST among the rules main() asks — ahead of -version and
+	// of the -h help request the flag package used to answer itself, which is
+	// where upstream asks it later: the trust gate further down is the gate for
+	// every project-local `.late` consumer (including the project memory
+	// resolved just under it), so a contradictory command line has to fail
+	// before anything derives a `.late` path or prints anything else.
+	// `late --trust-folder --safe-mode -h` therefore reports the contradiction
+	// and exits 1 instead of printing help for a question it was given no valid
+	// way to answer.
+	trustOpts := trustOptions{safeMode: *safeMode, trustFolder: *trustFolder}
+	if err := validateTrustFlags(trustOpts); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
+	// The -h shortcut, taken back from the flag package so the rule above gets
+	// first say: print the help block and leave 0, exactly as before.
+	if parseErr != nil {
+		writeUsage()
+		os.Exit(0)
+	}
 
 	if *versionReq {
 		// Full one-line build identity: version + stamped commit/build
@@ -402,7 +459,7 @@ func main() {
 	}
 
 	if *helpReq {
-		flag.Usage()
+		writeUsage()
 		return
 	}
 
@@ -502,7 +559,11 @@ func main() {
 
 	// Project memory is decided once here so every later site sees one answer
 	// instead of re-reading the environment. An empty root means "off", and every
-	// injection site skips itself on that test.
+	// injection site skips itself on that test. This site runs BEFORE the
+	// project-trust gate (trust is not resolved until after the config load), so
+	// decision D5 — an untrusted folder touches no project-local `.late` state —
+	// is applied there, immediately after trust.SetProjectLocalDisabled, by
+	// clearing this same root.
 	projectMemoryEnabled := *projectMemoryReq && projectmem.Enabled(os.Getenv("LATE_PROJECT_MEMORY"))
 	var pmRootForRun string
 	if r, ok := resolveProjectMemoryRoot(projectMemoryEnabled); ok {
@@ -638,23 +699,102 @@ func main() {
 	// -calibrate-compaction) exit before this line and stay silent.
 	configEnv := configenv.Detect()
 	configLoadWarning := initialBootstrapStatus(err, configEnv)
+	// Resolved before the project-trust gate so its screen gets the same VTE
+	// workaround as the main TUI. This is the last config-derived knob taken
+	// before that gate: trustOptions.vteCompat reads the value resolved here.
+	vteCompat, vteErr := appconfig.ResolveVTECompat(appConfig, *vteCompatReq, os.LookupEnv)
+	if vteErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: %v\n", vteErr)
+	}
 	maxAsyncSubagents := appconfig.ResolveMaxAsyncSubagents(appConfig, *maxAsyncSubagentsReq)
 	// spawn_subagents replaces spawn_subagent when more than one subagent may run at once.
-	batchSpawnEnabled := *enableSubagentsReq && maxAsyncSubagents > 1 &&
+	enableSubagents := *enableSubagentsReq || *limitPlannerReq
+	batchSpawnEnabled := enableSubagents && maxAsyncSubagents > 1 &&
 		appConfig != nil && appConfig.BatchSubagentsEnabled()
+
+	// Project-trust gate.
+	//
+	// This is the FIRST thing that happens once the working directory is
+	// known, and it must stay above every consumer of `.late`: the plugin
+	// subcommand block below (SetProjectDir/Discover), mcp.LoadMCPConfig,
+	// the main-path SetProjectDir/Discover and RegisterPluginSkills,
+	// executor.RegisterTools, pluginManager.CallOnSessionStartHooks (which
+	// EXECUTES project code) and the bootstrap goroutine's MCP connects.
+	// A repository's `.late` is executable content, so "which folders may
+	// run code from here?" has to be answered before any of them load.
+	cwd, _ := os.Getwd()
+
+	trustDecision, trustNotice, trustErr := resolveProjectTrust(cwd, trustOptions{
+		safeMode:    *safeMode,
+		trustFolder: *trustFolder,
+		// LATE_TRUST_EPHEMERAL=1 (set by late-podman) keeps -trust-folder
+		// from writing the trust store; it does nothing on its own.
+		ephemeral: os.Getenv("LATE_TRUST_EPHEMERAL") == "1",
+		// `late plugin ...` has no UI to prompt with, so it resolves
+		// non-interactively instead.
+		interactive: !isPluginSubcommand(),
+		vteCompat:   vteCompat,
+	})
+
+	// "Quit" on the gate ends the run before anything is loaded.
+	if errors.Is(trustErr, errTrustGateQuit) {
+		return
+	}
+
+	// Degraded beats aborted: a trust decision that could not be reached
+	// (unreadable store, failed gate) proceeds in safe mode with a notice on
+	// stderr rather than killing the run, so late stays usable.
+	safeModeActive := trustDecision == trust.DecisionSafe
+	if trustErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: %v\n", trustErr)
+		fmt.Fprintf(os.Stderr, "Warning: project-local .late extensions are disabled for this run\n")
+		safeModeActive = true
+	}
+	// One switch, read by internal/mcp, internal/executor and
+	// internal/tool: it hides the project-local MCP config, skills and
+	// approval allowlists for the whole process.
+	trust.SetProjectLocalDisabled(safeModeActive)
+
+	// Decision D5: an untrusted folder reads and writes NO project-local state.
+	// The gate above already hides the project-local MCP config, skills and
+	// allowlists; project memory is the one remaining `.late` consumer with a
+	// root resolved BEFORE this point, so it is switched off here by clearing
+	// that root. Every consumer (the prompt-injection block, runMemoryFocus,
+	// tool.ProjectMemoryTool, saveProjectMemoryState,
+	// agent.SetProjectMemoryRoot) already treats an empty root as "off", and
+	// memoryDirtyPaths documents "" as the path that must not touch `.late` —
+	// so clearing is the whole switch, and a notice is all the user sees.
+	if pmRootForRun != "" && trust.ProjectLocalDisabled() {
+		fmt.Fprintf(os.Stderr, "Note: project memory is off for this run — %s is not a trusted folder\n", trust.ProjectLocalDirName)
+		pmRootForRun = ""
+	}
+
+	// The notice explains an automatic or degraded outcome (safe mode without
+	// being asked, trust that could not be persisted, ...). The alt-screen
+	// program does not exist yet, so stderr is the only place it can go —
+	// and it goes there before any TUI paints over the screen.
+	if trustNotice != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", trustNotice)
+	}
+
+	projectPluginsDir := filepath.Join(cwd, common.LateProjectPluginsDir())
 
 	// Plugin command handler — dispatches before TUI startup
 	var pluginManager *plugin.PluginManager
-	cwd, _ := os.Getwd()
-	projectPluginsDir := filepath.Join(cwd, common.LateProjectPluginsDir())
 	if flag.NArg() > 0 && flag.Arg(0) == "plugin" {
 		pluginsDir, err := common.LatePluginsDir()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to get plugins directory: %v\n", err)
 		} else {
 			pm := plugin.NewPluginManager(pluginsDir)
-			if _, err := os.Stat(projectPluginsDir); err == nil {
-				pm.SetProjectDir(projectPluginsDir)
+			// Global plugins are always discovered; only the project-local
+			// directory is gated on trust. This single guard is what stops
+			// project plugins, their skills, hooks, inline tools, slash
+			// commands, themes and MCP servers all at once.
+			if !safeModeActive {
+				if _, err := os.Stat(projectPluginsDir); err == nil {
+					pm.SetProjectDir(projectPluginsDir)
+				}
 			}
 			if err := pm.Discover(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to discover plugins: %v\n", err)
@@ -664,6 +804,21 @@ func main() {
 				return
 			}
 		}
+	}
+
+	if flag.NArg() > 0 && flag.Arg(0) == "subagent" {
+		if handleSubagentCommand(flag.Args()[1:], appConfig) {
+			return
+		}
+	}
+
+	subagentRegistry, subagentWarnings := subagent.DiscoverDefault(cwd, knownModelRefs(appConfig), knownExternalToolNames(appConfig))
+	for _, w := range subagentWarnings {
+		loc := w.Path
+		if loc == "" {
+			loc = w.Subagent
+		}
+		fmt.Fprintf(os.Stderr, "Warning (%s): %s\n", loc, w.Message)
 	}
 
 	// Determine system prompt
@@ -685,8 +840,11 @@ func main() {
 		content, _ := assets.PromptsFS.ReadFile("prompts/instruction-orchestrator.md")
 		systemPrompt = common.ApplyOptionalSection(string(content), "batch", batchSpawnEnabled)
 		systemPrompt = common.ApplyOptionalSection(systemPrompt, "single", !batchSpawnEnabled)
+		systemPrompt = common.ApplyOptionalSection(systemPrompt, "planner", *limitPlannerReq)
+		systemPrompt = common.ApplyOptionalSection(systemPrompt, "default", !*limitPlannerReq)
 	}
 
+	systemPrompt = injectSubagentsSection(systemPrompt, subagentRegistry.FormatOrchestratorSection(), *injectSubagentsReq && enableSubagents && *useToolsReq)
 	systemPrompt = common.ReplacePlaceholders(systemPrompt, map[string]string{
 		"${{MAX_ASYNC_SUBAGENTS}}": fmt.Sprintf("%d", maxAsyncSubagents),
 	})
@@ -829,9 +987,12 @@ func main() {
 		pluginsDir, err := common.LatePluginsDir()
 		if err == nil {
 			pm := plugin.NewPluginManager(pluginsDir)
-			// Set project-local dir if it exists
-			if _, statErr := os.Stat(projectPluginsDir); statErr == nil {
-				pm.SetProjectDir(projectPluginsDir)
+			// Set the project-local dir only when this folder is trusted:
+			// see the trust gate above. Global plugins are unaffected.
+			if !safeModeActive {
+				if _, statErr := os.Stat(projectPluginsDir); statErr == nil {
+					pm.SetProjectDir(projectPluginsDir)
+				}
 			}
 			if err := pm.Discover(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to discover plugins: %v\n", err)
@@ -925,9 +1086,16 @@ func main() {
 	// Resolve subagent history persistence opt-in
 	// (explicit CLI flag > saved session preference > config file).
 	saveSubagentHistoriesCLI := false
+	autoSwitchViewOnSpawnCLI := false
+	subagentMaxTurnsCLI := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "save-subagent-histories" {
+		switch f.Name {
+		case "save-subagent-histories":
 			saveSubagentHistoriesCLI = true
+		case "auto-switch-view-on-spawn":
+			autoSwitchViewOnSpawnCLI = true
+		case "subagent-max-turns":
+			subagentMaxTurnsCLI = true
 		}
 	})
 	var storedSubagentHistoryPreference *bool
@@ -935,6 +1103,7 @@ func main() {
 		storedSubagentHistoryPreference = loadedSessionMeta.SaveSubagentHistories
 	}
 	saveSubagentHistories := appconfig.ResolveSaveSubagentHistories(appConfig, saveSubagentHistoriesCLI, *saveSubagentHistoriesReq, storedSubagentHistoryPreference)
+	autoSwitchViewOnSpawn := appconfig.ResolveAutoSwitchViewOnSpawn(appConfig, autoSwitchViewOnSpawnCLI, *autoSwitchViewOnSpawnReq)
 
 	// Resolve the effective permission mode
 	// (explicit CLI flag > config.json permission-mode > ask-for-user-approval).
@@ -973,7 +1142,7 @@ func main() {
 	autoOpenTodoPane := appConfig.AutoOpenTodoPane()
 
 	// Validate --suppress-thinking-words: only allowed in homogeneous setups
-	if err := validateSuppressThinkingWords(*suppressThinkingWordsReq, resolvedClientConfig.Model, resolvedSubagentConfig.Model, appConfig); err != nil {
+	if err := validateSuppressThinkingWords(*suppressThinkingWordsReq, resolvedClientConfig.Model, resolvedSubagentConfig.Model, appConfig, subagentRegistry); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: --suppress-thinking-words is currently only supported when orchestrator and subagents use the same model: %v\n", err)
 		os.Exit(1)
 	}
@@ -1031,19 +1200,51 @@ func main() {
 		enabledTools["bash"] = false
 	}
 
-	// Main agent is a planner: explicitly enable planner tools and disable coding tools
-	mainTools := make(map[string]bool)
-	for k, v := range enabledTools {
-		mainTools[k] = v
+	// MCP and inline plugin tools are COLLECTED here and registered by
+	// buildRegistries below, which wires both the orchestrator session
+	// registry and the shared subagent registry (MCP, external, plugin and
+	// skill-script tools are inherited by every child).
+	var mcpTools []tool.Tool
+	// MCP tool names are now namespaced as "{server}__{tool}" (sanitized —
+	// e.g. "graph-rag__list_files"). For backwards compatibility with
+	// configs that disable tools by bare name (e.g. "list_files": false),
+	// we check the namespaced name first, then fall back to the bare name
+	// so existing configs keep working without modification.
+	//
+	// usedToolNames records every name registered below (MCP first, then
+	// inline) so inline tools are deduped against MCP names too — without
+	// this, a plugin's inline tool can silently overwrite an MCP-backed
+	// tool that sanitizes to the same namespaced name.
+	usedToolNames := make(map[string]bool)
+	for _, t := range mcpClient.GetTools() {
+		if mcpToolEnabled(t, enabledTools) {
+			mcpTools = append(mcpTools, t)
+			usedToolNames[t.Name()] = true
+		}
 	}
-	mainTools["write_implementation_plan"] = true
-	mainTools["create_todos"] = true
-	mainTools["list_todos"] = true
-	mainTools["finish_todo"] = true
-	mainTools["write_file"] = false
-	mainTools["target_edit"] = false
 
-	sess := session.New(c, historyPath, history, systemPrompt, *useToolsReq)
+	var inlineTools []pluginInlineTool
+	// Register inline plugin tools (declared in the manifest's `late.tools`
+	// field). Each inline tool is run as a local script via runHook and
+	// hooks into the same ToolMiddleware chain as MCP-backed tools so
+	// onToolCall hooks, confirmations, and tool-result reporting all work
+	// uniformly for plugin-declared tools.
+	if pluginManager != nil {
+		for _, t := range pluginManager.GetInlineTools(usedToolNames) {
+			if !toolEnabled(enabledTools, t.Name) {
+				continue
+			}
+			inlineTools = append(inlineTools, pluginInlineTool{name: t.Name, description: t.Description, parameters: t.Parameters, runner: t.Runner})
+		}
+	}
+
+	// Upstream's single builder for BOTH registries: the orchestrator session
+	// registry (planner-filtered, and stripped down to planner + skill tools
+	// under --limit-orchestrator-as-planner) and the shared SUBAGENT tool
+	// registry every child inherits MCP/external/plugin/skill-script tools
+	// from. It also applies the fork's planner tool set (write_file and
+	// target_edit are off for the orchestrator).
+	sess, subagentTools, pluginToolNames := buildRegistries(c, historyPath, history, systemPrompt, *useToolsReq, enabledTools, enabledExternalTools, mcpTools, inlineTools, *limitPlannerReq)
 	if loadedSessionMeta != nil {
 		sess.SetSubagentMetadata(loadedSessionMeta.SubagentSeq, loadedSessionMeta.SaveSubagentHistories)
 		if loadedSessionMeta.WorkingDir != "" {
@@ -1086,57 +1287,12 @@ func main() {
 	defer finishRecoveryRun(recoveryCheckpoint, sess, &exitCode)
 	stopSignalWatch := watchTermination(recoveryCheckpoint, &exitCode)
 	defer stopSignalWatch()
-	executor.RegisterTools(sess.Registry, mainTools, "Orchestrator")
-	executor.RegisterExternalTools(sess.Registry, enabledExternalTools)
+	// Fork-only registry entries, applied once the shared registries exist.
 	if pmRootForRun != "" {
 		sess.Registry.Register(tool.ProjectMemoryTool{Root: pmRootForRun})
 	}
 	if recoverSessionID != "" {
 		restoreRecoveredTodos(sess.Registry, recoveredTodos)
-	}
-
-	// Register MCP tools into the session registry.
-	// MCP tool names are now namespaced as "{server}__{tool}" (sanitized —
-	// e.g. "graph-rag__list_files"). For backwards compatibility with
-	// configs that disable tools by bare name (e.g. "list_files": false),
-	// we check the namespaced name first, then fall back to the bare name
-	// so existing configs keep working without modification.
-	//
-	// pluginToolNames records every plugin-provided tool registered here so
-	// toolSync tracks the initial tool set.
-	var pluginToolNames []string
-	// usedToolNames records every name registered below (MCP first, then
-	// inline) so inline tools are deduped against MCP names too — without
-	// this, a plugin's inline tool can silently overwrite an MCP-backed
-	// tool that sanitizes to the same namespaced name.
-	usedToolNames := make(map[string]bool)
-	for _, t := range mcpClient.GetTools() {
-		if !mcpToolEnabled(t, enabledTools) {
-			continue
-		}
-		sess.Registry.Register(t)
-		pluginToolNames = append(pluginToolNames, t.Name())
-		usedToolNames[t.Name()] = true
-	}
-
-	// Register inline plugin tools (declared in the manifest's `late.tools`
-	// field). Each inline tool is run as a local script via runHook and
-	// hooks into the same ToolMiddleware chain as MCP-backed tools so
-	// onToolCall hooks, confirmations, and tool-result reporting all work
-	// uniformly for plugin-declared tools.
-	if pluginManager != nil {
-		for _, t := range pluginManager.GetInlineTools(usedToolNames) {
-			if !toolEnabled(enabledTools, t.Name) {
-				continue
-			}
-			sess.Registry.Register(pluginInlineTool{
-				name:        t.Name,
-				description: t.Description,
-				parameters:  t.Parameters,
-				runner:      t.Runner,
-			})
-			pluginToolNames = append(pluginToolNames, t.Name)
-		}
 	}
 
 	// Compaction (staged rollout stage 2 of the jev-compaction port).
@@ -1743,6 +1899,13 @@ func main() {
 	agent.SetProjectMemoryFocus(pmFocusForRun)
 
 	model := tui.NewModel(rootAgent, renderer, appConfig)
+	// Advertise safe mode in the status bar for the whole session, so the
+	// user always knows project code from this folder is not being run.
+	model.SafeMode = safeModeActive
+	model.PluginToolRegistries = []*common.ToolRegistry{subagentTools}
+	if !*limitPlannerReq {
+		model.PluginToolRegistries = append(model.PluginToolRegistries, sess.Registry)
+	}
 	model.SetActiveThemeStyles(themeBytes)
 	if themeID != "" {
 		model.SelectedTheme = themeID
@@ -1829,28 +1992,40 @@ func main() {
 	// the reason).
 	model.CompactionLiveSnapshot = live.draft
 	model.CommitCompaction = live.commit
+
+	// The subagent roster for the /subagents view: upstream's picker surface,
+	// fed by the fork's discovered registry (project + user + built-in specs).
+	subagentSpecs := subagentRegistry.All()
+	tuiSubagents := make([]tui.SubagentEntry, 0, len(subagentSpecs))
+	for _, spec := range subagentSpecs {
+		tuiSubagents = append(tuiSubagents, tui.SubagentEntry{
+			Name:            spec.Name,
+			Description:     spec.Description,
+			Source:          string(spec.Source),
+			SourcePath:      spec.SourcePath,
+			Async:           spec.Async,
+			MaxTurns:        spec.MaxTurns,
+			Model:           spec.Model,
+			Tools:           spec.Tools,
+			ToolsSpecified:  spec.ToolsSpecified,
+			DisallowedTools: spec.DisallowedTools,
+			SystemPrompt:    spec.SystemPrompt,
+			BuiltIn:         spec.BuiltIn,
+		})
+	}
+	model.SetSubagents(tuiSubagents)
+	model.DefaultSubagentModel = resolvedSubagentConfig.Model
+
 	if appConfig != nil {
 		if setting, ok := appConfig.GetModelForAgent("orchestrator"); ok {
 			model.ModelName = setting.Model
 		} else {
 			model.ModelName = resolvedOpenAIConfig.Model
 		}
-
-		var subagentInfos []string
-		for _, sub := range assets.GetSubagents() {
-			if setting, ok := appConfig.GetModelForAgent(sub.Name); ok {
-				subagentInfos = append(subagentInfos, fmt.Sprintf("%s:%s", sub.Name, setting.Model))
-			}
-		}
-		if len(subagentInfos) > 0 {
-			model.SubagentInfo = strings.Join(subagentInfos, ", ")
-		} else {
-			model.SubagentInfo = resolvedSubagentConfig.Model
-		}
 	} else {
 		model.ModelName = resolvedOpenAIConfig.Model
-		model.SubagentInfo = resolvedSubagentConfig.Model
 	}
+	model.SubagentInfo = model.FormatSubagentInfo()
 
 	// Register plugin command handler + message hook into the TUI.
 	if pluginManager != nil {
@@ -2242,13 +2417,9 @@ func main() {
 		pluginManager.CallOnSessionStartHooks()
 	}
 
-	// Detect if subagents use a different model/backend
-	if resolvedSubagentConfig.BaseURL != resolvedOpenAIConfig.BaseURL ||
-		resolvedSubagentConfig.APIKey != resolvedOpenAIConfig.APIKey ||
-		resolvedSubagentConfig.Model != resolvedOpenAIConfig.Model {
-		model.SubagentInfo = resolvedSubagentConfig.Model
-	}
 	model.ShowCWD = *showCWDReq
+	model.VTECompat = vteCompat
+	model.AutoSwitchViewOnSpawn = autoSwitchViewOnSpawn
 	// Set ShowTodoPane BEFORE the SetSize calls below: SetSize -> updateLayout
 	// reserves the side-pane width for terminals >= 85 cols and silently
 	// closes the pane again below that threshold — the same guard as the
@@ -2402,6 +2573,30 @@ func main() {
 		toolSync.refresh(p, mcpClient, pluginManager, enabledTools)
 	}
 
+	// bootstrapReady closes when runBootstrap's MCP connections and backend
+	// discovery finish. The root orchestrator's run waits on it (inside its
+	// worker goroutine) so the first request advertises tools registered
+	// during bootstrap; subagent orchestrators never get the gate and never
+	// wait. The --prompt path is unaffected: StartPromptMsg is sent after
+	// runBootstrap returns, so the gate is already closed there.
+	bootstrapReady := make(chan struct{})
+	rootAgent.SetBootstrapGate(bootstrapReady)
+
+	// Show and clear the "waiting for bootstrap" status line while the
+	// first request sits on the gate. The orchestrator's own reportf
+	// diagnostics surface as toasts, which the bootstrap status line
+	// hides, so the waiting indication must be a status message. false
+	// fires on gate close, stop, and timeout alike, and the final
+	// bootstrap status (Active:false) is sent after
+	// close(bootstrapReady), so the line always clears.
+	rootAgent.SetBootstrapGateWaitNotifier(func(isWaiting bool) {
+		if isWaiting {
+			p.Send(tui.BootstrapStatusMsg{Text: bootstrapGateWaitStatusText, Active: true})
+		} else {
+			p.Send(tui.BootstrapStatusMsg{Text: ""}) // Active:false → clears status line
+		}
+	})
+
 	// Wire TUI integration
 	go func() {
 		// Set messenger first
@@ -2417,6 +2612,9 @@ func main() {
 		}
 		rootAgent.SetDiagnostics(diag)
 		tool.SetDiagnostics(diag)
+		if len(subagentWarnings) > 0 {
+			diag(fmt.Sprintf("Subagent discovery had %d warning(s): %s (run 'late subagent validate')", len(subagentWarnings), subagentWarnings[0].Message))
+		}
 
 		if resumedSessionTitle != "" {
 			p.Send(tui.BootstrapStatusMsg{
@@ -2443,7 +2641,7 @@ func main() {
 
 		// Wait only in this background goroutine: the TUI remains usable while
 		// connections and discovery finish, but --prompt needs their results.
-		runBootstrap(p, mcpClient, config, c, subagentClient, sess, enabledTools, pluginManager, toolSync, *suppressThinkingWordsReq, explicitUserLogitBias, explicitSubagentLogitBias, configLoadWarning)
+		runBootstrap(p, mcpClient, config, c, subagentClient, sess, subagentTools, enabledTools, pluginManager, toolSync, *suppressThinkingWordsReq, *limitPlannerReq, explicitUserLogitBias, explicitSubagentLogitBias, configLoadWarning, bootstrapReady)
 
 		if *promptReq != "" {
 			p.Send(tui.StartPromptMsg(*promptReq))
@@ -2469,110 +2667,146 @@ func main() {
 		})
 	}
 
-	if *enableSubagentsReq {
-		runner := func(ctx context.Context, goal string, ctxFiles []string, agentType string) (result string, runErr error) {
-			var childID string
-			// recovery: pairs with the subagent_started record written in
-			// internal/agent/agent.go, matched by child ID. Deferred so the durable
-			// record survives every exit path, including a panicking child, which
-			// currently leaves no trace at all. childID stays empty when construction
-			// failed — that run never emitted a start, and a Finish with an empty ID
-			// would fabricate an orphan.
-			defer func() {
-				if rec := recover(); rec != nil {
-					if childID != "" {
-						sess.RecoverySink().SubagentFinished(childID, agentType, "", fmt.Errorf("panic: %v", rec))
-					}
-					panic(rec) // re-panic unwrapped: preserve existing behaviour exactly
-				}
+	// Planner mode forces subagents on (see registerSpawnTool), so the runner
+	// is built unconditionally. registerSpawnTool owns the single-vs-batch
+	// choice and the enable/limit gating.
+	runner := func(ctx context.Context, goal string, ctxFiles []string, agentType string) (result string, runErr error) {
+		var childID string
+		// recovery: pairs with the subagent_started record written in
+		// internal/agent/agent.go, matched by child ID. Deferred so the durable
+		// record survives every exit path, including a panicking child, which
+		// currently leaves no trace at all. childID stays empty when construction
+		// failed — that run never emitted a start, and a Finish with an empty ID
+		// would fabricate an orphan.
+		defer func() {
+			if rec := recover(); rec != nil {
 				if childID != "" {
-					sess.RecoverySink().SubagentFinished(childID, agentType, result, runErr)
+					sess.RecoverySink().SubagentFinished(childID, agentType, "", fmt.Errorf("panic: %v", rec))
 				}
-			}()
-			var currentSubagentClient *client.Client
-			if appConfig != nil {
-				if setting, ok := appConfig.GetModelForAgent(agentType); ok {
-					var biasForSubagent map[string]int
-					if setting.Model == resolvedSubagentConfig.Model {
-						biasForSubagent = subagentClient.LogitBias()
-					}
-					currentSubagentClient = client.NewClient(client.Config{
-						BaseURL:      setting.URL,
-						APIKey:       setting.Key,
-						Model:        setting.Model,
-						EnableImages: *enableImagesReq,
-						LogitBias:    biasForSubagent,
-						AppVersion:   common.Version,
-					})
-					if cs, ok := setting.ContextSizeOverride(); ok && cs > 0 {
-						currentSubagentClient.SetContextSize(cs)
-					} else if appConfig.ContextSizeTokens > 0 {
-						currentSubagentClient.SetContextSize(appConfig.ContextSizeTokens)
-					}
-					currentSubagentClient.DiscoverBackend(ctx)
-				}
+				panic(rec) // re-panic unwrapped: preserve existing behaviour exactly
 			}
-			if currentSubagentClient == nil {
-				currentSubagentClient = subagentClient
+			if childID != "" {
+				sess.RecoverySink().SubagentFinished(childID, agentType, result, runErr)
 			}
+		}()
+		// Upstream's spec resolution: an unknown agent type is an error rather
+		// than a silent built-in fallback, and a spec's own `model:` ref routes
+		// through GetModelByRef when the agent type has no agent_models entry.
+		spec, ok := subagentRegistry.Get(agentType)
+		if !ok {
+			return "", fmt.Errorf("unknown agent type: %s", agentType)
+		}
 
-			child, err := agent.NewSubagentOrchestratorWith(agent.SubagentOptions{Store: compactionStore, Notes: compactionPipeline, Recall: compactionPipeline}, currentSubagentClient, goal, ctxFiles, agentType, enabledTools, *injectCWDReq, *gemmaThinkingReq, *subagentMaxTurns, effectiveSessionID, saveSubagentHistories, rootAgent, p)
-			if err != nil {
-				return "", err
-			}
-			// The child ID is minted inside NewSubagentOrchestrator and is only
-			// learnable afterwards, so the deferred recovery record can only be
-			// attributed from here on.
-			childID = child.ID()
-			child.SetMiddlewares(buildMiddlewares(pluginManager, p, child.Registry()))
-
-			// Retrieval read side (Step 17): children get the same per-turn
-			// hook as the root agent — the work-area injection is per-agent
-			// session, while the record store and pipeline are shared. The
-			// nil test is the only condition and it needs no knob test: the
-			// closure itself asks live.retrievalEnabled() on every turn, so a
-			// child spawned while the knob is OFF installs the hook and simply
-			// no-ops (and one spawned after a live edit retrieves from its
-			// first turn, with nothing to re-register).
-			if retrievalHookFor != nil {
-				if bo, ok := child.(*orchestrator.BaseOrchestrator); ok {
-					bo.SetRetrievalHook(retrievalHookFor(bo.Session()))
+		var (
+			routedSetting appconfig.ModelSetting
+			hasRoute      bool
+		)
+		if appConfig != nil {
+			if setting, ok := appConfig.GetModelForAgent(agentType); ok {
+				routedSetting = setting
+				hasRoute = true
+			} else if spec.Model != "" {
+				if setting, ok := appConfig.GetModelByRef(spec.Model); ok {
+					routedSetting = setting
+					hasRoute = true
 				}
 			}
-			// Diagnostics sink: the child is its own BaseOrchestrator
-			// instance, so without this its mid-session diagnostics would
-			// fall back to raw os.Stderr and paint text over the alt-screen.
+		}
+
+		currentSubagentClient := subagentClient
+		if hasRoute {
+			var biasForSubagent map[string]int
+			if routedSubagentGetsSubagentBias(routedSetting.Model, resolvedSubagentConfig.Model, resolvedClientConfig.Model, *suppressThinkingWordsReq) {
+				biasForSubagent = subagentClient.LogitBias()
+			}
+			currentSubagentClient = newModelClient(ctx, routedSetting, *enableImagesReq, biasForSubagent)
+			// Fork behaviour newModelClient cannot know about: a run that
+			// declares context-size-tokens at the TOP level (no per-agent
+			// models[] entry carrying its own window) still has to hand that
+			// declared window to a routed child, or the child's predictive
+			// compaction heuristic stays dark. Setting it after discovery is
+			// safe — the setter marks the value explicit, which is exactly
+			// what stops discovery from overwriting it.
+			if _, ok := routedSetting.ContextSizeOverride(); !ok && appConfig != nil && appConfig.ContextSizeTokens > 0 {
+				currentSubagentClient.SetContextSize(appConfig.ContextSizeTokens)
+			}
+		}
+
+		effectiveMaxTurns := *subagentMaxTurns
+		if !subagentMaxTurnsCLI && spec.MaxTurns > 0 {
+			effectiveMaxTurns = spec.MaxTurns
+		}
+
+		// The ONLY spawn entry point that carries both halves of this run's
+		// wiring: the fork's retrieval handles (record store, pipeline notes
+		// and recall backend, so a child can expand [[elided …]] pointers) and
+		// upstream's resolved spec registry + shared subagent tool registry.
+		child, err := agent.NewSubagentOrchestratorWithRegistryAndOptions(
+			agent.SubagentOptions{Store: compactionStore, Notes: compactionPipeline, Recall: compactionPipeline},
+			currentSubagentClient,
+			goal,
+			ctxFiles,
+			agentType,
+			enabledTools,
+			*injectCWDReq,
+			*gemmaThinkingReq,
+			effectiveMaxTurns,
+			effectiveSessionID,
+			saveSubagentHistories,
+			rootAgent,
+			p,
+			subagentRegistry,
+			subagentTools,
+		)
+		if err != nil {
+			return "", err
+		}
+		// The child ID is minted inside the constructor and is only learnable
+		// afterwards, so the deferred recovery record can only be attributed
+		// from here on.
+		childID = child.ID()
+		child.SetMiddlewares(buildMiddlewares(pluginManager, p, child.Registry()))
+
+		// Retrieval read side (Step 17): children get the same per-turn
+		// hook as the root agent — the work-area injection is per-agent
+		// session, while the record store and pipeline are shared. The
+		// nil test is the only condition and it needs no knob test: the
+		// closure itself asks live.retrievalEnabled() on every turn, so a
+		// child spawned while the knob is OFF installs the hook and simply
+		// no-ops (and one spawned after a live edit retrieves from its
+		// first turn, with nothing to re-register).
+		if retrievalHookFor != nil {
 			if bo, ok := child.(*orchestrator.BaseOrchestrator); ok {
-				bo.SetDiagnostics(diag)
+				bo.SetRetrievalHook(retrievalHookFor(bo.Session()))
 			}
-
-			res, err := child.Execute("")
-			if err != nil {
-				return "", err
-			}
-
-			if child.IsStopRequested() {
-				return fmt.Sprintf("The subagent task was explicitly cancelled by the user. Final output before cancellation:\n\n%s", res), nil
-			}
-			if bo, ok := child.(*orchestrator.BaseOrchestrator); ok && bo.Session().ContextHandedOff() {
-				return fmt.Sprintf("Subagent %s reached its context budget (%d%%) and handed off its progress cleanly before hitting the context limit. Spawn a fresh subagent if remaining work is needed.\n\n%s",
-					child.ID(), live.handoffPercentValue(), strings.TrimSpace(res)), nil
-			}
-
-			return fmt.Sprintf("The subagent successfully completed its task. Final result:\n\n%s", res), nil
 		}
 
-		if batchSpawnEnabled {
-			sess.Registry.Register(tool.SpawnSubagentsTool{
-				Runner:        runner,
-				MaxConcurrent: maxAsyncSubagents,
-			})
-		} else {
-			sess.Registry.Register(tool.SpawnSubagentTool{
-				Runner: runner,
-			})
+		// Diagnostics sink: the child is its own BaseOrchestrator
+		// instance, so without this its mid-session diagnostics would
+		// fall back to raw os.Stderr and paint text over the alt-screen.
+		if bo, ok := child.(*orchestrator.BaseOrchestrator); ok {
+			bo.SetDiagnostics(diag)
 		}
+
+		res, err := child.Execute("")
+		if err != nil {
+			return "", err
+		}
+
+		if child.IsStopRequested() {
+			return fmt.Sprintf("The subagent task was explicitly cancelled by the user. Final output before cancellation:\n\n%s", res), nil
+		}
+		if bo, ok := child.(*orchestrator.BaseOrchestrator); ok && bo.Session().ContextHandedOff() {
+			return fmt.Sprintf("Subagent %s reached its context budget (%d%%) and handed off its progress cleanly before hitting the context limit. Spawn a fresh subagent if remaining work is needed.\n\n%s",
+				child.ID(), live.handoffPercentValue(), strings.TrimSpace(res)), nil
+		}
+
+		return fmt.Sprintf("The subagent successfully completed its task. Final result:\n\n%s", res), nil
 	}
+
+	registerSpawnTool(sess, *enableSubagentsReq, *limitPlannerReq, batchSpawnEnabled,
+		tool.SpawnSubagentTool{Runner: runner, Subagents: subagentRegistry.All},
+		tool.SpawnSubagentsTool{Runner: runner, MaxConcurrent: maxAsyncSubagents, Subagents: subagentRegistry.All})
 
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Unspecified error: %v", err)
@@ -3553,6 +3787,11 @@ func deriveEffectiveSessionID(historyPath string) string {
 	return id
 }
 
+// bootstrapGateWaitStatusText is the status-line text the root
+// orchestrator's gate-wait notifier shows while the first request waits on
+// the bootstrap gate; the orchestrator clears it when the wait ends.
+const bootstrapGateWaitStatusText = "Waiting for MCP servers and backend discovery to finish..."
+
 // initialBootstrapStatus returns the WARNING-OR-ERROR text about this run's
 // configuration, or "" when there is nothing to warn about. A failed app-config
 // load returns the "config error: ..." warning (the error already names the
@@ -3649,21 +3888,78 @@ func newModelClient(ctx context.Context, setting appconfig.ModelSetting, enableI
 	return c
 }
 
-func validateSuppressThinkingWords(suppressThinkingWords bool, orchestratorModel, subagentModel string, appConfig *appconfig.Config) error {
+// injectSubagentsSection adds the "## Available Subagents" list (roster lines
+// from FormatOrchestratorSection) to prompt. It goes where ${{SUBAGENTS}}
+// sits (the built-in prompt has it); a prompt without the placeholder (a
+// custom one) gets it appended. Disabled, the placeholder is removed and
+// nothing is added.
+func injectSubagentsSection(prompt, roster string, enabled bool) string {
+	const placeholder = "${{SUBAGENTS}}"
+	if !enabled {
+		return strings.ReplaceAll(prompt, placeholder, "")
+	}
+	section := "## Available Subagents\n" + roster
+	if strings.Contains(prompt, placeholder) {
+		return strings.ReplaceAll(prompt, placeholder, section)
+	}
+	trimmed := strings.TrimRight(prompt, "\n")
+	if trimmed == "" {
+		return section + "\n"
+	}
+	return trimmed + "\n\n" + section + "\n"
+}
+
+func validateSuppressThinkingWords(suppressThinkingWords bool, orchestratorModel, subagentModel string, appConfig *appconfig.Config, subagentRegistry *subagent.Registry) error {
 	if !suppressThinkingWords {
 		return nil
 	}
-	if orchestratorModel != subagentModel {
-		return fmt.Errorf("orchestrator and subagents use different models (%q vs %q)", orchestratorModel, subagentModel)
+	if subagentRegistry == nil {
+		builtIns, _ := subagent.BuiltInSpecs()
+		subagentRegistry = subagent.NewRegistry(builtIns, nil)
 	}
-	if appConfig != nil {
-		for _, sub := range assets.GetSubagents() {
-			if setting, ok := appConfig.GetModelForAgent(sub.Name); ok && setting.Model != orchestratorModel {
+	// A routed subagent (agent_models entry, or a spec `model` that resolves)
+	// runs its own model; only the unrouted ones fall back to the default
+	// subagent model (subagentModel). This mirrors the runner's client choice.
+	// Checking subagentModel unconditionally would reject routed-only setups,
+	// where it is unset but never used.
+	usesDefaultSubagentModel := false
+	for _, sub := range subagentRegistry.All() {
+		if setting, ok := appConfig.GetModelForAgent(sub.Name); ok {
+			if setting.Model != orchestratorModel {
 				return fmt.Errorf("subagent %q uses a different model (%q vs %q)", sub.Name, setting.Model, orchestratorModel)
 			}
+			continue
 		}
+		if appConfig != nil && sub.Model != "" {
+			if setting, ok := appConfig.GetModelByRef(sub.Model); ok {
+				if setting.Model != orchestratorModel {
+					return fmt.Errorf("subagent %q uses a different model (%q vs %q)", sub.Name, setting.Model, orchestratorModel)
+				}
+				continue
+			}
+		}
+		usesDefaultSubagentModel = true
+	}
+	if usesDefaultSubagentModel && orchestratorModel != subagentModel {
+		return fmt.Errorf("orchestrator and subagents use different models (%q vs %q)", orchestratorModel, subagentModel)
 	}
 	return nil
+}
+
+// routedSubagentGetsSubagentBias reports whether a subagent routed (through
+// agent_models or its spec's `model`) to routedModel inherits the subagent
+// client's logit bias.
+// That bias is built for the default subagent model; with
+// --suppress-thinking-words it also carries the thinking-word bias,
+// tokenized for the orchestrator's model, and validateSuppressThinkingWords
+// guarantees every routed subagent runs that model. Matching only against
+// the default subagent model would drop the bias in agent_models-only
+// setups, where that model is unset.
+func routedSubagentGetsSubagentBias(routedModel, defaultSubagentModel, orchestratorModel string, suppressThinkingWords bool) bool {
+	if routedModel == defaultSubagentModel {
+		return true
+	}
+	return suppressThinkingWords && routedModel == orchestratorModel
 }
 
 // buildMiddlewares assembles the tool-call middleware chain for rootAgent and subagents.
@@ -3797,6 +4093,17 @@ func toolEnabled(enabledTools map[string]bool, name string) bool {
 		}
 	}
 	return true
+}
+
+func linkSkillScriptInheritance(orchestratorRegistry, subagentRegistry *tool.Registry) {
+	for _, reg := range []*tool.Registry{orchestratorRegistry, subagentRegistry} {
+		activate, ok := reg.Get("activate_skill").(tool.ActivateSkillTool)
+		if !ok {
+			continue
+		}
+		activate.SubagentReg = subagentRegistry
+		reg.Register(activate)
+	}
 }
 
 type sessionCommandResult struct {
@@ -4175,10 +4482,90 @@ func ForwardOrchestratorEvents(p *tea.Program, o common.Orchestrator) {
 	}()
 }
 
+// buildRegistries builds the two tool registries exactly as main wires them: the
+// orchestrator session registry (planner-filtered) and the shared subagent registry,
+// which always keeps external, MCP, and inline plugin tools.
+func buildRegistries(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string, useTools bool, enabledTools map[string]bool, enabledExternalTools map[string]common.ExternalTool, mcpTools []tool.Tool, inlineTools []pluginInlineTool, limitPlanner bool) (*session.Session, *tool.Registry, []string) {
+	// Main agent is a planner: explicitly enable planner tools and disable coding tools
+	mainTools := make(map[string]bool)
+	for k, v := range enabledTools {
+		if limitPlanner {
+			mainTools[k] = false
+		} else {
+			mainTools[k] = v
+		}
+	}
+	mainTools["write_implementation_plan"] = true
+	mainTools["create_todos"] = true
+	mainTools["list_todos"] = true
+	mainTools["finish_todo"] = true
+	mainTools["write_file"] = false
+	mainTools["target_edit"] = false
+
+	subagentRegistry := tool.NewRegistry()
+	executor.RegisterTools(subagentRegistry, mainTools, "Subagent")
+	executor.RegisterExternalTools(subagentRegistry, enabledExternalTools)
+
+	sess := session.New(c, historyPath, history, systemPrompt, useTools)
+	executor.RegisterTools(sess.Registry, mainTools, "Orchestrator")
+	if !limitPlanner {
+		executor.RegisterExternalTools(sess.Registry, enabledExternalTools)
+	}
+	linkSkillScriptInheritance(sess.Registry, subagentRegistry)
+
+	// Register MCP tools into the subagent registry and (outside planner mode) the
+	// session registry.
+	//
+	// pluginToolNames records every plugin-provided tool registered here so
+	// toolSync tracks the initial tool set.
+	var pluginToolNames []string
+	for _, t := range mcpTools {
+		subagentRegistry.Register(t)
+		if !limitPlanner {
+			sess.Registry.Register(t)
+		}
+		pluginToolNames = append(pluginToolNames, t.Name())
+	}
+
+	// Register inline plugin tools the same way.
+	for _, t := range inlineTools {
+		subagentRegistry.Register(t)
+		if !limitPlanner {
+			sess.Registry.Register(t)
+		}
+		pluginToolNames = append(pluginToolNames, t.name)
+	}
+
+	return sess, subagentRegistry, pluginToolNames
+}
+
+// registerSpawnTool registers the spawn tool the root orchestrator gets. Planner
+// mode forces subagents on, so spawn_subagent is available even when
+// --enable-subagents is off.
+func registerSpawnTool(sess *session.Session, enableSubagentsReq, limitPlanner, batchSpawnEnabled bool, spawnSingle tool.Tool, spawnMulti tool.Tool) {
+	if !(enableSubagentsReq || limitPlanner) {
+		return
+	}
+	spawn := spawnSingle
+	if batchSpawnEnabled {
+		spawn = spawnMulti
+	}
+	sess.Registry.Register(spawn)
+
+	// The orchestrator has no write tools; point its bash description at the
+	// spawn tool so file changes go to a subagent instead of being attempted
+	// through bash first. Re-registered as a copy rather than mutated in place.
+	if sh, ok := sess.Registry.Get("bash").(*tool.ShellTool); ok && !sh.HasWriteTools {
+		updated := *sh
+		updated.SpawnTool = spawn.Name()
+		sess.Registry.Register(&updated)
+	}
+}
+
 // runBootstrap runs startup work (MCP connections and LLM backend discovery)
 // concurrently in the background so the TUI renders immediately. It streams live
 // animated status updates into the UI and completes when all tasks finish.
-func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, c *client.Client, subagentClient *client.Client, sess *session.Session, enabledTools map[string]bool, pluginManager *plugin.PluginManager, toolSync *pluginToolSync, suppressThinkingWords bool, explicitUserLogitBias, explicitSubagentLogitBias map[string]int, configLoadWarning string) {
+func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, c *client.Client, subagentClient *client.Client, sess *session.Session, subagentRegistry *tool.Registry, enabledTools map[string]bool, pluginManager *plugin.PluginManager, toolSync *pluginToolSync, suppressThinkingWords bool, limitPlanner bool, explicitUserLogitBias, explicitSubagentLogitBias map[string]int, configLoadWarning string, bootstrapReady chan struct{}) {
 	var (
 		wg             sync.WaitGroup
 		mu             sync.Mutex
@@ -4226,10 +4613,14 @@ func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, 
 					return
 				}
 				for _, a := range r.Adapters {
-					if !mcpToolEnabled(a, enabledTools) {
-						continue
+					if mcpToolEnabled(a, enabledTools) {
+						if subagentRegistry != nil {
+							subagentRegistry.Register(a)
+						}
+						if !limitPlanner {
+							sess.Registry.Register(a)
+						}
 					}
-					sess.Registry.Register(a)
 				}
 				if toolSync != nil {
 					toolSync.refresh(p, mcpClient, pluginManager, enabledTools)
@@ -4310,6 +4701,7 @@ func runBootstrap(p *tea.Program, mcpClient *mcp.Client, config *mcp.MCPConfig, 
 
 	// Wait for all background bootstrap tasks to finish
 	wg.Wait()
+	close(bootstrapReady)
 
 	// Build final summary
 	mu.Lock()

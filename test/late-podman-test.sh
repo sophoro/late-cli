@@ -1077,4 +1077,166 @@ assert_arg "LATE_PODMAN_CONFIG_SOURCE=$TEST_ROOT/dbg space/.late/podman-config.j
 assert_arg "type=bind,src=$TEST_ROOT/dbg space,target=/workspace" "$TEST_ROOT/args-dbg-space"
 assert_arg "type=bind,src=$TEST_ROOT/dbg space/.late/podman-config.json,target=/late-podman/config.json,ro=true" "$TEST_ROOT/args-dbg-space"
 
+# Test 17: The 2.2.0 deltas re-landed on the fork's launcher: --nvidia, the
+# per-run folder trust (LATE_TRUST_EPHEMERAL + --trust-folder, dropped for a
+# safe-mode request), and VTE_VERSION forwarding.
+
+# container_trust_argv CAPTURE OUT: pull the inner container script out of a
+# captured 'podman run', swap /usr/local/bin/late for a stub that prints the
+# argv it receives, and run the trust/exec tail with the late args the launcher
+# handed to the container. OUT holds the argument list Late would start with,
+# one per line, so assert_arg/refute_arg work on it.
+container_trust_argv() {
+    local capture=$1 out=$2
+    local driver="$TEST_ROOT/trust-driver.sh"
+    python3 - "$capture" "$driver" "$TEST_ROOT/bin/late-stub" <<'PY'
+import shlex, sys
+
+capture, driver, stub = sys.argv[1], sys.argv[2], sys.argv[3]
+args = open(capture, 'rb').read().split(b'\0')
+index = args.index(b'-c')
+script = args[index + 1].decode()
+# '-c' SCRIPT late-podman git_setup post_create post_create_hash per_run <LATE_ARGS...>
+late_args = [a.decode() for a in args[index + 7:] if a]
+start = script.index('trust_arg=')
+tail = script[start:].replace('/usr/local/bin/late', stub)
+if '/usr/local/bin/late' in tail:
+    sys.exit('expected the container tail to exec the late path')
+with open(driver, 'w') as handle:
+    handle.write('set -- ' + ' '.join(shlex.quote(a) for a in late_args) + '\n')
+    handle.write(tail)
+    handle.write('\n')
+PY
+    bash "$driver" > "$out"
+    rm -f "$driver"
+}
+
+printf '#!/usr/bin/env bash\nfor a in "$@"; do echo "$a"; done\n' > "$TEST_ROOT/bin/late-stub"
+chmod +x "$TEST_ROOT/bin/late-stub"
+
+# 17a: A plain run requests ephemeral folder trust (the container trusts the
+# mounted workspace for this run only, without persisting it), exposes no GPU,
+# and still never passes the promise flag.
+(
+    cd "$TEST_ROOT/env-project"
+    env -u VTE_VERSION \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-trust-default" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman -- --prompt 'hello'
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-trust-default" > "$TEST_ROOT/args-trust-default"
+assert_arg 'LATE_TRUST_EPHEMERAL=1' "$TEST_ROOT/args-trust-default"
+refute_arg '--device' "$TEST_ROOT/args-trust-default"
+refute_arg 'nvidia.com/gpu=all' "$TEST_ROOT/args-trust-default"
+if grep -F -- 'VTE_VERSION' "$TEST_ROOT/args-trust-default" >/dev/null; then
+    echo "VTE_VERSION forwarded although unset on the host" >&2
+    exit 1
+fi
+if grep -F -- '--i-promise-i-have-backups-and-will-not-file-issues' "$TEST_ROOT/args-trust-default" >/dev/null; then
+    echo "the trust plumbing must not bring the promise flag back" >&2
+    exit 1
+fi
+
+container_trust_argv "$TEST_ROOT/capture-trust-default" "$TEST_ROOT/trust-default"
+assert_arg '--trust-folder' "$TEST_ROOT/trust-default"
+assert_arg '--prompt' "$TEST_ROOT/trust-default"
+assert_arg 'hello' "$TEST_ROOT/trust-default"
+
+# 17b: A safe-mode request wins: the folder stays untrusted in the container.
+(
+    cd "$TEST_ROOT/env-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-trust-safe" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman -- --safe-mode
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-trust-safe" > "$TEST_ROOT/args-trust-safe"
+assert_arg '--safe-mode' "$TEST_ROOT/args-trust-safe"
+container_trust_argv "$TEST_ROOT/capture-trust-safe" "$TEST_ROOT/trust-safe"
+refute_arg '--trust-folder' "$TEST_ROOT/trust-safe"
+assert_arg '--safe-mode' "$TEST_ROOT/trust-safe"
+
+(
+    cd "$TEST_ROOT/env-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-trust-short" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman -- -safe-mode=plan
+)
+container_trust_argv "$TEST_ROOT/capture-trust-short" "$TEST_ROOT/trust-short"
+refute_arg '--trust-folder' "$TEST_ROOT/trust-short"
+assert_arg '-safe-mode=plan' "$TEST_ROOT/trust-short"
+
+# 17c: --nvidia adds the CDI device the NVIDIA Container Toolkit provides, and
+# the fork's --nvidia= form behaves like the flag (false leaves it out, anything
+# else is refused rather than silently enabling a GPU).
+(
+    cd "$TEST_ROOT/env-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-nvidia" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --nvidia -- --prompt 'hello'
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-nvidia" > "$TEST_ROOT/args-nvidia"
+assert_arg '--device' "$TEST_ROOT/args-nvidia"
+assert_arg 'nvidia.com/gpu=all' "$TEST_ROOT/args-nvidia"
+assert_arg 'hello' "$TEST_ROOT/args-nvidia"
+
+(
+    cd "$TEST_ROOT/env-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-nvidia-false" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman --nvidia=false
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-nvidia-false" > "$TEST_ROOT/args-nvidia-false"
+refute_arg 'nvidia.com/gpu=all' "$TEST_ROOT/args-nvidia-false"
+
+if (cd "$TEST_ROOT/env-project" && PATH="$TEST_ROOT/bin:$PATH" TEST_ROOT="$TEST_ROOT" \
+    XDG_CONFIG_HOME="$TEST_ROOT/config" PODMAN_CAPTURE="$TEST_ROOT/capture" \
+    PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+    late-podman --nvidia=maybe 2> "$TEST_ROOT/nvidia-err"); then
+    echo "expected --nvidia=maybe to fail" >&2
+    exit 1
+fi
+grep -F -- '--nvidia takes no argument' "$TEST_ROOT/nvidia-err" >/dev/null
+
+# 17d: --nvidia is documented in the usage output.
+PATH="$TEST_ROOT/bin:$PATH" PODMAN_CAPTURE="$TEST_ROOT/capture-help" \
+    "$TEST_ROOT/bin/late-podman" --help > "$TEST_ROOT/help"
+grep -F -- '[--nvidia]' "$TEST_ROOT/help" >/dev/null || {
+    echo "expected [--nvidia] in the usage line" >&2
+    exit 1
+}
+grep -Fx -- '  --nvidia         Expose NVIDIA GPUs (requires the NVIDIA Container Toolkit with CDI)' "$TEST_ROOT/help" >/dev/null || {
+    echo "expected the --nvidia option to be documented" >&2
+    exit 1
+}
+
+# 17e: VTE_VERSION is forwarded when the host terminal exports it, so the
+# container's VTE extensions match the terminal Late is talking to.
+(
+    cd "$TEST_ROOT/env-project"
+    VTE_VERSION='0.78.0' \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-vte" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-vte" > "$TEST_ROOT/args-vte"
+assert_arg 'VTE_VERSION=0.78.0' "$TEST_ROOT/args-vte"
+
 echo 'late-podman tests passed'

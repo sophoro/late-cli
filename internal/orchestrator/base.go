@@ -14,7 +14,20 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
+
+// defaultBootstrapGateTimeout bounds how long run() may wait on
+// bootstrapGate before proceeding degraded, so a stuck bootstrap can't
+// wedge the first request or the TUI.
+const defaultBootstrapGateTimeout = 30 * time.Second
+
+// queuedToolDeferralResult is written in place of a tool result when the user
+// sent a message while that tool call was pending. executor.go always records a
+// result for every tool_call, so the call must still produce one; skipping the
+// runner and returning this string keeps history structurally valid (no
+// orphaned tool_calls) and tells the model their message takes priority.
+const queuedToolDeferralResult = "Not executed: a new message from the user arrived while this tool call was pending, and it takes priority. Address their message first, then decide whether this tool call is still needed."
 
 // BaseOrchestrator implements common.Orchestrator and manages an agent's run loop.
 type BaseOrchestrator struct {
@@ -51,6 +64,25 @@ type BaseOrchestrator struct {
 	// nil (the default) is the plain no-hook behavior.
 	retrievalHookFn func(context.Context)
 
+	// bootstrapGate blocks run() until startup work (MCP connect, backend
+	// discovery) completes, so the root orchestrator's first request
+	// advertises tools registered during bootstrap. nil (the default) means
+	// no gate — subagent orchestrators never get it installed.
+	bootstrapGate <-chan struct{}
+
+	// bootstrapGateTimeout bounds the gate wait in run(): a gate that
+	// does not close within it lets the run proceed degraded (with a
+	// diagnostic) instead of wedging the first request or the TUI.
+	bootstrapGateTimeout time.Duration
+
+	// bootstrapGateWaitNotify, when installed, is called by run() around
+	// the gate wait — true when the wait starts, false when it ends
+	// (gate closed, stop requested, or timeout — all three outcomes) — so
+	// the caller can show and then clear a "waiting for bootstrap"
+	// indication. nil (the default) = no notification; subagent
+	// orchestrators never get one installed.
+	bootstrapGateWaitNotify func(isWaiting bool)
+
 	// diagnosticsFn receives mid-session diagnostic lines when installed —
 	// main wires it to the live TUI so they surface as a warning toast
 	// instead of a raw fmt.Fprintf(os.Stderr, ...) that would paint text
@@ -72,14 +104,15 @@ func NewBaseOrchestrator(id string, sess *session.Session, middlewares []common.
 		childSeq = sess.SubagentSeq()
 	}
 	return &BaseOrchestrator{
-		id:          id,
-		sess:        sess,
-		middlewares: middlewares,
-		eventCh:     make(chan common.Event, 100),
-		ctx:         context.Background(),
-		stopCh:      make(chan struct{}, 1),
-		maxTurns:    maxTurns,
-		childSeq:    childSeq,
+		id:                   id,
+		sess:                 sess,
+		middlewares:          middlewares,
+		eventCh:              make(chan common.Event, 100),
+		ctx:                  context.Background(),
+		stopCh:               make(chan struct{}, 1),
+		maxTurns:             maxTurns,
+		childSeq:             childSeq,
+		bootstrapGateTimeout: defaultBootstrapGateTimeout,
 	}
 }
 
@@ -87,6 +120,32 @@ func (o *BaseOrchestrator) SetMiddlewares(middlewares []common.ToolMiddleware) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.middlewares = middlewares
+}
+
+// toolMiddlewares returns the middleware chain handed to executor.RunLoop, with
+// the queue gate prepended so it is the outermost wrapper: it preempts plugin
+// hooks and the TUI approval dialog too, so the user is never asked to approve a
+// tool call that is about to be skipped.
+//
+// The gate is evaluated per call at execution time, not at decision time,
+// because by then the model's tool_calls are already committed to history
+// (executor.go:651-653) and cannot be un-decided. executor.go:118-122 wraps in
+// reverse order, so middlewares[0] is outermost.
+func (o *BaseOrchestrator) toolMiddlewares() []common.ToolMiddleware {
+	gate := func(next common.ToolRunner) common.ToolRunner {
+		return func(ctx context.Context, tc client.ToolCall) (string, error) {
+			if o.hasQueuedMessages() {
+				return queuedToolDeferralResult, nil
+			}
+			return next(ctx, tc)
+		}
+	}
+
+	base := o.Middlewares()
+	out := make([]common.ToolMiddleware, 0, len(base)+1)
+	out = append(out, gate)
+	out = append(out, base...)
+	return out
 }
 
 // SetDiagnostics installs fn as this orchestrator's diagnostics sink: reportf
@@ -114,6 +173,37 @@ func (o *BaseOrchestrator) reportf(format string, args ...any) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, format, args...)
+}
+
+// SetBootstrapGate installs the channel run() waits on before its first
+// request, so no orchestrator request goes out before bootstrap (MCP tool
+// registration) finishes. The gate is one-shot: the first wait consumes
+// it — run() clears the field after the wait resolves, whatever the
+// outcome — so at most one request is bounded by bootstrapGateTimeout and
+// later runs pass through immediately. The channel is closed exactly
+// once; after close the wait is a no-op. A stop requested during the wait
+// aborts the run before any request goes out, and a gate that does not
+// close within bootstrapGateTimeout lets the run proceed (degraded) with a
+// diagnostic. Must be called before the first Submit.
+func (o *BaseOrchestrator) SetBootstrapGate(ready <-chan struct{}) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.bootstrapGate = ready
+}
+
+// SetBootstrapGateWaitNotifier installs the callback run() invokes around
+// its gate wait, so a caller (the TUI status line in cmd/late/main.go)
+// can show and clear a "waiting for bootstrap" indication. isWaiting=true
+// marks the moment run() has started waiting on the gate; isWaiting=false
+// marks that the wait has ended — gate closed, stop requested, or
+// timeout — and the caller should clear any waiting indication it showed.
+// Must be called before the first Submit (same contract as
+// SetBootstrapGate); the zero value (no notifier) is a no-op, so
+// subagent orchestrators never get one.
+func (o *BaseOrchestrator) SetBootstrapGateWaitNotifier(notify func(isWaiting bool)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.bootstrapGateWaitNotify = notify
 }
 
 func (o *BaseOrchestrator) SetContext(ctx context.Context) {
@@ -203,6 +293,15 @@ func (o *BaseOrchestrator) DrainQueuedMessages() []string {
 	}
 	o.pendingMsgs = nil
 	return msgs
+}
+
+// hasQueuedMessages reports whether the user sent a message while this agent
+// was already running. The tool middleware chain uses it to decide whether a
+// pending tool call should be skipped in favour of the user's message.
+func (o *BaseOrchestrator) hasQueuedMessages() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return len(o.pendingMsgs) > 0
 }
 
 func (o *BaseOrchestrator) ID() string { return o.id }
@@ -432,7 +531,7 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 			default:
 			}
 		},
-		o.middlewares,
+		o.toolMiddlewares(),
 	)
 
 	if err != nil {
@@ -454,6 +553,75 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 }
 
 func (o *BaseOrchestrator) run() {
+	// The gate wait lives in this worker goroutine, never on the Submit
+	// caller's thread: an interactive submit during bootstrap must not
+	// block the TUI. run() waits on the gate before its first request, so
+	// no request goes out before bootstrap finishes. The gate is
+	// one-shot: this first wait consumes it (the field is cleared below,
+	// for every outcome), so later runs — and the --prompt path, whose
+	// gate is already closed — pass through immediately.
+	o.mu.RLock()
+	gate := o.bootstrapGate
+	gateTimeout := o.bootstrapGateTimeout
+	notify := o.bootstrapGateWaitNotify
+	o.mu.RUnlock()
+	if gate != nil {
+		// A message is now waiting on the gate: let the caller show it.
+		if notify != nil {
+			notify(true)
+		}
+		stopSignaled := false
+		timedOut := false
+		select {
+		case <-gate:
+		case <-o.stopCh:
+			stopSignaled = true
+		case <-time.After(gateTimeout):
+			timedOut = true
+		}
+		// One-shot gate: whichever outcome won, the wait is consumed now —
+		// later runs must pass through instead of re-paying the timeout.
+		o.mu.Lock()
+		o.bootstrapGate = nil
+		o.mu.Unlock()
+		// The wait has ended (gate closed, stop, or timeout): clear any
+		// waiting indication the caller showed, before the stop/timeout
+		// branches so the clear lands ahead of the timeout diagnostic.
+		if notify != nil {
+			notify(false)
+		}
+		if !stopSignaled && o.IsStopRequested() {
+			// A stop landed in the same instant the gate closed (or the
+			// timeout fired): consume the token here and abort.
+			stopSignaled = true
+		}
+		if stopSignaled {
+			// Stop pressed while waiting on the gate: abort before any LLM
+			// request goes out. We consumed the one-shot stopCh token, so
+			// emit the same signals the end-of-run IsStopRequested() check
+			// would emit (the "idle" that resolves the TUI out of its
+			// stopping state, plus the StopRequestedEvent that marks the
+			// stop as honored).
+			o.eventCh <- common.StatusEvent{ID: o.id, Status: "idle"}
+			o.eventCh <- common.StopRequestedEvent{ID: o.id}
+			// Queued messages are deliberately PRESERVED here (fork
+			// invariant, same contract as the terminal defers below): a
+			// message the user parked while the run waited on the gate has
+			// already been reported as queued, and DrainQueuedMessages still
+			// hands it back to the TUI input. Aborting the run must not drop
+			// it — only Cancel() discards the queue.
+			o.mu.Lock()
+			o.isRunning = false
+			o.mu.Unlock()
+			return
+		}
+		if timedOut {
+			// Bootstrap did not finish in time: proceed degraded so the
+			// first request and the TUI are not wedged.
+			o.reportf("bootstrap did not finish within %s; proceeding without waiting for it\n", gateTimeout)
+		}
+	}
+
 	o.mu.Lock()
 	o.resetContextIfCancelled()
 	ctx, cancel := context.WithCancel(o.ctx)
@@ -570,7 +738,7 @@ func (o *BaseOrchestrator) run() {
 				default:
 				}
 			},
-			o.middlewares,
+			o.toolMiddlewares(),
 		)
 
 		// Reset accumulator after finished or ready for next turn

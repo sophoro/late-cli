@@ -3,13 +3,13 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"late/internal/assets"
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/executor"
 	"late/internal/orchestrator"
 	"late/internal/projectmem"
 	"late/internal/session"
+	"late/internal/subagent"
 	"late/internal/tool"
 	"late/internal/tui"
 	"os"
@@ -144,10 +144,13 @@ type SubagentOptions struct {
 	Recall tool.RecallBackend
 }
 
-// NewSubagentOrchestrator creates a new BaseOrchestrator for a subagent with no
-// retrieval options: exactly the spawn as it has always behaved, including a
-// child that inherits expand/recall only if the parent's registry happens to
-// have them.
+// NewSubagentOrchestrator creates a new BaseOrchestrator for a built-in subagent
+// with no retrieval options: exactly the spawn as it has always behaved,
+// including a child that inherits expand/recall only if the parent's registry
+// happens to have them.
+//
+// toolRegistry is the shared subagent tool registry the child inherits
+// non-builtin tools (MCP, external, plugin, skill scripts) from.
 func NewSubagentOrchestrator(
 	c *client.Client,
 	goal string,
@@ -161,8 +164,9 @@ func NewSubagentOrchestrator(
 	saveSubagentHistory bool,
 	parent common.Orchestrator,
 	messenger tui.Messenger,
+	toolRegistry *common.ToolRegistry,
 ) (common.Orchestrator, error) {
-	return newSubagentOrchestrator(SubagentOptions{}, c, goal, ctxFiles, agentType, enabledTools,
+	return newSubagentOrchestrator(SubagentOptions{}, nil, toolRegistry, c, goal, ctxFiles, agentType, enabledTools,
 		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger)
 }
 
@@ -174,7 +178,9 @@ func NewSubagentOrchestrator(
 // through a call site that already has thirteen.
 //
 // A zero opts is NewSubagentOrchestrator, byte for byte: the options add tools,
-// and only when they carry the handle for the tool in question.
+// and only when they carry the handle for the tool in question. A caller that
+// has discovery results as well as options wants
+// NewSubagentOrchestratorWithRegistryAndOptions.
 func NewSubagentOrchestratorWith(
 	opts SubagentOptions,
 	c *client.Client,
@@ -189,16 +195,46 @@ func NewSubagentOrchestratorWith(
 	saveSubagentHistory bool,
 	parent common.Orchestrator,
 	messenger tui.Messenger,
+	toolRegistry *common.ToolRegistry,
 ) (common.Orchestrator, error) {
-	return newSubagentOrchestrator(opts, c, goal, ctxFiles, agentType, enabledTools,
+	return newSubagentOrchestrator(opts, nil, toolRegistry, c, goal, ctxFiles, agentType, enabledTools,
 		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger)
 }
 
-// newSubagentOrchestrator is the single body behind both exported constructors.
-// There is deliberately no third variant of the spawn: the two entry points may
-// differ ONLY by the tools retrieval registration, and keeping one body is what
-// makes that a fact of the code rather than a claim in a comment.
-func newSubagentOrchestrator(
+// NewSubagentOrchestratorWithRegistry creates a new BaseOrchestrator for a subagent
+// resolved from registry (defaulting to built-in specs when registry is nil).
+// Non-builtin tools are inherited from toolRegistry, filtered by the spec.
+//
+// It is the zero-SubagentOptions form of
+// NewSubagentOrchestratorWithRegistryAndOptions: a child spawned through this
+// entry point gets no retrieval handles of its own, exactly as before the
+// options existed.
+func NewSubagentOrchestratorWithRegistry(
+	c *client.Client,
+	goal string,
+	ctxFiles []string,
+	agentType string,
+	enabledTools map[string]bool,
+	injectCWD bool,
+	gemmaThinking bool,
+	maxTurns int,
+	parentSessionID string,
+	saveSubagentHistory bool,
+	parent common.Orchestrator,
+	messenger tui.Messenger,
+	registry *subagent.Registry,
+	toolRegistry *common.ToolRegistry,
+) (common.Orchestrator, error) {
+	return NewSubagentOrchestratorWithRegistryAndOptions(SubagentOptions{}, c, goal, ctxFiles, agentType, enabledTools,
+		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger, registry, toolRegistry)
+}
+
+// NewSubagentOrchestratorWithRegistryAndOptions is the only spawn entry point
+// that takes BOTH the resolved registry and the optional retrieval handles, so a
+// caller that knows about project/user subagents never has to give up
+// SubagentOptions — and a caller that sets the options never has to fall back to
+// the built-in registry.
+func NewSubagentOrchestratorWithRegistryAndOptions(
 	opts SubagentOptions,
 	c *client.Client,
 	goal string,
@@ -212,19 +248,46 @@ func newSubagentOrchestrator(
 	saveSubagentHistory bool,
 	parent common.Orchestrator,
 	messenger tui.Messenger,
+	registry *subagent.Registry,
+	toolRegistry *common.ToolRegistry,
 ) (common.Orchestrator, error) {
-	// 1. Determine System Prompt
-	configs := assets.GetSubagents()
-	var config *assets.SubagentConfig
-	for _, c := range configs {
-		if c.Name == agentType {
-			temp := c
-			config = &temp
-			break
+	return newSubagentOrchestrator(opts, registry, toolRegistry, c, goal, ctxFiles, agentType, enabledTools,
+		injectCWD, gemmaThinking, maxTurns, parentSessionID, saveSubagentHistory, parent, messenger)
+}
+
+// newSubagentOrchestrator is the single body behind every exported constructor.
+// There is deliberately no second implementation of the spawn: the entry points
+// may differ ONLY by the registry the spec is resolved from and by the tools
+// retrieval registration, and keeping one body is what makes that a fact of the
+// code rather than a claim in a comment.
+func newSubagentOrchestrator(
+	opts SubagentOptions,
+	registry *subagent.Registry,
+	toolRegistry *common.ToolRegistry,
+	c *client.Client,
+	goal string,
+	ctxFiles []string,
+	agentType string,
+	enabledTools map[string]bool,
+	injectCWD bool,
+	gemmaThinking bool,
+	maxTurns int,
+	parentSessionID string,
+	saveSubagentHistory bool,
+	parent common.Orchestrator,
+	messenger tui.Messenger,
+) (common.Orchestrator, error) {
+	// 1. Resolve Subagent Spec
+	if registry == nil {
+		builtIns, err := subagent.BuiltInSpecs()
+		if err != nil {
+			return nil, fmt.Errorf("failed to load built-in subagents: %w", err)
 		}
+		registry = subagent.NewRegistry(builtIns, nil)
 	}
 
-	if config == nil {
+	spec, ok := registry.Get(agentType)
+	if !ok {
 		return nil, fmt.Errorf("unknown agent type: %s", agentType)
 	}
 	if saveSubagentHistory && parentSessionID != "" {
@@ -233,11 +296,7 @@ func newSubagentOrchestrator(
 		}
 	}
 
-	content, err := assets.PromptsFS.ReadFile(config.PromptFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load embedded subagent prompt: %w", err)
-	}
-	systemPrompt := string(content)
+	systemPrompt := spec.SystemPrompt
 
 	if injectCWD {
 		cwd, err := os.Getwd()
@@ -275,37 +334,67 @@ func newSubagentOrchestrator(
 	}
 	sess := session.NewSubagentSession(c, subagentHistoryPath, []client.ChatMessage{}, systemPrompt)
 
-	// Inherit all tools from parent (including MCP tools)
-	if parent != nil && parent.Registry() != nil {
-		for _, t := range parent.Registry().All() {
-			// Skip subagent spawning and planning tools to prevent recursion/confusion
-			name := t.Name()
-			if name == "spawn_subagent" || name == "spawn_subagents" || name == "batch_spawn_subagents" || name == "write_implementation_plan" ||
-				name == "create_todos" || name == "list_todos" || name == "finish_todo" {
-				continue
-			}
-			sess.Registry.Register(t)
+	// Register strictly capability-scoped built-in tools (global cap AND spec allowlist)
+	builtinNames := []string{"read_file", "write_file", "target_edit", "bash", "search_content", "find_files"}
+	subagentBuiltins := make(map[string]bool, len(builtinNames))
+	builtinSet := make(map[string]bool, len(builtinNames))
+	for _, name := range builtinNames {
+		builtinSet[name] = true
+		globallyEnabled := enabledTools[name]
+		if (name == "search_content" || name == "find_files") && enabledTools["search_tool"] {
+			globallyEnabled = true
+		}
+		if globallyEnabled && spec.AllowsTool(name, "builtin") {
+			subagentBuiltins[name] = true
 		}
 	}
 
-	// Register explicitly allowed tools for the subagent
-	subagentTools := make(map[string]bool)
-	for _, t := range config.AllowedTools {
-		if enabledTools[t] { // only enable if it's also enabled globally
-			subagentTools[t] = true
-		}
-	}
-
-	// Todo tools are orchestrator-only: never register them for subagents,
-	// even if a subagent config lists them in allowed_tools.
-	for _, name := range []string{"create_todos", "list_todos", "finish_todo"} {
-		delete(subagentTools, name)
-	}
-	role := config.Name
+	role := spec.Name
 	if role == "" {
 		role = agentType
 	}
-	executor.RegisterTools(sess.Registry, subagentTools, formatRoleName(role))
+	executor.RegisterBuiltinTools(sess.Registry, subagentBuiltins, formatRoleName(role))
+
+	// Register skills only when permitted by the subagent spec and not globally disabled
+	allowActivate := spec.AllowsTool("activate_skill", "skill")
+	if v, set := enabledTools["activate_skill"]; set && !v {
+		allowActivate = false
+	}
+	allowReadRef := spec.AllowsTool("skill_read_reference", "skill")
+	if v, set := enabledTools["skill_read_reference"]; set && !v {
+		allowReadRef = false
+	}
+	if allowActivate || allowReadRef {
+		executor.RegisterSkillTools(sess.Registry)
+		if !allowActivate {
+			sess.Registry.Unregister("activate_skill")
+		}
+		if !allowReadRef {
+			sess.Registry.Unregister("skill_read_reference")
+		}
+	}
+
+	// Inherit non-builtin tools (MCP, external, plugin, skill scripts) from the
+	// shared subagent tool registry — not the parent's, which lacks them in
+	// planner mode — only when permitted by spec.
+	if toolRegistry != nil {
+		for _, t := range toolRegistry.All() {
+			name := t.Name()
+			if subagent.IsHardBlockedTool(name) {
+				continue
+			}
+			if builtinSet[name] || name == "activate_skill" || name == "skill_read_reference" {
+				continue
+			}
+			origin := ""
+			if o, ok := t.(common.ToolOrigin); ok {
+				origin = o.ToolSource()
+			}
+			if spec.AllowsTool(name, origin) {
+				sess.Registry.Register(t)
+			}
+		}
+	}
 
 	// Retrieval for what THIS child's compaction may relocate. Registered after
 	// the allow-list so nothing downstream can shadow it, and skipped whenever

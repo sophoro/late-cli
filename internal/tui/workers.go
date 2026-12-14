@@ -35,6 +35,11 @@ func (m *Model) workerTokensChip() string {
 // withWorkerTokens appends the worker counter to the status bar's right-hand
 // section, but only when the whole bar still fits: on a narrow terminal the
 // counter is the first thing to go, never the context bar or the status text.
+//
+// The fit test uses the renderer's own width method (cellwidth.go), not
+// lipgloss's grapheme count: a chip this test believed short can still push the
+// status row past the terminal width, and a row that wraps moves every line
+// below it — including the footer rows updateLayout reserved.
 func (m *Model) withWorkerTokens(right string, leftWidth, usableWidth int) string {
 	chip := m.workerTokensChip()
 	if chip == "" {
@@ -45,7 +50,7 @@ func (m *Model) withWorkerTokens(right string, leftWidth, usableWidth int) strin
 		joined = right + "  " + chip
 	}
 	const minGap = 2
-	if leftWidth+lipgloss.Width(joined)+minGap > usableWidth {
+	if leftWidth+m.cellWidth().of(joined)+minGap > usableWidth {
 		return right
 	}
 	return joined

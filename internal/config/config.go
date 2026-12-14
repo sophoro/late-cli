@@ -275,6 +275,13 @@ type Config struct {
 	// Enable via config file or the --save-subagent-histories CLI flag.
 	SaveSubagentHistories bool `json:"save_subagent_histories,omitempty"`
 
+	// AutoSwitchViewOnSpawn makes the TUI focus the view of a newly
+	// spawned subagent, so the user does not have to press TAB to switch
+	// manually. Default false: the spawn toast keeps its "tab to view"
+	// hint. Enable via config file or the --auto-switch-view-on-spawn CLI
+	// flag (an explicitly passed flag wins over the config entry).
+	AutoSwitchViewOnSpawn bool `json:"auto_switch_view_on_spawn,omitempty"`
+
 	// MaxAsyncSubagents caps how many subagents run at the same time.
 	// 0/unset = DefaultMaxAsyncSubagents. The LATE_MAX_ASYNC_SUBAGENTS env
 	// var overrides it and the --max-async-subagents CLI flag wins over both.
@@ -535,6 +542,13 @@ type Config struct {
 	// config.json.
 	ShowTimestamps bool `json:"show-timestamps,omitempty"`
 
+	// VTECompat controls the screen workaround for VTE terminals (GNOME
+	// Terminal, Ptyxis, Tilix, Terminator), which otherwise paint their own
+	// profile background into cells after a style reset. One of
+	// VTECompatAuto (unset; on only when $VTE_VERSION is set), VTECompatOn
+	// or VTECompatOff. Resolved by ResolveVTECompat.
+	VTECompat string `json:"vte-compat,omitempty"`
+
 	// Degraded is set by LoadConfig when config.json exists but could not
 	// be used: the returned config is a fallback default, not the user's
 	// real settings. That covers an unreadable file, an unparsable one, AND
@@ -610,17 +624,17 @@ func defaultConfig() Config {
 	return Config{
 		MaxAsyncSubagents: DefaultMaxAsyncSubagents,
 		EnabledTools: map[string]bool{
-			"read_file":             true,
-			"write_file":            true,
-			"target_edit":           true,
-			"spawn_subagent":        true,
-			"spawn_subagents":       true,
-			"bash":                  true,
-			"search_content":        true,
-			"find_files":            true,
-			"create_todos":          true,
-			"list_todos":            true,
-			"finish_todo":           true,
+			"read_file":       true,
+			"write_file":      true,
+			"target_edit":     true,
+			"spawn_subagent":  true,
+			"spawn_subagents": true,
+			"bash":            true,
+			"search_content":  true,
+			"find_files":      true,
+			"create_todos":    true,
+			"list_todos":      true,
+			"finish_todo":     true,
 		},
 		EnabledExternalTools: map[string]common.ExternalTool{},
 	}
@@ -818,6 +832,56 @@ func ResolveSaveSubagentHistories(cfg *Config, cliExplicit bool, cliValue bool, 
 		return cfg.SaveSubagentHistories
 	}
 	return false
+}
+
+// ResolveAutoSwitchViewOnSpawn determines whether the TUI automatically
+// focuses a newly spawned subagent's view. Precedence: explicitly passed
+// CLI flag > config file > false (the default). There is intentionally no
+// environment-variable override.
+func ResolveAutoSwitchViewOnSpawn(cfg *Config, cliExplicit bool, cliValue bool) bool {
+	if cliExplicit {
+		return cliValue
+	}
+	return cfg != nil && cfg.AutoSwitchViewOnSpawn
+}
+
+// VTECompat values.
+const (
+	VTECompatAuto = "auto"
+	VTECompatOn   = "on"
+	VTECompatOff  = "off"
+)
+
+// ResolveVTECompat reports whether the VTE screen workaround is enabled.
+// Precedence: CLI flag (non-empty) > LATE_VTE_COMPAT env > config vte-compat
+// > auto. Auto enables it only when VTE_VERSION is set, which every VTE-based
+// terminal exports. An invalid value is reported as an error and resolution
+// falls back to auto, so a typo never stops Late from starting.
+func ResolveVTECompat(cfg *Config, cliValue string, lookup EnvLookup) (bool, error) {
+	mode, source := VTECompatAuto, ""
+	switch {
+	case cliValue != "":
+		mode, source = cliValue, "--vte-compat"
+	default:
+		if v, ok := nonEmptyEnv(lookup, "LATE_VTE_COMPAT"); ok {
+			mode, source = v, "LATE_VTE_COMPAT"
+		} else if cfg != nil && cfg.VTECompat != "" {
+			mode, source = cfg.VTECompat, "config vte-compat"
+		}
+	}
+
+	var err error
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case VTECompatOn:
+		return true, nil
+	case VTECompatOff:
+		return false, nil
+	case VTECompatAuto:
+	default:
+		err = fmt.Errorf("invalid %s value %q (want auto, on or off); using auto", source, mode)
+	}
+	_, vte := nonEmptyEnv(lookup, "VTE_VERSION")
+	return vte, err
 }
 
 // ResolvePermissionMode returns the effective permission mode.
@@ -1443,6 +1507,15 @@ func (cfg *Config) GetModelForAgent(agentType string) (ModelSetting, bool) {
 	}
 	modelRef, exists := cfg.AgentModels[agentType]
 	if !exists {
+		return ModelSetting{}, false
+	}
+	return cfg.GetModelByRef(modelRef)
+}
+
+// GetModelByRef resolves a model reference (ModelSetting.ID or fallback
+// ModelSetting.Model) against cfg.Models.
+func (cfg *Config) GetModelByRef(modelRef string) (ModelSetting, bool) {
+	if cfg == nil || cfg.Models == nil || modelRef == "" {
 		return ModelSetting{}, false
 	}
 	// Prefer stable IDs so providers exposing the same model name remain

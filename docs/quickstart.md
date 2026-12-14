@@ -142,27 +142,33 @@ Late keeps the orchestrator and active subagents visible inside the same termina
 
 The essentials:
 
-| Key / Command       | Action                                               |
-| ------------------- | ---------------------------------------------------- |
-| `Tab`               | Switch between the orchestrator and active subagents |
-| `Ctrl+O`            | Attach a file                                        |
-| `Ctrl+R` / click    | Expand or collapse tool output (all / one call)      |
-| `Esc` / `Ctrl+G`    | Stop the currently running agent                     |
-| `/model`            | Change orchestrator or worker models                 |
-| `/rewind`           | Rewind to an earlier point in the conversation       |
-| `/themes`           | Change the TUI theme                                 |
-| `/compose`          | Draft a longer instruction in your `$EDITOR`         |
-| `/status`           | Explain every segment of the footer, and how they relate |
-| `Ctrl+C`            | Quit — press twice within ~2 seconds                 |
-| `Ctrl+D`            | Quit — press twice; with a draft, deletes forward    |
+| Key / Command          | Action                                                      |
+| ---------------------- | ----------------------------------------------------------- |
+| `Tab`                  | Switch between the orchestrator and active subagents        |
+| `Ctrl+O`               | Attach a file                                               |
+| `Ctrl+R` / click       | Expand or collapse tool output (all / one call)             |
+| double-click a message | Open its actions: copy, copy code block, rewind             |
+| `Esc` / `Ctrl+G`       | Stop the currently running agent                            |
+| `/model`               | Change orchestrator or worker models                        |
+| `/rewind`              | Rewind to an earlier point in the conversation              |
+| `/rewind-compose`      | Rewind to an earlier prompt and edit it in your `$EDITOR`   |
+| `/themes`              | Change the TUI theme                                        |
+| `/compose`             | Draft a longer instruction in your `$EDITOR`                |
+| `/status`              | Explain every segment of the footer, and how they relate    |
+| `Ctrl+C`               | Quit — press twice within ~2 seconds                        |
+| `Ctrl+D`               | Quit — press twice; with a draft, deletes forward           |
 
 The first press only arms the exit and shows `Press Ctrl+C again to exit`; on `Ctrl+C` it also stops an in-flight compaction, which leaves the conversation unchanged. `Ctrl+C` arms in every view, even with a draft in the box — only `Ctrl+D` stands down for a draft.
+
+Sending a message while an agent is still working does not interrupt it. Late queues your message, and any tool call still pending is skipped rather than executed: the model receives a result saying that a new message arrived and takes priority, so it addresses yours first and then decides whether that tool call is still needed. This defers every pending tool call, not just subagent spawns. Your message is delivered at the next turn boundary, once the current response has finished, so the model's thinking always completes normally. To stop the agent outright instead, press `Esc` / `Ctrl+G`: that cancels the run and puts the queued text back in the input so you can resend it immediately.
 
 Type `/` at any time to open the command picker (`Tab` fills in the highlighted command so you can add arguments, `Enter` runs it), and `@` anywhere in your prompt to pick a project file by name (fuzzy, `Tab`/`Enter` to insert; files ignored by `.gitignore`/`.llmignore` are not offered).
 
 When Late creates subagents, each appears in its own tab while it works and disappears after completing its task.
 
 Every finished tool call shows its outcome on the same row: `✓ +3 -1` for an edit, `✗ exit 1 · FAIL` for a failing command, `⊘ denied` for a call you refused. Click a row (or press `Ctrl+R` for all of them) to see the detail behind it: the diff of an edit, the output of a command, or a subagent's full report. Subagent tabs close when the subagent finishes, but its report stays reachable this way in the orchestrator's transcript.
+
+Double-click any message to open its actions over a dimmed screen. **Copy** puts the full message on the clipboard as Markdown. **Copy code block** appears when you clicked inside a code block and copies just that block. **Rewind to here** (on your own prompts) removes that prompt and everything after it, and puts the prompt back in the input so you can edit and resend it, just like `/rewind`. Hover or use `↑`/`↓` to choose, click or `Enter` to run, `Esc` or a click outside to close.
 
 ---
 
@@ -330,6 +336,14 @@ The frozen prefix is append-only across runs AND restarts: every completed run a
 
 ---
 
+## Terminal Display
+
+**Windows:** If text looks garbled, overlaps, or leaves bits of old lines behind, update Windows Terminal. Versions older than 1.22 use an outdated console layer (ConPTY) that draws Late's screen incorrectly; updating to 1.22 or newer fixes it ([#162](https://github.com/mlhher/late-cli/issues/162)).
+
+**VTE terminals (Ptyxis, GNOME Terminal, etc.):** These terminals can paint parts of Late's screen in their own background color instead of Late's. Late detects them and corrects this automatically. If detection fails, for example over SSH, start Late with `--vte-compat on`.
+
+---
+
 ## Tool Approval
 
 Potentially destructive commands and file changes require approval unless you have already granted permission for that scope.
@@ -393,7 +407,7 @@ late-podman --config ~/.config/late/podman-config.json
 
 > **Note:** `late-podman` requires Linux with Podman installed. Includes additional SELinux support. Works out of the box with Silverblue and Universal Blue images.
 
-> **Note:** Devcontainer configurations may declare additional mounts. Late respects those when constructing the sandbox.
+> **Note:** Devcontainer configurations may declare additional mounts. Late respects those when constructing the container.
 
 ---
 
@@ -561,10 +575,12 @@ For non-coding use (specifically with a custom system prompt), you may also want
 | `--enable-images` | Treat models as supporting images (for non llama.cpp servers) |
 | `--save-subagent-histories` | Persist subagent conversation histories to disk |
 | `--max-async-subagents <n>` | Max subagents running at the same time (default: 1). Env: `LATE_MAX_ASYNC_SUBAGENTS` |
+| `--auto-switch-view-on-spawn` | Focus a newly spawned subagent's view automatically instead of pressing TAB (default: off; persist via `auto_switch_view_on_spawn` in `config.json`) |
+| `--limit-orchestrator-as-planner` | Limit the root orchestrator to planner-only tools (plan, todo, skills, `spawn_subagent`); subagents keep the full toolset (default: off) |
 | `--max-stream-retries <n>` | Max retries per LLM stream call with jittered exponential backoff (default: 10); `0` disables stream retrying. Env: `LATE_MAX_STREAM_RETRIES` |
 | `--loop-threshold <n>` | Warn, then stop, after this many identical tool-call turns in a row (default: 5); `0` disables. Env: `LATE_LOOP_THRESHOLD` |
 | `--ask-for-user-approval` | Require user approval for dangerous commands (default; overrides `config.json` `permission-mode`) |
-| `--i-promise-i-have-backups-and-will-not-file-issues` | Run every tool without user confirmation (overrides `config.json` `permission-mode`) |
+| `--i-promise-i-have-backups-and-will-not-file-issues`, `--yolo` | Run every tool without user confirmation (overrides `config.json` `permission-mode`) |
 
-The two permission flags above are mutually exclusive: pass at most one of `--ask-for-user-approval` or `--i-promise-i-have-backups-and-will-not-file-issues`.
+The two permission flags above are mutually exclusive: pass at most one of `--ask-for-user-approval` or `--i-promise-i-have-backups-and-will-not-file-issues` (alias `--yolo`).
 

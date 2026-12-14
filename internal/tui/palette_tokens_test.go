@@ -74,7 +74,7 @@ func TestTodoPaneUsesThePalette(t *testing.T) {
 }
 
 func TestFinishedTodosUseTheSuccessColour(t *testing.T) {
-	rows := todoContentLines([]common.TodoItem{{Text: "done thing", Done: true}, {Text: "open thing"}}, 40)
+	rows := todoContentLines([]common.TodoItem{{Text: "done thing", Done: true}, {Text: "open thing"}}, 40, cellWidth{grapheme: true})
 	done, open := strayScanColors(rows[0]), strayScanColors(rows[1])
 	if !done[[3]string{"78", "204", "163"}] {
 		t.Errorf("a finished todo should use the success colour, got %v", done)

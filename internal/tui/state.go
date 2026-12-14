@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/compaction"
@@ -83,9 +84,15 @@ const (
 	// a keystroke that leaked out of here could submit a prompt or answer a
 	// pending tool approval while the user was reading.
 	//
-	// Appended last for the same reason as the three above: this iota's values
+	// Appended after the three above for the same reason: this iota's values
 	// are positional and existing ones must not move.
 	ViewStatus
+	// ViewSubagents is upstream's read-only /subagents catalog. It is appended
+	// after the fork's four reports for the reason every block above states:
+	// this iota's values are positional, so a new surface joins at the end and
+	// never moves a value an existing switch statement or test already relies
+	// on.
+	ViewSubagents
 )
 
 // Fixed layout heights
@@ -128,7 +135,9 @@ var AvailableCommands = []CommandDef{
 	{Name: "/new", Description: "Start fresh conversation"},
 	{Name: "/quit", Description: "Exit the application"},
 	{Name: "/rewind", Description: "Rewind conversation history"},
+	{Name: "/rewind-compose", Description: "Rewind to a prompt and edit it in $EDITOR"},
 	{Name: "/status", Description: "Explain the status bar and compaction row"},
+	{Name: "/subagents", Description: "Inspect loaded subagents"},
 	{Name: "/themes", Description: "List and switch themes"},
 	{Name: "/timestamps", Description: "Toggle message timestamps"},
 	{Name: "/todos", Description: "Toggle live todo progress pane"},
@@ -143,6 +152,23 @@ type ThemeEntry struct {
 	PluginName string         // plugin that owns the theme
 	ThemeName  string         // bare theme name (matches the JSON "name" field)
 	Glamour    map[string]any // glamour style overrides, merged into base LateTheme
+}
+
+// SubagentEntry is a TUI-side view of a loaded subagent definition used by
+// /subagents, /model, and info-bar model resolution without coupling tui to subagent.
+type SubagentEntry struct {
+	Name            string
+	Description     string
+	Source          string
+	SourcePath      string
+	Async           bool
+	MaxTurns        int
+	Model           string
+	Tools           []string
+	ToolsSpecified  bool
+	DisallowedTools []string
+	SystemPrompt    string
+	BuiltIn         bool
 }
 
 // RenderBlock represents the line bounds of a rendered block in the viewport.
@@ -349,8 +375,20 @@ type Model struct {
 	Root    common.Orchestrator
 	Focused common.Orchestrator
 
+	// PluginToolRegistries receives the MCP/inline tool diff carried by
+	// PluginChangeMsg: the subagent tool registry always, plus the root
+	// session registry unless the orchestrator is planner-limited.
+	PluginToolRegistries []*common.ToolRegistry
+
 	// Per-Orchestrator states
 	AgentStates map[string]*AppState
+
+	// AutoSwitchViewOnSpawn focuses a newly spawned subagent's view on
+	// ChildAddedEvent, so the user does not press TAB to switch manually.
+	// The reverse direction is always on regardless of this flag: when the
+	// focused agent closes, focus returns to its parent (or the root).
+	// Set once from cmd/late/main.go after NewModel.
+	AutoSwitchViewOnSpawn bool
 
 	// Messenger for async tasks
 	Messenger Messenger
@@ -453,10 +491,23 @@ type Model struct {
 	// prefixed with its [HH:MM:SS] render of the recorded receive time.
 	ShowTimestamps bool
 
-	// Double-click copy & Toast tracking
-	LastClickX      int
-	LastClickY      int
-	LastClickTime   int64
+	// VTECompat applies sanitizeVTE to every frame: the workaround for VTE
+	// terminals painting their profile background after style resets.
+	// Resolved from --vte-compat / LATE_VTE_COMPAT / config vte-compat in
+	// cmd/late; NewModel defaults it on.
+	VTECompat bool
+
+	// graphemeWidth mirrors the renderer's width method: true once the
+	// terminal confirmed Unicode mode 2027 (bubbletea then measures by
+	// grapheme cluster, like lipgloss), false while it measures by wcwidth,
+	// its default. See cellwidth.go.
+	graphemeWidth bool
+
+	// Message popup (double-click a transcript message) & Toast tracking
+	MessageMenu     *messageMenu
+	lastClickX      int
+	lastClickY      int
+	lastClickAt     int64 // unix ms of the last left click, 0 after a double click
 	ToastMessage    string
 	ToastExpireTime int64
 	ToastWarning    bool
@@ -467,11 +518,24 @@ type Model struct {
 	BootstrapStatus string
 
 	// Model and config info (set from main.go after creation)
-	ModelName    string // Active model name
-	SubagentInfo string // Subagent model/config description, empty if same as main
-	CWD          string // Current working directory, shown in status bar
-	ShowCWD      bool   // Whether to show current working directory in status bar
-	GitBranch    string // Current git branch name, if in a git repo
+	ModelName            string // Active model name
+	SubagentInfo         string // Subagent model/config description, empty if same as main
+	DefaultSubagentModel string // Resolved default subagent model (from late_subagent_model / main fallback)
+	CWD                  string // Current working directory, shown in status bar
+	ShowCWD              bool   // Whether to show current working directory in status bar
+	GitBranch            string // Current git branch name, if in a git repo
+
+	// Subagent inspector & catalog
+	SubagentEntries []SubagentEntry
+	SubagentIndex   int
+	SubagentDetail  bool
+
+	// SafeMode is true when this run ignores every project-local `.late`
+	// source: no project plugins, no project skills, no project MCP
+	// servers, and no project-local approval allowlists. The status bar
+	// advertises this for the whole session so the user always knows that
+	// code from the current folder is not being executed.
+	SafeMode bool
 
 	// settingsWarnedKeys records which save destinations have already had the
 	// unknown-top-level-key loss warning appended to their save report this
@@ -646,8 +710,15 @@ type Model struct {
 	CommitDetail  string // Full commit detail when viewing a single commit
 
 	// Rewind view
-	RewindEntries       []RewindEntry
-	RewindIndex         int
+	RewindEntries []RewindEntry
+	RewindIndex   int
+	// RewindCompose is true when ViewRewind was opened via /rewind-compose, so
+	// Enter hands the selected prompt to $EDITOR instead of only rewinding.
+	RewindCompose bool
+	// RewindHistoryGen/RewindHasHistoryGen record the focused orchestrator's
+	// history generation when the rewind list was built, so a list built from a
+	// stale history is detected and rebuilt instead of rewinding to an index
+	// that no longer names the message on screen.
 	RewindHistoryGen    uint64
 	RewindHasHistoryGen bool
 
@@ -779,6 +850,117 @@ func (m *Model) SetThemes(themes []ThemeEntry) {
 	copy(m.ThemeEntries, themes)
 	// Reset cursor; pickers start at the top.
 	m.ThemeIndex = 0
+}
+
+// SetSubagents replaces the active subagent catalog surfaced by /subagents and /model.
+func (m *Model) SetSubagents(entries []SubagentEntry) {
+	if len(entries) == 0 {
+		m.SubagentEntries = nil
+		m.SubagentIndex = 0
+		m.SubagentDetail = false
+		return
+	}
+	copied := make([]SubagentEntry, len(entries))
+	for i, e := range entries {
+		if e.Tools != nil {
+			t := make([]string, len(e.Tools))
+			copy(t, e.Tools)
+			e.Tools = t
+		}
+		if e.DisallowedTools != nil {
+			d := make([]string, len(e.DisallowedTools))
+			copy(d, e.DisallowedTools)
+			e.DisallowedTools = d
+		}
+		copied[i] = e
+	}
+	m.SubagentEntries = copied
+	m.SubagentIndex = 0
+	m.SubagentDetail = false
+}
+
+func (m *Model) subagentNames() []string {
+	if len(m.SubagentEntries) == 0 {
+		return []string{"coder", "researcher"}
+	}
+	names := make([]string, len(m.SubagentEntries))
+	for i, e := range m.SubagentEntries {
+		names[i] = e.Name
+	}
+	return names
+}
+
+func (m *Model) findSubagentEntry(name string) (SubagentEntry, bool) {
+	for _, e := range m.SubagentEntries {
+		if e.Name == name {
+			return e, true
+		}
+	}
+	return SubagentEntry{}, false
+}
+
+func (m *Model) effectiveSubagentModel(name string) (modelName string, sourceNote string) {
+	if m.AppConfig != nil {
+		if setting, ok := m.AppConfig.GetModelForAgent(name); ok {
+			return setting.Model, "agent_models"
+		}
+	}
+	if entry, ok := m.findSubagentEntry(name); ok && entry.Model != "" {
+		if m.AppConfig != nil {
+			if setting, ok := m.AppConfig.GetModelByRef(entry.Model); ok {
+				return setting.Model, "frontmatter"
+			}
+		}
+		return entry.Model, "frontmatter"
+	}
+	if m.DefaultSubagentModel != "" {
+		return m.DefaultSubagentModel, "default"
+	}
+	if m.AppConfig != nil {
+		resolved := config.ResolveSubagentSettings(m.AppConfig, config.ResolveOpenAISettings(m.AppConfig))
+		if resolved.Model != "" {
+			return resolved.Model, "default"
+		}
+	}
+	return "default", "default"
+}
+
+// FormatSubagentInfo produces the concise SubagentInfo display string from
+// configured per-agent models, frontmatter models, or the default subagent model.
+func (m *Model) FormatSubagentInfo() string {
+	var routed []string
+	for _, name := range m.subagentNames() {
+		if m.AppConfig != nil {
+			if setting, ok := m.AppConfig.GetModelForAgent(name); ok {
+				routed = append(routed, fmt.Sprintf("%s:%s", name, setting.Model))
+				continue
+			}
+		}
+		if entry, ok := m.findSubagentEntry(name); ok && entry.Model != "" {
+			modelLabel := entry.Model
+			if m.AppConfig != nil {
+				if setting, ok := m.AppConfig.GetModelByRef(entry.Model); ok {
+					modelLabel = setting.Model
+				}
+			}
+			routed = append(routed, fmt.Sprintf("%s:%s", name, modelLabel))
+		}
+	}
+	if len(routed) > 0 {
+		const maxListed = 3
+		if len(routed) <= maxListed {
+			return strings.Join(routed, ", ")
+		}
+		return fmt.Sprintf("%s (+%d more)", strings.Join(routed[:maxListed], ", "), len(routed)-maxListed)
+	}
+	if m.DefaultSubagentModel != "" {
+		return m.DefaultSubagentModel
+	}
+	if m.AppConfig != nil {
+		resolved := config.ResolveSubagentSettings(m.AppConfig, config.ResolveOpenAISettings(m.AppConfig))
+		return resolved.Model
+	}
+	return ""
 }
 
 // FindTheme resolves a theme by ID ("plugin:theme") or bare name

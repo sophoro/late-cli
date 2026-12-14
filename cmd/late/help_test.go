@@ -13,13 +13,23 @@ import (
 // newHelpTestFlagSet mirrors main()'s root flag registrations (names and
 // kinds only) on an isolated FlagSet so rendering can be tested without
 // running main().
+//
+// It must register EXACTLY the flags flagGroups lists — one entry each, no more
+// and no fewer — which is what the "lists every registered flag once" tests
+// compare against: an extra flag here shows up as an unexpected "Other:"
+// section, and a missing one makes writeGroupedFlags silently skip that
+// flagGroups entry, so the group table would advertise a help block for a flag
+// that does not exist. TestFlagGroupsMatchTheFixtureFlagSet checks both
+// directions mechanically.
 func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 	t.Helper()
 	fs := flag.NewFlagSet("help-test", flag.ContinueOnError)
 	bools := []string{
 		"help", "version", "continue", "continue-project", "recover", "show-cwd", "inject-cwd", "gemma-thinking",
 		"suppress-thinking-words", "save-subagent-histories", "enable-sqz", "project-memory",
-		"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues",
+		"inject-subagents", "limit-orchestrator-as-planner", "auto-switch-view-on-spawn",
+		"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues", "yolo",
+		"safe-mode", "trust-folder",
 		"enable-images",
 		"use-tools", "enable-bash", "enable-subagents", "check-compaction",
 		"compaction-setup", "compaction-assess", "compaction-assess-json",
@@ -29,7 +39,7 @@ func newHelpTestFlagSet(t *testing.T) *flag.FlagSet {
 		def := name == "use-tools" || name == "enable-bash" || name == "enable-subagents"
 		fs.Bool(name, def, "usage of "+name)
 	}
-	strs := []string{"system-prompt", "system-prompt-file", "append-system-prompt", "theme", "prompt", "logit-bias", "subagent-logit-bias", "compaction-mode", "replay-shadow", "calibrate-samples"}
+	strs := []string{"system-prompt", "system-prompt-file", "append-system-prompt", "theme", "prompt", "logit-bias", "subagent-logit-bias", "vte-compat", "compaction-mode", "replay-shadow", "calibrate-samples"}
 	for _, name := range strs {
 		fs.String(name, "", "usage of "+name)
 	}
@@ -236,6 +246,39 @@ func commandSummaryColumn(output, cmd string) (int, bool) {
 	return 0, false
 }
 
+// TestFlagGroupsMatchTheFixtureFlagSet pins the equality the grouped help
+// depends on, in BOTH directions: every flagGroups entry must name a registered
+// flag (writeGroupedFlags silently `continue`s past a name the FlagSet does not
+// know, so a typo in the table would remove a flag from `-h` without any
+// symptom), and every registered flag must be named by exactly one group (an
+// unlisted one falls through to the "Other:" section).
+//
+// It also pins that no flag is listed twice: two groups claiming one name make
+// its placement ambiguous, and the group count stops describing the surface.
+func TestFlagGroupsMatchTheFixtureFlagSet(t *testing.T) {
+	fs := newHelpTestFlagSet(t)
+	registered := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) { registered[f.Name] = true })
+
+	listed := make(map[string]bool)
+	for _, g := range flagGroups {
+		for _, name := range g.flags {
+			if listed[name] {
+				t.Errorf("flag -%s is listed by more than one group entry, so its group placement is ambiguous", name)
+			}
+			listed[name] = true
+			if !registered[name] {
+				t.Errorf("flagGroups lists -%s but the mirror FlagSet does not register it: writeGroupedFlags skips unknown names, so it would silently vanish from -h", name)
+			}
+		}
+	}
+	for name := range registered {
+		if !listed[name] {
+			t.Errorf("the mirror FlagSet registers -%s but flagGroups does not list it, so it renders under \"Other:\" instead of its group", name)
+		}
+	}
+}
+
 func TestWriteGroupedFlagsCoversAllGroupedFlagsOnce(t *testing.T) {
 	var buf bytes.Buffer
 	writeGroupedFlags(&buf, newHelpTestFlagSet(t))
@@ -388,6 +431,7 @@ func TestWriteHelpSections(t *testing.T) {
 	for _, want := range []string{
 		"Usage:", "Commands:", "Flags:",
 		"session list [-v]", "session load <id>", "session delete <id>",
+		"subagent list | ls", "subagent show <name>", "subagent init [--project] <name>", "subagent validate",
 		"plugin list | ls", "plugin install | i", "plugin remove | rm | uninstall",
 		"plugin update [<name>]", "worktree create <path> [branch]", "worktree active",
 		"  late recover", "  late project",
@@ -607,6 +651,81 @@ func TestWriteHelp_ListsRecoverAndProjectCommands(t *testing.T) {
 	}
 }
 
+// TestWriteHelp_ListsSubagentCommands guards the four Commands rows the
+// dynamic-subagent surface (upstream v2.2.0) added. Upstream rendered them as
+// hand-padded `Fprintln` literals with the summaries at a column nobody had
+// counted; here they are `commandRows` entries, so the assertions are the ones
+// every other row of this block already gets: the row exists exactly once, sits
+// between the session and plugin families, is spaced with spaces rather than
+// tabs, and starts its summary at the SAME column as the block's anchor row.
+// That column is read back with commandSummaryColumn rather than written down,
+// so no literal gap survives in this file: a renderer that drifted the column
+// would move the anchor and the row together and still be caught by
+// TestWriteHelp_AllRowsShareOneColumn, which checks every commandRows entry
+// against helptext's geometry.
+func TestWriteHelp_ListsSubagentCommands(t *testing.T) {
+	var buf bytes.Buffer
+	writeHelp(&buf, newHelpTestFlagSet(t))
+	out := buf.String()
+
+	start := strings.Index(out, "Commands:")
+	end := strings.Index(out, "Retrieving elided output:")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate the Commands block in:\n%s", out)
+	}
+	block := out[start:end]
+
+	column, ok := commandSummaryColumn(block, "config where [--json]")
+	if !ok {
+		t.Fatalf("Commands block lost its `config where` anchor:\n%s", block)
+	}
+	sessionEnd := strings.Index(block, "  session delete <id>")
+	pluginStart := strings.Index(block, "  plugin list | ls")
+	if sessionEnd < 0 || pluginStart <= sessionEnd {
+		t.Fatalf("Commands block lost the boundary between the session and plugin families:\n%s", block)
+	}
+
+	for _, row := range []struct{ name, summary string }{
+		{"subagent list | ls", "List active subagents"},
+		{"subagent show <name>", "Inspect a subagent's config and prompt"},
+		{"subagent init [--project] <name>", "Create a starter subagent template"},
+		{"subagent validate", "Validate discovered subagent files"},
+	} {
+		idx := strings.Index(block, "  "+row.name)
+		if idx < 0 {
+			t.Fatalf("Commands block missing row %q:\n%s", row.name, block)
+		}
+		if n := strings.Count(block, "  "+row.name); n != 1 {
+			t.Errorf("row %q appears %d times in the Commands block, want exactly 1:\n%s", row.name, n, block)
+		}
+		if idx <= sessionEnd || idx >= pluginStart {
+			t.Errorf("row %q must sit between `session delete` (%d) and `plugin list` (%d), found at %d:\n%s",
+				row.name, sessionEnd, pluginStart, idx, block)
+		}
+		line := strings.Split(block[idx:], "\n")[0]
+		if strings.Contains(line, "\t") {
+			t.Errorf("row %q must be spaced with spaces, not tabs:\n%s", row.name, block)
+		}
+		got, ok := commandSummaryColumn(block, row.name)
+		if !ok {
+			t.Fatalf("row %q has no description column:\n%s", row.name, block)
+		}
+		if got != column {
+			t.Errorf("row %q starts its description at column %d, want %d like every other row:\n%s", row.name, got, column, block)
+		}
+		// The summary must be the row's own text AT that column — reading it back
+		// from the rendered line is what says the text came from commandRows and
+		// not from a literal printed next to the table.
+		if len(line) <= column {
+			t.Errorf("row %q renders no summary at all: %q", row.name, line)
+			continue
+		}
+		if summary := strings.TrimLeft(line[column:], " "); summary != row.summary {
+			t.Errorf("row %q summary is %q, want %q", row.name, summary, row.summary)
+		}
+	}
+}
+
 // TestWriteHelp_RendersFlagsInDeclaredGroupOrder pins that the flag block follows
 // flagGroups instead of the alphabetical order flag.PrintDefaults used to impose:
 // inside every group, the byte offsets of the rendered rows must strictly ascend
@@ -773,8 +892,8 @@ func TestWriteHelp_NotesNeverTakeTheShapeOfAFlagRow(t *testing.T) {
 			}
 		}
 	}
-	if grouped != 43 {
-		t.Errorf("flagGroups holds %d grouped flags, want the full 43-flag surface", grouped)
+	if grouped != 50 {
+		t.Errorf("flagGroups holds %d grouped flags, want the full 50-flag surface", grouped)
 	}
 
 	for _, name := range []string{"continue", "recover"} {

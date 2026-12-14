@@ -23,7 +23,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"late/internal/client"
 	"late/internal/common"
@@ -206,11 +205,18 @@ func sortExpandEntries(entries []ExpandEntry) []ExpandEntry {
 // truncating long ones. Kept separate from truncateWithEllipsis because that
 // one is a Model method for prose lines; the table needs a width that is exact
 // to the column, and the alignment arithmetic below depends on it.
-func fitExpandCell(s string, w int) string {
+//
+// cw is the renderer's width method (cellwidth.go), and it has to be the SAME
+// one the caller measured the column budget with: the columns are padded from
+// widths[], so measuring with lipgloss's grapheme count here while the budget
+// was struck in wcwidth cells (or the other way round) leaves a row the terminal
+// wraps — and a wrapped /expand row shifts the whole report, the footer and the
+// compaction row down.
+func fitExpandCell(s string, w int, cw cellWidth) string {
 	if w <= 0 {
 		return ""
 	}
-	n := ansi.StringWidth(s)
+	n := cw.of(s)
 	switch {
 	case n == w:
 		return s
@@ -219,7 +225,7 @@ func fitExpandCell(s string, w int) string {
 	case w < 2:
 		return strings.Repeat(" ", w)
 	default:
-		return ansi.Truncate(s, w, "…")
+		return clipToWidth(s, w, "…", cw)
 	}
 }
 
@@ -233,7 +239,7 @@ func fitExpandCell(s string, w int) string {
 // content rather than being fixed so the table does not hard-wrap at narrow
 // terminals, and every row is padded to the same visible width because a ragged
 // right edge makes the › marker look like it is on a different row than it is.
-func renderExpandTable(entries []ExpandEntry, width, selected int) string {
+func renderExpandTable(entries []ExpandEntry, width, selected int, cw cellWidth) string {
 	if len(entries) == 0 {
 		return ""
 	}
@@ -266,7 +272,7 @@ func renderExpandTable(entries []ExpandEntry, width, selected int) string {
 	widths := make([]int, 7)
 	for _, row := range rows {
 		for i, cell := range row {
-			if n := ansi.StringWidth(cell); n > widths[i] {
+			if n := cw.of(cell); n > widths[i] {
 				widths[i] = n
 			}
 		}
@@ -297,10 +303,10 @@ func renderExpandTable(entries []ExpandEntry, width, selected int) string {
 		var b strings.Builder
 		b.WriteString(marker)
 		for j := 0; j < 6; j++ {
-			b.WriteString(fitExpandCell(row[j], widths[j]))
+			b.WriteString(fitExpandCell(row[j], widths[j], cw))
 			b.WriteString(strings.Repeat(" ", expandGap))
 		}
-		b.WriteString(fitExpandCell(row[6], widths[6]))
+		b.WriteString(fitExpandCell(row[6], widths[6], cw))
 		lines = append(lines, b.String())
 	}
 	return strings.Join(lines, "\n")
@@ -572,7 +578,7 @@ func (m *Model) renderExpandView() {
 		"",
 	}
 
-	if table := renderExpandTable(m.ExpandEntries, m.Width, m.ExpandSelected); table != "" {
+	if table := renderExpandTable(m.ExpandEntries, m.Width, m.ExpandSelected, m.cellWidth()); table != "" {
 		for _, row := range strings.Split(table, "\n") {
 			lines = append(lines, rowStyle.Render(row))
 		}

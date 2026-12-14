@@ -16,6 +16,7 @@ import (
 	"late/internal/orchestrator"
 	"late/internal/projectmem"
 	"late/internal/session"
+	"late/internal/subagent"
 	"late/internal/tool"
 )
 
@@ -53,6 +54,7 @@ func TestNewSubagentOrchestratorWithGemmaThinking(t *testing.T) {
 		false, // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 
 	if err != nil {
@@ -87,6 +89,7 @@ func TestNewSubagentOrchestratorWithGemmaThinking(t *testing.T) {
 		false, // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 
 	if err != nil {
@@ -139,6 +142,7 @@ func TestNewSubagentOrchestratorGemmaThinkingWithCWD(t *testing.T) {
 		false, // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 
 	if err != nil {
@@ -202,6 +206,7 @@ func TestNewSubagentOrchestratorID(t *testing.T) {
 		false,
 		parent,
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("Failed to create subagent: %v", err)
@@ -251,6 +256,7 @@ func TestNewSubagentOrchestrator_ConcurrentSpawn(t *testing.T) {
 				false,             // saveSubagentHistory
 				parent,
 				nil, // messenger
+				nil, // subagentRegistry
 			)
 			if err != nil {
 				t.Errorf("Failed to create subagent orchestrator: %v", err)
@@ -338,6 +344,7 @@ func TestNewSubagentOrchestrator_PersistsWhenOptedIn(t *testing.T) {
 		true,              // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 	if err != nil {
 		t.Fatalf("Failed to create subagent orchestrator: %v", err)
@@ -413,6 +420,7 @@ func TestNewSubagentOrchestrator_RejectsUnsafeParentSessionID(t *testing.T) {
 		true,              // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 	if err == nil {
 		t.Fatalf("Expected error for unsafe parentSessionID, got nil")
@@ -456,6 +464,7 @@ func TestNewSubagentOrchestrator_InMemoryByDefault(t *testing.T) {
 		false,             // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // subagentRegistry
 	)
 	if err != nil {
 		t.Fatalf("Failed to create subagent orchestrator: %v", err)
@@ -497,6 +506,7 @@ func TestNewSubagentOrchestrator_SecondSpawnGetsNextID(t *testing.T) {
 			true,              // saveSubagentHistory
 			parent,
 			nil, // messenger
+			nil, // subagentRegistry
 		)
 		if err != nil {
 			t.Fatalf("Failed to create subagent orchestrator: %v", err)
@@ -526,7 +536,7 @@ func TestNewSubagentOrchestrator_ResumedParentUsesNextHistoryPath(t *testing.T) 
 	parentSession.SetSubagentMetadata(0, &saveHistories)
 	parent := orchestrator.NewBaseOrchestrator("parent", parentSession, nil, 10)
 
-	first, err := NewSubagentOrchestrator(c, "first goal", nil, "researcher", map[string]bool{}, false, false, 10, "session-test", true, parent, nil)
+	first, err := NewSubagentOrchestrator(c, "first goal", nil, "researcher", map[string]bool{}, false, false, 10, "session-test", true, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("first NewSubagentOrchestrator() error = %v", err)
 	}
@@ -548,7 +558,7 @@ func TestNewSubagentOrchestrator_ResumedParentUsesNextHistoryPath(t *testing.T) 
 	resumedSession.SetSubagentMetadata(meta.SubagentSeq, meta.SaveSubagentHistories)
 	resumedParent := orchestrator.NewBaseOrchestrator("parent", resumedSession, nil, 10)
 
-	second, err := NewSubagentOrchestrator(c, "second goal", nil, "coder", map[string]bool{}, false, false, 10, "session-test", true, resumedParent, nil)
+	second, err := NewSubagentOrchestrator(c, "second goal", nil, "coder", map[string]bool{}, false, false, 10, "session-test", true, resumedParent, nil, nil)
 	if err != nil {
 		t.Fatalf("resumed NewSubagentOrchestrator() error = %v", err)
 	}
@@ -602,6 +612,7 @@ func TestSubagentRegistryHasNoTodoTools(t *testing.T) {
 		false,
 		parent,
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("Failed to create subagent orchestrator: %v", err)
@@ -650,6 +661,7 @@ func TestSubagentRegistryDoesNotInheritSpawnTools(t *testing.T) {
 		"",
 		false,
 		parent,
+		nil,
 		nil,
 	)
 	if err != nil {
@@ -875,6 +887,7 @@ func TestNewSubagentOrchestrator_AppendsProjectMemory(t *testing.T) {
 		false,             // saveSubagentHistory
 		parent,
 		nil, // messenger
+		nil, // toolRegistry
 	)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
@@ -915,7 +928,7 @@ func TestNewSubagentOrchestrator_NoProjectMemoryByDefault(t *testing.T) {
 	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
 	parent := orchestrator.NewBaseOrchestrator("parent", mockSession, nil, 10)
 
-	child, err := NewSubagentOrchestrator(c, "the goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	child, err := NewSubagentOrchestrator(c, "the goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
 	}
@@ -1027,6 +1040,7 @@ func TestNewSubagentOrchestrator_ChildFocusRendersRelevanceTier(t *testing.T) {
 			false,             // saveSubagentHistory
 			parent,
 			nil, // messenger
+			nil, // toolRegistry
 		)
 		if err != nil {
 			t.Fatalf("NewSubagentOrchestrator() error = %v", err)
@@ -1277,6 +1291,7 @@ func TestNewSubagentOrchestratorWith_RegistersRetrievalTheParentLacks(t *testing
 		false,
 		parent,
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
@@ -1348,7 +1363,7 @@ func TestNewSubagentOrchestratorWith_PartialOptionsRegistersOnlyWhatIsWired(t *t
 	store := &stubExpandStore{name: "store-only", text: "original"}
 	child, err := NewSubagentOrchestratorWith(
 		SubagentOptions{Store: store}, // no Recall, no Notes
-		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
 	}
@@ -1365,7 +1380,7 @@ func TestNewSubagentOrchestratorWith_PartialOptionsRegistersOnlyWhatIsWired(t *t
 	// a nil-store expand would be an error-returning tool too.
 	other, err := NewSubagentOrchestratorWith(
 		SubagentOptions{Recall: &stubRecallBackend{name: "backend-only"}},
-		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
 	}
@@ -1388,14 +1403,14 @@ func TestNewSubagentOrchestrator_ZeroOptionsReproduceToday(t *testing.T) {
 
 	plain, err := NewSubagentOrchestrator(
 		c, "goal", nil, "coder", map[string]bool{"read_file": true},
-		false, false, 10, "", false, parent, nil)
+		false, false, 10, "", false, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
 	}
 	withZero, err := NewSubagentOrchestratorWith(
 		SubagentOptions{},
 		c, "goal", nil, "coder", map[string]bool{"read_file": true},
-		false, false, 10, "", false, parent, nil)
+		false, false, 10, "", false, parent, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestratorWith(zero) error = %v", err)
 	}
@@ -1427,6 +1442,15 @@ func TestNewSubagentOrchestrator_ZeroOptionsReproduceToday(t *testing.T) {
 // the child's own pair over an inherited one would SILENTLY REPLACE the parent's
 // wiring under the same name — no error, and no way for a later run to tell
 // which handles served the call. The inherited instance must win.
+//
+// The fixture spawns `inheritor`, a wildcard spec, rather than the built-in
+// `coder`: upstream made inheritance spec-filtered (the child inherits the
+// caller's toolRegistry only through Spec.AllowsTool, and coder's `tools:` list
+// names the six built-ins plus skills/mcp/plugin/external), so an `expand`
+// handed over by the parent is now filtered OUT before registerSubagentRetrieval
+// ever sees it. Asserting "the inherited instance wins" therefore needs a spec
+// that lets the inherited tool through — otherwise this test would pin nothing
+// but the fact that the options filled an empty registry slot.
 func TestNewSubagentOrchestratorWith_KeepsTheInheritedRetrievalTools(t *testing.T) {
 	tmp := t.TempDir()
 	setSessionDirForTest(t, tmp)
@@ -1444,9 +1468,28 @@ func TestNewSubagentOrchestratorWith_KeepsTheInheritedRetrievalTools(t *testing.
 	// inherited ones, these are what would answer.
 	childStore := &stubExpandStore{name: "child-store", text: "the handle the spawn brought"}
 
-	child, err := NewSubagentOrchestratorWith(
+	// The parent's registry is handed over as the spawn's toolRegistry: upstream
+	// replaced "copy every tool off the parent" with "inherit the non-builtin
+	// tools from the registry the caller passes" (the parent's own registry is
+	// the wrong source in planner mode), and inheritance is filtered by the
+	// spec — hence the wildcard `inheritor` spec below, without which the
+	// parent's `expand` would be dropped before the spawn could keep it.
+	builtIns, err := subagent.BuiltInSpecs()
+	if err != nil {
+		t.Fatalf("BuiltInSpecs() error = %v", err)
+	}
+	registry := subagent.NewRegistry(append(builtIns, subagent.Spec{
+		Name:           "inheritor",
+		Description:    "Inherits every non-hard-blocked tool",
+		Tools:          []string{"*"},
+		ToolsSpecified: true,
+		SystemPrompt:   "Inherit and report.",
+		Source:         subagent.SourceUser,
+	}), nil)
+
+	child, err := NewSubagentOrchestratorWithRegistryAndOptions(
 		SubagentOptions{Store: childStore, Recall: &stubRecallBackend{name: "child-backend"}},
-		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+		c, "goal", nil, "inheritor", map[string]bool{}, false, false, 10, "", false, parent, nil, registry, mockSession.Registry)
 	if err != nil {
 		t.Fatalf("NewSubagentOrchestratorWith() error = %v", err)
 	}
@@ -1480,10 +1523,10 @@ func TestNewSubagentOrchestratorWith_KeepsTheInheritedRetrievalTools(t *testing.
 	// so a second registration cannot show up as a duplicate entry — the way to
 	// see it is that the options must leave the tool SET untouched when the
 	// parent already supplied both names.
-	baseline, err := NewSubagentOrchestrator(
-		c, "goal", nil, "coder", map[string]bool{}, false, false, 10, "", false, parent, nil)
+	baseline, err := NewSubagentOrchestratorWithRegistry(
+		c, "goal", nil, "inheritor", map[string]bool{}, false, false, 10, "", false, parent, nil, registry, mockSession.Registry)
 	if err != nil {
-		t.Fatalf("NewSubagentOrchestrator() error = %v", err)
+		t.Fatalf("NewSubagentOrchestratorWithRegistry() error = %v", err)
 	}
 	want := registryNames(t, baseline.Registry())
 	withOpts := registryNames(t, childReg)
@@ -1503,4 +1546,142 @@ func containsName(names []string, name string) bool {
 		}
 	}
 	return false
+}
+
+type stubOriginTool struct {
+	name   string
+	origin string
+}
+
+func (s stubOriginTool) Name() string                                             { return s.name }
+func (s stubOriginTool) Description() string                                      { return s.name }
+func (s stubOriginTool) Parameters() json.RawMessage                              { return json.RawMessage(`{"type":"object"}`) }
+func (s stubOriginTool) Execute(context.Context, json.RawMessage) (string, error) { return "ok", nil }
+func (s stubOriginTool) RequiresConfirmation(json.RawMessage) bool                { return false }
+func (s stubOriginTool) CallString(json.RawMessage) string                        { return s.name }
+func (s stubOriginTool) ToolSource() string                                       { return s.origin }
+
+func TestNewSubagentOrchestratorWithRegistry_StrictToolScoping(t *testing.T) {
+	tmp := t.TempDir()
+	setSessionDirForTest(t, tmp)
+
+	c := client.NewClient(client.Config{BaseURL: "http://localhost:9931"})
+	mockSession := session.New(c, filepath.Join(tmp, "mock-session.json"), []client.ChatMessage{}, "mock system prompt", true)
+
+	// Register parent tools including bash (which reviewer must NOT inherit!), MCP, plugin, external.
+	mockSession.Registry.Register(&tool.ShellTool{Role: "Orchestrator"})
+	mockSession.Registry.Register(tool.NewReadFileTool())
+	mockSession.Registry.Register(tool.WriteImplementationPlanTool{})
+	mockSession.Registry.Register(stubOriginTool{name: "foo__query", origin: "mcp"})
+	mockSession.Registry.Register(stubOriginTool{name: "bar__ping", origin: "mcp"})
+	mockSession.Registry.Register(stubOriginTool{name: "demo__greet", origin: "plugin"})
+	mockSession.Registry.Register(stubOriginTool{name: "gofmt", origin: "external"})
+
+	parent := orchestrator.NewBaseOrchestrator(common.MainAgentID, mockSession, nil, 100)
+
+	builtIns, err := subagent.BuiltInSpecs()
+	if err != nil {
+		t.Fatalf("BuiltInSpecs() error = %v", err)
+	}
+	specs := append(builtIns,
+		subagent.Spec{
+			Name:           "reviewer",
+			Description:    "Reviews code",
+			Tools:          []string{"read_file", "mcp:foo__*"},
+			ToolsSpecified: true,
+			SystemPrompt:   "Review carefully in ${{CWD}}.",
+			Source:         subagent.SourceProject,
+		},
+		subagent.Spec{
+			Name:           "pure-thinker",
+			Description:    "No tools",
+			Tools:          []string{},
+			ToolsSpecified: true,
+			SystemPrompt:   "Reason only.",
+			Source:         subagent.SourceUser,
+		},
+		subagent.Spec{
+			Name:            "wildcard-no-bash",
+			Description:     "All except bash",
+			Tools:           []string{"*"},
+			ToolsSpecified:  true,
+			DisallowedTools: []string{"bash"},
+			SystemPrompt:    "No shell.",
+			Source:          subagent.SourceUser,
+		},
+	)
+	reg := subagent.NewRegistry(specs, nil)
+
+	enabledTools := map[string]bool{
+		"read_file":      true,
+		"write_file":     true,
+		"target_edit":    true,
+		"bash":           true,
+		"search_content": true,
+		"find_files":     true,
+	}
+
+	t.Run("custom reviewer gets exact prompt and strictly scoped tools", func(t *testing.T) {
+		child, err := NewSubagentOrchestratorWithRegistry(c, "audit diff", nil, "reviewer", enabledTools, true, false, 50, "", false, parent, nil, reg, mockSession.Registry)
+		if err != nil {
+			t.Fatalf("NewSubagentOrchestratorWithRegistry() error = %v", err)
+		}
+		if !strings.HasPrefix(child.ID(), "reviewer-subagent-") {
+			t.Errorf("unexpected child ID %q", child.ID())
+		}
+		if strings.Contains(child.SystemPrompt(), "${{CWD}}") {
+			t.Errorf("expected CWD placeholder to be replaced in %q", child.SystemPrompt())
+		}
+
+		childReg := child.Registry()
+		if childReg.Get("read_file") == nil {
+			t.Errorf("expected read_file")
+		}
+		if childReg.Get("foo__query") == nil {
+			t.Errorf("expected mcp foo__query")
+		}
+		for _, denied := range []string{"bash", "write_file", "bar__ping", "demo__greet", "gofmt", "write_implementation_plan"} {
+			if childReg.Get(denied) != nil {
+				t.Errorf("reviewer must NOT have tool %q", denied)
+			}
+		}
+	})
+
+	t.Run("explicit empty tools yields zero tools", func(t *testing.T) {
+		child, err := NewSubagentOrchestratorWithRegistry(c, "think", nil, "pure-thinker", enabledTools, false, false, 10, "", false, parent, nil, reg, mockSession.Registry)
+		if err != nil {
+			t.Fatalf("NewSubagentOrchestratorWithRegistry() error = %v", err)
+		}
+		if all := child.Registry().All(); len(all) != 0 {
+			t.Errorf("expected 0 tools for pure-thinker, got %d", len(all))
+		}
+	})
+
+	t.Run("disallowed_tools strips bash from wildcard", func(t *testing.T) {
+		child, err := NewSubagentOrchestratorWithRegistry(c, "edit", nil, "wildcard-no-bash", enabledTools, false, false, 10, "", false, parent, nil, reg, mockSession.Registry)
+		if err != nil {
+			t.Fatalf("NewSubagentOrchestratorWithRegistry() error = %v", err)
+		}
+		if child.Registry().Get("bash") != nil {
+			t.Errorf("expected bash to be stripped by disallowed_tools")
+		}
+		if child.Registry().Get("write_file") == nil || child.Registry().Get("foo__query") == nil || child.Registry().Get("gofmt") == nil {
+			t.Errorf("expected non-disallowed tools to be available")
+		}
+	})
+
+	t.Run("built-in coder inherits mcp, plugin, and external tools", func(t *testing.T) {
+		child, err := NewSubagentOrchestratorWithRegistry(c, "code", nil, "coder", enabledTools, false, false, 10, "", false, parent, nil, reg, mockSession.Registry)
+		if err != nil {
+			t.Fatalf("NewSubagentOrchestratorWithRegistry() error = %v", err)
+		}
+		for _, want := range []string{"read_file", "write_file", "target_edit", "bash", "foo__query", "bar__ping", "demo__greet", "gofmt"} {
+			if child.Registry().Get(want) == nil {
+				t.Errorf("coder missing expected tool %q", want)
+			}
+		}
+		if child.Registry().Get("write_implementation_plan") != nil {
+			t.Errorf("coder must not inherit write_implementation_plan")
+		}
+	})
 }

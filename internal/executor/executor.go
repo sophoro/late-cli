@@ -19,6 +19,7 @@ import (
 	"late/internal/session"
 	"late/internal/skill"
 	"late/internal/tool"
+	"late/internal/trust"
 )
 
 // --- Stream Accumulator ---
@@ -358,10 +359,14 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 
 // --- Tool Registration ---
 
-// RegisterTools registers the common tool set on a session's registry.
-// If isPlanning is true, it only registers read-only tools and the planning tool.
-// Otherwise, it registers the full set of coding tools.
+// RegisterTools registers the common tool set and available skills on a session's registry.
 func RegisterTools(reg *tool.Registry, enabledTools map[string]bool, role ...string) {
+	RegisterBuiltinTools(reg, enabledTools, role...)
+	RegisterSkillTools(reg)
+}
+
+// RegisterBuiltinTools registers the enabled built-in tools on reg.
+func RegisterBuiltinTools(reg *tool.Registry, enabledTools map[string]bool, role ...string) {
 	if enabledTools == nil {
 		enabledTools = make(map[string]bool)
 	}
@@ -410,13 +415,26 @@ func RegisterTools(reg *tool.Registry, enabledTools map[string]bool, role ...str
 			reg.Register(tool.FinishTodoTool{Todos: &todos, Mu: &mu})
 		}
 	}
+}
 
-	// Register Skills
+// RegisterSkillTools discovers and registers skill activation and reference tools on reg.
+func RegisterSkillTools(reg *tool.Registry) {
+	// The project-level `.late/skills` directory is only scanned when
+	// project-local loading is enabled (see trust.ProjectLocalDisabled):
+	// a project's skills contribute instructions straight into the model's
+	// context and register their `scripts/` as executable tools, so an
+	// untrusted folder must not have its skills discovered at all —
+	// "cloning a repo" and "executing it" have to stay different things.
+	// The user-level (global) skills directory is the user's own state and
+	// is always scanned; when the folder IS trusted the behaviour is
+	// unchanged, project skills included.
 	skillDirs := []string{}
 	if userSkillsDir, err := pathutil.LateSkillsDir(); err == nil {
 		skillDirs = append(skillDirs, userSkillsDir)
 	}
-	skillDirs = append(skillDirs, pathutil.LateProjectSkillsDir())
+	if !trust.ProjectLocalDisabled() {
+		skillDirs = append(skillDirs, pathutil.LateProjectSkillsDir())
+	}
 
 	skills, err := skill.DiscoverSkills(skillDirs)
 	if err == nil && len(skills) > 0 {

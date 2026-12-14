@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: late-podman [--image IMAGE] [--config FILE] [--exec COMMAND] [--rebuild] [-e VAR[=VAL]] [--] [LATE_ARGS...]
+Usage: late-podman [--image IMAGE] [--config FILE] [--exec COMMAND] [--rebuild] [--nvidia] [-e VAR[=VAL]] [--] [LATE_ARGS...]
 
 Run Late in a rootless Podman container with the current directory mounted at
 /workspace. The image must be Linux, glibc-based, and contain bash plus the
@@ -21,6 +21,7 @@ Options:
   --exec COMMAND   Run a Bash command before Late (may be specified repeatedly)
   -e, --env VAR    Set or forward environment variable (may be specified repeatedly)
   --rebuild        Force rebuild of devcontainer image and re-run setup commands
+  --nvidia         Expose NVIDIA GPUs (requires the NVIDIA Container Toolkit with CDI)
   --resync         Ignore cached sync state and copy everything again (remote only)
   --url URL        Podman service URI (CONTAINER_HOST), e.g. ssh://user@host/run/podman/podman.sock
   --connection N   Named Podman system connection (CONTAINER_CONNECTION)
@@ -97,6 +98,7 @@ podman() {
 image=""
 cli_config=""
 rebuild=false
+nvidia=false
 resync=false
 startup_command=""
 cli_env=()
@@ -167,6 +169,16 @@ while (($#)); do
             ;;
         --rebuild)
             rebuild=true
+            shift
+            ;;
+        --nvidia)
+            nvidia=true
+            shift
+            ;;
+        --nvidia=*)
+            nvidia=${1#*=}
+            [[ "$nvidia" == true || "$nvidia" == false ]] ||
+                die "--nvidia takes no argument (use --nvidia, --nvidia=true or --nvidia=false)"
             shift
             ;;
         --resync)
@@ -968,6 +980,7 @@ run_args+=(
     --volume "late-podman-cache-${clean_name}:/root/.cache"
     --entrypoint bash
     -e TERM="${TERM:-xterm-256color}"
+    -e LATE_TRUST_EPHEMERAL=1
 )
 
 if $volume_mode; then
@@ -981,6 +994,10 @@ if $shared_late_binary; then
     for sibling in "${late_siblings[@]}"; do
         run_args+=(--mount "type=bind,src=$sibling,target=/usr/local/bin/$(basename "$sibling"),ro=true")
     done
+fi
+
+if [[ "$nvidia" == true ]]; then
+    run_args+=(--device nvidia.com/gpu=all)
 fi
 
 for mount_spec in "${devcontainer_mounts[@]}"; do
@@ -1115,8 +1132,9 @@ fi
 # compaction-gateway trio (JEV_API=gateway + JEV_GATEWAY_URL + key, see the
 # quickstart's jev-gateway section — the run uses --network=host, so a
 # loopback shim on this machine is reachable; warn_localhost covers the
-# remote case), and terminal/locale.
-for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY COLORTERM LANG LC_ALL; do
+# remote case), and terminal/locale (VTE_VERSION tells a VTE terminal's
+# extensions to match the terminal Late thinks it is talking to).
+for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY COLORTERM LANG LC_ALL VTE_VERSION; do
     if [[ -v "$variable" ]]; then
         run_args+=(-e "$variable=${!variable}")
         warn_localhost "$variable" "${!variable}"
@@ -1228,7 +1246,14 @@ if [[ -n "$per_run_cmd" ]]; then
     eval "$per_run_cmd"
 fi
 
-exec /usr/local/bin/late "$@"'
+# The folder is trusted for this run only (LATE_TRUST_EPHEMERAL=1 keeps that
+# trust out of the config), and only when the user did not ask for a safe mode.
+trust_arg=--trust-folder
+for a in "$@"; do
+    case "$a" in -safe-mode* | --safe-mode*) trust_arg="" ;; esac
+done
+
+exec /usr/local/bin/late ${trust_arg:+"$trust_arg"} "$@"'
 
 container_cmd=(
     "$image" -c "$container_script" late-podman

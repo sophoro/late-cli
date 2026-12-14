@@ -62,11 +62,11 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"late/internal/assets"
 	"late/internal/client"
 	"late/internal/common"
 	appconfig "late/internal/config"
 	"late/internal/configenv"
+	"late/internal/subagent"
 )
 
 const (
@@ -1268,15 +1268,30 @@ func appendUniqueRole(roles []string, role string) []string {
 }
 
 // knownAgentRoles lists the roles late itself ships: the orchestrator plus every
-// subagent asset. It answers the "did you mean that?" of --for, nothing more —
-// agent_models is an open map (models_entry_keys.go:52-53 says its keys are
-// data, not schema), so an unknown role WARNS and is still written: plugins and
-// future subagents are exactly the reason a CLI verb must not hard-code the set.
+// built-in subagent spec. It answers the "did you mean that?" of --for, nothing
+// more — agent_models is an open map (models_entry_keys.go:52-53 says its keys
+// are data, not schema), so an unknown role WARNS and is still written: plugins
+// and future subagents are exactly the reason a CLI verb must not hard-code the
+// set.
+//
+// Built-in specs only, not subagent.DiscoverDefault: this command answers "is
+// this a role late ships" with no project, no config and no tool registry in
+// hand (the flags are parsed long before any endpoint or cwd is resolved), and
+// discovering the cwd's `.late/agents` would make the same argument accepted or
+// warned about depending on which directory the user happened to cd from — a
+// read-only listing verb must not change its verdict with the shell's location.
 func knownAgentRoles() []string {
 	roles := []string{configModelDefaultRole}
-	for _, sub := range assets.GetSubagents() {
-		if sub.Name != "" {
-			roles = appendUniqueRole(roles, sub.Name)
+	specs, err := subagent.BuiltInSpecs()
+	if err != nil {
+		// The orchestrator role is the only answer worth giving when the
+		// embedded specs cannot be read: the caller turns this list into a
+		// warning, and a short list must not fail a config write.
+		return roles
+	}
+	for _, spec := range subagent.NewRegistry(specs, nil).All() {
+		if spec.Name != "" {
+			roles = appendUniqueRole(roles, spec.Name)
 		}
 	}
 	return roles

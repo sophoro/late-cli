@@ -97,23 +97,31 @@ func NewModel(root common.Orchestrator, renderer *glamour.TermRenderer, cfg *con
 			Frames: spinner.Dot.Frames,
 			FPS:    40 * time.Millisecond,
 		})),
-		InputHistory:          make([]string, 0),
-		HistoryIndex:          -1,
-		CWD:                   cwd,
-		ShowCWD:               true,
-		GitBranch:             git.CurrentBranch(cwd),
-		cachedRendererWidth:   -1, // Force first creation
-		Pastes:                make(map[string]string),
-		reportCache:           make(map[string]string),
-		AppConfig:             cfg,
-		SelectedTheme:         "default",
-		activeThemeStyles:     LateTheme,
+		InputHistory:        make([]string, 0),
+		HistoryIndex:        -1,
+		CWD:                 cwd,
+		ShowCWD:             true,
+		GitBranch:           git.CurrentBranch(cwd),
+		cachedRendererWidth: -1, // Force first creation
+		Pastes:              make(map[string]string),
+		reportCache:         make(map[string]string),
+		AppConfig:           cfg,
+		SelectedTheme:       "default",
+		activeThemeStyles:   LateTheme,
+		// JEV defaults, resolved above: the config gate normalizes an invalid
+		// percent, so the model only ever stores a usable pair.
 		JevAutocompact:           autocompactEnabled,
 		JevAutocompactPercent:    autocompactPercent,
 		CompactionHandoffPercent: handoffPercent,
 		ShowInfoBar:              cfg.InfoBarEnabled(),
-		turn:                  &turnTimer{},
-		ShowTimestamps:        cfg != nil && cfg.ShowTimestamps,
+		turn:                     &turnTimer{},
+		ShowTimestamps:           cfg != nil && cfg.ShowTimestamps,
+		// VTECompat defaults on; cmd/late resolves --vte-compat /
+		// LATE_VTE_COMPAT / config vte-compat and overwrites it.
+		// AutoSwitchViewOnSpawn stays false here for the same reason: main.go
+		// sets it once from its own resolved config, so NewModel must not
+		// pre-empt that choice with a default of its own.
+		VTECompat: true,
 	}
 
 	fp := filepicker.New()

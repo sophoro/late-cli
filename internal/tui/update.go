@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"late/internal/assets"
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/config"
@@ -25,7 +24,7 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
-	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // StreamMsg is the TUI-wrapper for session stream events
@@ -40,6 +39,12 @@ type clearToastMsg struct{}
 const messageHookIndicatorDelay = 400 * time.Millisecond
 
 type composeFinishedMsg struct {
+	content string
+	err     error
+}
+
+type rewindComposeFinishedMsg struct {
+	index   int
 	content string
 	err     error
 }
@@ -310,11 +315,29 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case transcriptRenderedMsg:
 		m.applyTranscript(event)
 		return m.present(nil)
+	case tea.ModeReportMsg:
+		// bubbletea switches its renderer to grapheme widths when the
+		// terminal reports mode 2027 in any of these states (tea.go); follow
+		// it so layout and renderer keep measuring alike.
+		if event.Mode == ansi.ModeUnicodeCore {
+			m.graphemeWidth = event.Value == ansi.ModeReset || event.Value == ansi.ModeSet || event.Value == ansi.ModePermanentlySet
+			return m.present(nil)
+		}
 	case OrchestratorEventMsg:
 		if _, ok := event.Event.(common.ContentEvent); ok {
 			updated, cmd := m.updateChat(msg)
 			return updated.present(cmd)
 		}
+	}
+	if m.MessageMenu != nil {
+		handled, redraw, cmd := m.handleMessageMenu(msg)
+		if handled && !redraw {
+			return m, cmd
+		}
+		if handled {
+			return m.present(cmd)
+		}
+		m.screenDirty = true // the menu may have closed
 	}
 	if m.Mode == ViewChat && !m.EscConfirmPending && !m.ShowFilePicker {
 		switch event := msg.(type) {
@@ -656,6 +679,13 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		m.Input.CursorEnd()
 		return m, nil
 	}
+	if msg, ok := msg.(rewindComposeFinishedMsg); ok {
+		if msg.err != nil {
+			m.Err = msg.err
+			return m, nil
+		}
+		return m, m.rewindTo(msg.index, msg.content)
+	}
 	if msg, ok := msg.(PluginChangeMsg); ok {
 		m.SetPluginCommands(msg.Commands)
 		m.SetThemes(msg.Themes)
@@ -663,14 +693,12 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		// removed or disabled plugins stop advertising their tools, new or
 		// re-enabled plugins' tools become callable. Done here in the
 		// update loop so the registry map is only touched from one place.
-		if m.Root != nil {
-			if reg := m.Root.Registry(); reg != nil {
-				for _, name := range msg.RemovedTools {
-					reg.Unregister(name)
-				}
-				for _, t := range msg.AddedTools {
-					reg.Register(t)
-				}
+		for _, reg := range m.PluginToolRegistries {
+			for _, name := range msg.RemovedTools {
+				reg.Unregister(name)
+			}
+			for _, t := range msg.AddedTools {
+				reg.Register(t)
 			}
 		}
 		m.ShowAutocomplete = false
@@ -1045,7 +1073,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand || m.Mode == ViewStatus {
+	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand || m.Mode == ViewStatus || m.Mode == ViewSubagents {
 		forwardToInput = false
 	}
 
@@ -1157,9 +1185,24 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 							return m, nil
 						}
 					}
+					// A double click on a message opens its action popup; a
+					// single click does nothing, so stray clicks never pop it.
 					now := time.Now().UnixMilli()
-					if now-m.LastClickTime < 500 && m.LastClickX == mouseMsg.X && m.LastClickY == mouseMsg.Y {
-						m.LastClickTime = 0 // prevent triple click from double-triggering
+					double := now-m.lastClickAt < doubleClickMillis && m.lastClickX == mouseMsg.X && m.lastClickY == mouseMsg.Y
+					if double {
+						m.lastClickAt = 0 // a third click starts over
+					} else {
+						m.lastClickX, m.lastClickY, m.lastClickAt = mouseMsg.X, mouseMsg.Y, now
+					}
+					if double && m.transcriptInteractive() && !m.overTodoPane(mouseMsg.X) && m.openMessageMenu(mouseMsg.X, mouseMsg.Y) {
+						return m, nil
+					}
+					// D4: the popup owns a transcript double click, but the fork's
+					// copy-on-double-click stays as the fallback for the clicks the
+					// popup refused — a non-interactive transcript (an overlay mode,
+					// the esc-confirm prompt), the todo-pane column, or a row that is
+					// rendered output rather than a message the menu can name.
+					if double {
 						clickedLine := m.Viewport.YOffset() + mouseMsg.Y
 						s := m.GetAgentState(m.Focused.ID())
 						if m.Mode == ViewChat {
@@ -1173,30 +1216,15 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 							}
 						}
 						if foundBlock != nil && foundBlock.Content != "" {
-							err := clipboard.WriteAll(foundBlock.Content)
-							if err == nil {
-								m.ToastMessage = "copied response to clipboard"
-								m.ToastWarning = false
-								if foundBlock.MessageIndex >= 0 {
-									history := m.Focused.History()
-									if foundBlock.MessageIndex < len(history) {
-										if history[foundBlock.MessageIndex].Role == "user" {
-											m.ToastMessage = "copied prompt to clipboard"
-										}
-									}
+							label := "copied response to clipboard"
+							if foundBlock.MessageIndex >= 0 {
+								history := m.Focused.History()
+								if foundBlock.MessageIndex < len(history) && history[foundBlock.MessageIndex].Role == "user" {
+									label = "copied prompt to clipboard"
 								}
-								m.ToastExpireTime = time.Now().UnixMilli() + 3000
-								clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
-									return clearToastMsg{}
-								})
-								m.updateViewport()
-								return m, clearCmd
 							}
+							return m, m.copyToClipboard(foundBlock.Content, label)
 						}
-					} else {
-						m.LastClickX = mouseMsg.X
-						m.LastClickY = mouseMsg.Y
-						m.LastClickTime = now
 					}
 				}
 			}
@@ -1256,6 +1284,72 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	return m, tea.Batch(cmd, tiCmd, vpCmd, spCmd, fpCmd, fileIdxCmd)
 }
 
+// composeInEditor stages text in a temp file and opens it in the user's
+// editor ($EDITOR, falling back to "vi"). done builds the completion
+// message: it receives (err, "") when the editor process fails or the file
+// cannot be read back, and (nil, content) with the file's contents trailing
+// CR/LF stripped on success. The temp file is removed when the editor exits.
+// Returns (nil, err) when the temp file cannot be created or written, so no
+// editor is launched against a missing file.
+func composeInEditor(text string, done func(error, string) tea.Msg) (tea.Cmd, error) {
+	tempFile, err := os.CreateTemp("", "late-compose-*.md")
+	if err != nil {
+		return nil, err
+	}
+
+	if text != "" {
+		if _, err := tempFile.Write([]byte(text)); err != nil {
+			tempFile.Close()
+			os.Remove(tempFile.Name())
+			return nil, err
+		}
+	}
+	tempFile.Close()
+
+	editor := os.Getenv("EDITOR")
+	if editor == "" {
+		editor = "vi"
+	}
+
+	c := exec.Command(editor, tempFile.Name())
+
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		defer os.Remove(tempFile.Name())
+		if err != nil {
+			return done(err, "")
+		}
+		data, err := os.ReadFile(tempFile.Name())
+		if err != nil {
+			return done(err, "")
+		}
+		return done(nil, strings.TrimRight(string(data), "\r\n"))
+	}), nil
+}
+
+// rewindEntriesFromHistory builds the rewind picker's entries from a
+// conversation history: one entry per user message, indexed by its position
+// in the history. Messages whose content is empty in both UI and raw form
+// and that carry no attached files are skipped.
+func rewindEntriesFromHistory(history []client.ChatMessage) []RewindEntry {
+	var entries []RewindEntry
+	for idx, msg := range history {
+		if msg.Role == "user" {
+			content := strings.TrimSpace(msg.Content.UIString())
+			if content == "" {
+				content = strings.TrimSpace(msg.Content.String())
+			}
+			if content == "" && len(msg.AttachedFiles) == 0 {
+				continue
+			}
+			entries = append(entries, RewindEntry{
+				Index:   idx,
+				Content: content,
+			})
+		}
+	}
+	return entries
+}
+
 func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -1313,6 +1407,62 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Subagents inspector view key handling
+		if m.Mode == ViewSubagents {
+			if m.SubagentDetail {
+				switch msg.String() {
+				case "esc", "enter", "backspace", "left", "q":
+					m.SubagentDetail = false
+					m.Viewport.GotoTop()
+					m.updateViewport()
+					m.ensureSubagentRowVisible()
+					return m, nil
+				case "up", "k":
+					m.Viewport.SetYOffset(max(0, m.Viewport.YOffset()-1))
+					return m, nil
+				case "down", "j":
+					m.Viewport.SetYOffset(m.Viewport.YOffset() + 1)
+					return m, nil
+				case "pgup", "b":
+					m.Viewport.PageUp()
+					return m, nil
+				case "pgdown", " ", "f":
+					m.Viewport.PageDown()
+					return m, nil
+				}
+				return m, nil
+			}
+			switch msg.String() {
+			case "up", "k":
+				if len(m.SubagentEntries) > 0 {
+					m.SubagentIndex = max(0, m.SubagentIndex-1)
+					m.updateViewport()
+					m.ensureSubagentRowVisible()
+				}
+				return m, nil
+			case "down", "j":
+				if len(m.SubagentEntries) > 0 {
+					m.SubagentIndex = min(len(m.SubagentEntries)-1, m.SubagentIndex+1)
+					m.updateViewport()
+					m.ensureSubagentRowVisible()
+				}
+				return m, nil
+			case "enter", "right":
+				if len(m.SubagentEntries) > 0 {
+					m.SubagentDetail = true
+					m.Viewport.GotoTop()
+					m.updateViewport()
+				}
+				return m, nil
+			case "esc", "q":
+				m.Mode = ViewChat
+				focusedState.RenderedHistory = nil
+				m.updateViewport()
+				return m, nil
+			}
+			return m, nil
+		}
+
 		// Model picker view key handling
 		if m.Mode == ViewModelPicker {
 			// A pending D7 confirm owns the next key: `y` performs exactly the
@@ -1335,10 +1485,12 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			case "up":
 				m.ModelPickerAgentIndex = max(0, m.ModelPickerAgentIndex-1)
 				m.updateViewport()
+				m.ensureModelPickerRowVisible()
 				return m, nil
 			case "down":
 				m.ModelPickerAgentIndex = min(len(m.ModelPickerAgents)-1, m.ModelPickerAgentIndex+1)
 				m.updateViewport()
+				m.ensureModelPickerRowVisible()
 				return m, nil
 			case "left":
 				if len(m.ModelPickerAgents) > 0 && len(m.ModelPickerModels) > 0 {
@@ -1431,6 +1583,9 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				}
 
 				// One staging pass, one save, one commit — see stageModelPickerCommit.
+				// (Upstream's inline `config.SaveConfig(&stagedConfig)` here is
+				// deliberately NOT taken: it wrote from the Update goroutine, which
+				// self-deadlocks against p.Send in the commit path.)
 				commit, refusal := m.stageModelPickerCommit()
 				if refusal != "" {
 					// The picker stays open: the user's other choices are still
@@ -1515,45 +1670,40 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				}
 				if m.RewindIndex >= 0 && m.RewindIndex < len(m.RewindEntries) {
 					entry := m.RewindEntries[m.RewindIndex]
-
-					// Place the selected user message into the input box
-					m.Input.Reset()
-					m.Input.SetValue(entry.Content)
-					m.Input.CursorEnd()
-
-					// Remove the selected user message and all subsequent messages from chat history
-					if err := m.Focused.Rewind(entry.Index); err != nil {
-						m.Err = err
+					if m.RewindCompose {
+						cmd, err := composeInEditor(entry.Content, func(err error, content string) tea.Msg {
+							return rewindComposeFinishedMsg{index: entry.Index, content: content, err: err}
+						})
+						if err != nil {
+							m.Err = err
+							return m, nil
+						}
+						return m, cmd
+					}
+					// The rewind itself is upstream's: it puts the prompt back into
+					// the input box, truncates the history, drops the render cache
+					// and raises the "conversation rewound" toast. A failed
+					// m.Focused.Rewind there records m.Err and returns no command,
+					// so the picker stays open instead of looking like it worked.
+					rewindCmd := m.rewindTo(entry.Index, entry.Content)
+					if rewindCmd == nil {
 						return m, nil
 					}
 
-					m.Mode = ViewChat
-					m.RewindEntries = nil
+					// The fork's resets on top of it, neither of which rewindTo
+					// knows about: the picker's pinned history generation, and —
+					// exactly like /new — re-arming the one-shot 413
+					// payload-recovery compaction, so a conversation that already
+					// burned its recovery pass does not keep a 413 permanent even
+					// after the user rolled back to a smaller history.
 					m.RewindHistoryGen = 0
 					m.RewindHasHistoryGen = false
 					m.compactionEpoch++
 
-					focusedState.RenderedHistory = nil
-					focusedState.CachedHistoryLen = 0
-					focusedState.CachedHistoryTokens = 0
-					focusedState.LastTotalContent = ""
-					// A rewind rewrote this agent's history: re-arm the
-					// one-shot 413 payload-recovery compaction, exactly like
-					// /new does. Without this, a conversation that already
-					// burned its recovery pass keeps a 413 permanent even
-					// after the user rolled back to a smaller history.
 					focusedState.PayloadRecoveryUsed = false
 
-					m.ToastMessage = "conversation rewound"
-					m.ToastWarning = false
-					m.ToastExpireTime = time.Now().UnixMilli() + 3000
-					clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
-						return clearToastMsg{}
-					})
 					tokenCmd := refreshHistoryTokensCmd(m.Focused, m.compactionEpoch)
-
-					m.updateViewport()
-					return m, tea.Batch(clearCmd, tokenCmd)
+					return m, tea.Batch(rewindCmd, tokenCmd)
 				}
 				return m, nil
 			case "esc":
@@ -1783,47 +1933,19 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					text := strings.TrimPrefix(input, "/compose")
 					text = strings.TrimSpace(text)
 
-					tempFile, err := os.CreateTemp("", "late-compose-*.md")
+					execCmd, err := composeInEditor(text, func(err error, content string) tea.Msg {
+						return composeFinishedMsg{content: content, err: err}
+					})
 					if err != nil {
 						m.Err = err
 						return m, nil
 					}
-
-					if text != "" {
-						if _, err := tempFile.Write([]byte(text)); err != nil {
-							tempFile.Close()
-							os.Remove(tempFile.Name())
-							m.Err = err
-							return m, nil
-						}
-					}
-					tempFile.Close()
-
-					editor := os.Getenv("EDITOR")
-					if editor == "" {
-						editor = "vi"
-					}
-
-					c := exec.Command(editor, tempFile.Name())
 
 					m.Input.Reset()
 					m.Input.SetValue("")
 					m.ShowAutocomplete = false
 					m.AutocompleteItems = nil
 					m.AutocompleteIndex = 0
-
-					execCmd := tea.ExecProcess(c, func(err error) tea.Msg {
-						defer os.Remove(tempFile.Name())
-						if err != nil {
-							return composeFinishedMsg{err: err}
-						}
-						data, err := os.ReadFile(tempFile.Name())
-						if err != nil {
-							return composeFinishedMsg{err: err}
-						}
-						content := strings.TrimRight(string(data), "\r\n")
-						return composeFinishedMsg{content: content}
-					})
 
 					return m, execCmd
 				}
@@ -2063,10 +2185,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.Mode = ViewModelPicker
 
 				// Populate agent types
-				m.ModelPickerAgents = []string{"orchestrator"}
-				for _, sub := range assets.GetSubagents() {
-					m.ModelPickerAgents = append(m.ModelPickerAgents, sub.Name)
-				}
+				m.ModelPickerAgents = append([]string{"orchestrator"}, m.subagentNames()...)
 
 				// Populate stable model references.
 				m.ModelPickerModels = []string{"default"}
@@ -2126,6 +2245,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				}
 
 				focusedState.RenderedHistory = nil
+				m.Viewport.GotoTop()
 				m.updateLayout()
 				return m, endpointModelsCmd
 			}
@@ -2205,6 +2325,10 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			if cmd == "/rewind" {
 				m.Input.Reset()
 				m.Input.SetValue("")
+				// INV-PERSIST-03: a rewind truncates history by INDEX, so the
+				// picker is refused while a compaction can evict turns under it,
+				// and the generation of the history the entries were built from is
+				// pinned (see the Enter handler above).
 				if m.CompactionRunning {
 					m.GetAgentState(m.Focused.ID()).StatusText = "cannot rewind while a context compaction is running — try again when it finishes"
 					m.updateViewport()
@@ -2226,7 +2350,44 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.RewindHistoryGen = gen
 				m.RewindHasHistoryGen = hasGen
 				m.RewindIndex = len(entries) - 1 // Default to last user message
+				m.RewindCompose = false
 				m.Mode = ViewRewind
+				m.updateViewport()
+				return m, nil
+			}
+			if cmd == "/rewind-compose" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				if s := m.GetAgentState(m.Focused.ID()); s.State != StateIdle && s.State != StateContextWarning {
+					return m, m.toast("wait until the agent is idle to rewind", true)
+				}
+				entries := rewindEntriesFromHistory(m.Focused.History())
+				if len(entries) == 0 {
+					m.ToastMessage = "no messages to rewind to"
+					m.ToastWarning = false
+					m.ToastExpireTime = time.Now().UnixMilli() + 3000
+					clearCmd := tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+						return clearToastMsg{}
+					})
+					m.updateViewport()
+					return m, clearCmd
+				}
+				m.RewindEntries = entries
+				m.RewindIndex = len(entries) - 1 // Default to last user message
+				m.RewindCompose = true
+				m.Mode = ViewRewind
+				m.updateViewport()
+				return m, nil
+			}
+			if cmd == "/subagents" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowAutocomplete = false
+				m.AutocompleteItems = nil
+				m.SubagentIndex = 0
+				m.SubagentDetail = false
+				m.Mode = ViewSubagents
+				m.Viewport.GotoTop()
 				m.updateViewport()
 				return m, nil
 			}
@@ -2818,11 +2979,23 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		case common.ChildAddedEvent:
 			label := "subagent"
+			switchedView := false
 			if event.Child != nil {
 				label = formatAgentBreadcrumb(event.Child.ID())
+				if m.AutoSwitchViewOnSpawn {
+					m.Focused = event.Child
+					// Initialize state if missing, the same way the tab
+					// handler does when it reaches this agent.
+					m.GetAgentState(event.Child.ID())
+					switchedView = true
+				}
 			}
 			spawnedToast = func() tea.Msg {
-				return ToastMsg{Text: label + " spawned · tab to view", Duration: 2 * time.Second}
+				text := label + " spawned"
+				if !switchedView {
+					text += " · tab to view"
+				}
+				return ToastMsg{Text: text, Duration: 2 * time.Second}
 			}
 			m.updateViewport()
 		case common.StopRequestedEvent:
@@ -3379,18 +3552,12 @@ func (m *Model) commitModelPickerSelection(commit *stagedModelPickerCommit, focu
 			}
 		}
 
-		var subagentInfos []string
-		for _, sub := range assets.GetSubagents() {
-			if setting, ok := m.AppConfig.GetModelForAgent(sub.Name); ok {
-				subagentInfos = append(subagentInfos, fmt.Sprintf("%s:%s", sub.Name, setting.Model))
-			}
-		}
-		if len(subagentInfos) > 0 {
-			m.SubagentInfo = strings.Join(subagentInfos, ", ")
-		} else {
-			resolvedSubagentConfig := config.ResolveSubagentSettings(m.AppConfig, config.ResolveOpenAISettings(m.AppConfig))
-			m.SubagentInfo = resolvedSubagentConfig.Model
-		}
+		// The subagent routing line comes from the entries the orchestrator
+		// handed the TUI (SetSubagents), not from the compiled-in asset list:
+		// a project-level .late/subagents/*.md must show up here too.
+		// FormatSubagentInfo already renders the "%s:%s" routing with the
+		// "(+N more)" cap this view needs.
+		m.SubagentInfo = m.FormatSubagentInfo()
 	}
 
 	m.ToastMessage = "agent models updated"

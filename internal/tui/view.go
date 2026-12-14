@@ -110,10 +110,34 @@ func (m Model) buildScreen() tea.View {
 		content += "\n" + compStr
 	}
 
-	v := tea.NewView(sanitizeVTE(content, m.Width))
+	// Safety net: whatever text reached the screen without going through
+	// narrowClusters (input, status bar, previews) is rewritten here, and
+	// every row is measured, padded and clipped the way the renderer
+	// measures it, so no row can wrap or come up short. See cellwidth.go.
+	cw := m.cellWidth()
+	if m.narrowText() {
+		content = narrowClusters(content)
+	}
+
+	menuOpen := m.MessageMenu != nil && m.transcriptInteractive()
+	if menuOpen {
+		content = m.renderMessageMenu(content)
+	}
+
+	if m.VTECompat {
+		content = sanitizeVTE(content, m.Width, cw)
+	} else {
+		content = clipLines(content, m.Width, cw)
+	}
+
+	v := tea.NewView(content)
 	v.AltScreen = true
 	v.BackgroundColor = appBgColor
 	v.MouseMode = tea.MouseModeCellMotion
+	if menuOpen {
+		// Report plain motion only while the overlay is up, for hover.
+		v.MouseMode = tea.MouseModeAllMotion
+	}
 	return v
 }
 
@@ -121,7 +145,7 @@ const appBgAnsi = "\x1b[48;2;11;12;14m"
 
 // sanitizeVTE ensures all character cells and line-end paddings across the
 // visible screen strictly maintain appBgColor in VTE-based terminals.
-func sanitizeVTE(s string, screenWidth int) string {
+func sanitizeVTE(s string, screenWidth int, cw cellWidth) string {
 	if s == "" || screenWidth <= 0 {
 		return s
 	}
@@ -140,13 +164,55 @@ func sanitizeVTE(s string, screenWidth int) string {
 	// preventing it from issuing unstyled \x1b[K (EraseLineRight) into VTE.
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
-		w := lipgloss.Width(line)
-		if w < screenWidth {
+		w := cw.of(line)
+		if w > screenWidth {
+			line = clipLine(line, screenWidth, cw)
+		} else if w < screenWidth {
 			line = line + appBgAnsi + strings.Repeat(" ", screenWidth-w)
 		}
 		lines[i] = appBgAnsi + line
 	}
 	return strings.Join(lines, "\n")
+}
+
+// clipLines cuts every line of s that is wider than screenWidth. A line that
+// overflows makes the terminal wrap it, and every row below shifts down
+// until the next full repaint.
+func clipLines(s string, screenWidth int, cw cellWidth) string {
+	if s == "" || screenWidth <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if cw.of(line) > screenWidth {
+			lines[i] = clipLine(line, screenWidth, cw)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// clipLine cuts line to width cells, closing any style left open by the cut.
+func clipLine(line string, width int, cw cellWidth) string {
+	return cw.truncate(line, width) + "\x1b[m"
+}
+
+// clipToWidth cuts s to at most width cells with the renderer's own width
+// method (cw, cellwidth.go) and appends tail when it had to cut. It is the
+// cw-aware twin of ansi.Truncate: a row-level pass has to cut where the
+// TERMINAL will cut, because a row measured short here still wraps on screen
+// and shifts every line below it down until the next full repaint.
+func clipToWidth(s string, width int, tail string, cw cellWidth) string {
+	if width <= 0 {
+		return ""
+	}
+	if cw.of(s) <= width {
+		return s
+	}
+	tw := lipgloss.Width(tail)
+	if tw >= width {
+		return cw.truncate(tail, width)
+	}
+	return cw.truncate(s, width-tw) + tail
 }
 
 func (m *Model) inputView() string {
@@ -598,6 +664,10 @@ func (m *Model) blockedDescendant() string {
 
 func (m *Model) statusBarView() string {
 	w := max(m.Width, 1)
+	// Every measure in this row uses the renderer's own width method: lipgloss
+	// counts grapheme clusters while bubbletea is in wcwidth mode, and a status
+	// row built short here is padded into a wrap by the terminal (cellwidth.go).
+	cw := m.cellWidth()
 
 	if m.ShowFilePicker {
 		return ""
@@ -712,18 +782,34 @@ func (m *Model) statusBarView() string {
 	}
 
 	// Branch or CWD (whisper-muted, unobtrusive context)
+	var contextPart string
 	if m.ShowCWD {
 		if m.GitBranch != "" {
-			branchPart := lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor).Render("⎇ " + m.GitBranch)
-			leftItems = append(leftItems, branchPart)
+			contextPart = lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor).Render("⎇ " + m.GitBranch)
 		} else if m.CWD != "" {
 			display := filepath.Base(m.CWD)
 			if display == "/" || display == "." {
 				display = m.CWD
 			}
-			repoPart := lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor).Render(display)
-			leftItems = append(leftItems, repoPart)
+			contextPart = lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor).Render(display)
 		}
+	}
+
+	// Safe mode banner: this run ignores every project-local `.late` source, so
+	// the bar says so for the whole session. It rides the shared chip surface
+	// (chipStyle's chipBgColor fill) with the warning token as foreground, and
+	// sits directly ahead of the branch/CWD segment, separated by one space.
+	// With safe mode off nothing is emitted, leaving the bar byte-identical.
+	if m.SafeMode {
+		safeChip := chipStyle.Copy().Foreground(warnBorderColor).Bold(true).Render("SAFE MODE")
+		if contextPart != "" {
+			contextPart = safeChip + " " + contextPart
+		} else {
+			contextPart = safeChip
+		}
+	}
+	if contextPart != "" {
+		leftItems = append(leftItems, contextPart)
 	}
 
 	leftSection := strings.Join(leftItems, "  ")
@@ -774,7 +860,7 @@ func (m *Model) statusBarView() string {
 	}
 
 	rightSection := strings.Join(rightItems, "  ")
-	rightSection = m.withWorkerTokens(rightSection, lipgloss.Width(leftSection), max(w-2, 1))
+	rightSection = m.withWorkerTokens(rightSection, cw.of(leftSection), max(w-2, 1))
 
 	// Layout spacing
 	usableW := w - 2
@@ -782,12 +868,12 @@ func (m *Model) statusBarView() string {
 		usableW = 1
 	}
 
-	leftWidth := lipgloss.Width(leftSection)
-	rightWidth := lipgloss.Width(rightSection)
+	leftWidth := cw.of(leftSection)
+	rightWidth := cw.of(rightSection)
 
 	spaceWidth := usableW - leftWidth - rightWidth
 	if status != "" {
-		statusWidth := lipgloss.Width(status)
+		statusWidth := cw.of(status)
 		if statusWidth+2 > spaceWidth {
 			maxStatusW := spaceWidth - 2
 			if maxStatusW < 0 {
@@ -843,14 +929,26 @@ func (m *Model) focusedModelInfo() (host, name string) {
 		if setting, ok := m.AppConfig.GetModelForAgent(agentType); ok {
 			return endpointHost(setting.URL), setting.Model
 		}
+		if agentType != "orchestrator" {
+			if entry, ok := m.findSubagentEntry(agentType); ok && entry.Model != "" {
+				if setting, ok := m.AppConfig.GetModelByRef(entry.Model); ok {
+					return endpointHost(setting.URL), setting.Model
+				}
+			}
+		}
 	}
 	openAI := config.ResolveOpenAISettings(m.AppConfig)
 	baseURL := openAI.BaseURL
 	name = m.ModelName
-	if agentType != "orchestrator" && m.SubagentInfo != "" &&
-		!strings.Contains(m.SubagentInfo, ":") && !strings.Contains(m.SubagentInfo, ",") {
-		name = m.SubagentInfo
-		baseURL = config.ResolveSubagentSettings(m.AppConfig, openAI).BaseURL
+	if agentType != "orchestrator" {
+		if m.DefaultSubagentModel != "" {
+			name = m.DefaultSubagentModel
+			baseURL = config.ResolveSubagentSettings(m.AppConfig, openAI).BaseURL
+		} else if m.SubagentInfo != "" &&
+			!strings.Contains(m.SubagentInfo, ":") && !strings.Contains(m.SubagentInfo, ",") {
+			name = m.SubagentInfo
+			baseURL = config.ResolveSubagentSettings(m.AppConfig, openAI).BaseURL
+		}
 	}
 	if name == "" {
 		name = "default"
@@ -928,6 +1026,11 @@ func (m *Model) updateViewport() {
 		return
 	}
 
+	if m.Mode == ViewSubagents {
+		m.renderSubagentsView()
+		return
+	}
+
 	if m.EscConfirmPending {
 		s := m.GetAgentState(m.Focused.ID())
 		busy := s.State == StateThinking || s.State == StateStreaming || s.State == StateStopping
@@ -968,6 +1071,7 @@ func (m *Model) updateViewport() {
 
 ### Prompt & Composition
   **enter**           Submit prompt
+  **enter** (busy)    Queues it; pending tool calls are skipped so it comes first
   **alt+enter**       Insert newline into prompt
   **/compose**        Draft prompt in external $EDITOR
   **/**               Command picker (tab completes, enter runs)
@@ -978,6 +1082,7 @@ func (m *Model) updateViewport() {
   **ctrl+x**          Clear attached files
   **ctrl+r**          Expand / collapse all tool output
   **click**           Click a tool call to expand or collapse it
+  **double-click**    Double-click a message for Copy / Copy code block / Rewind
   **ctrl+g** / **esc** Interrupt / stop active agent
 
 ### Slash Commands
@@ -989,7 +1094,9 @@ func (m *Model) updateViewport() {
   **/new**            Start fresh conversation session
   **/quit**           Exit Late
   **/rewind**         Time-travel back to previous prompt
+  **/rewind-compose** Rewind & edit a prompt in $EDITOR
   **/status**         Explain the footer rows: what each segment means and how they relate
+  **/subagents**      Inspect loaded subagents
   **/themes**         List and switch themes
 `
 
@@ -1118,20 +1225,28 @@ func (m *Model) renderToolBadge(toolName, callStr string, isStreaming bool, widt
 }
 
 func (m *Model) truncateWithEllipsis(s string, w int) string {
-	if lipgloss.Width(s) <= w {
+	cw := m.cellWidth()
+	if cw.of(s) <= w {
 		return s
 	}
 	if w <= 3 {
 		return "..."
 	}
-	// ansi.Truncate is escape-sequence aware: it measures the same visible
-	// width lipgloss.Width does, never cuts inside a CSI sequence (the old
-	// rune walker counted escape bytes as content and could split one),
-	// keeps any trailing style resets, and already accounts for the tail
-	// width, so the result stays <= w cells. Callers pass both plain and
-	// lipgloss-styled text (the status bar truncates rendered, styled
-	// status strings on narrow terminals).
-	return ansi.Truncate(s, w, "...")
+	// clipToWidth is escape-sequence aware (it wraps ansi.Truncate): it never
+	// cuts inside a CSI sequence (the old rune walker counted escape bytes as
+	// content and could split one), keeps any trailing style resets, and
+	// already accounts for the tail width, so the result stays <= w cells.
+	// Callers pass both plain and lipgloss-styled text (the status bar
+	// truncates rendered, styled status strings on narrow terminals).
+	//
+	// The measuring and the cutting both use the renderer's own width method
+	// (cellwidth.go), not lipgloss's grapheme count: while bubbletea is in
+	// wcwidth mode the two disagree on emoji clusters, and text this pass
+	// declared short enough still wraps on screen and shifts every row below
+	// it down. This is the one truncator every full-screen report
+	// (renderConfigView, renderStatusView, renderCompactionEditor) cuts with,
+	// so they inherit the fix without threading a cellWidth through them.
+	return clipToWidth(s, w, "...", cw)
 }
 
 func (m *Model) renderMarkdownBlock(content string, innerWidth int) string {
@@ -1242,13 +1357,14 @@ func (m *Model) renderWelcomeMessage() string {
 		Render(lipgloss.JoinVertical(lipgloss.Left,
 			headerStyle.Render("Essential Commands"),
 			"",
-			keyStyle.Render(" /compose  ")+descStyle.Render("Draft prompt in external $EDITOR"),
-			keyStyle.Render(" /log      ")+descStyle.Render("Browse git commit log & diffs"),
-			keyStyle.Render(" /model    ")+descStyle.Render("Select AI models for agents"),
-			keyStyle.Render(" /new      ")+descStyle.Render("Start fresh conversation"),
-			keyStyle.Render(" /rewind   ")+descStyle.Render("Time-travel back to any prompt"),
-			keyStyle.Render(" ctrl+o    ")+descStyle.Render("Attach files or images"),
-			keyStyle.Render(" ctrl+h    ")+descStyle.Render("Full keyboard shortcut reference"),
+			keyStyle.Render(" /compose         ")+descStyle.Render("Draft prompt in external $EDITOR"),
+			keyStyle.Render(" /log             ")+descStyle.Render("Browse git commit log & diffs"),
+			keyStyle.Render(" /model           ")+descStyle.Render("Select AI models for agents"),
+			keyStyle.Render(" /new             ")+descStyle.Render("Start fresh conversation"),
+			keyStyle.Render(" /rewind          ")+descStyle.Render("Time-travel back to any prompt"),
+			keyStyle.Render(" /rewind-compose  ")+descStyle.Render("Rewind & edit a prompt in $EDITOR"),
+			keyStyle.Render(" ctrl+o           ")+descStyle.Render("Attach files or images"),
+			keyStyle.Render(" ctrl+h           ")+descStyle.Render("Full keyboard shortcut reference"),
 		))
 
 	promptHint := lipgloss.NewStyle().Foreground(subtextColor).Italic(true).Render(
@@ -1428,6 +1544,241 @@ func displayThemeNameOrNone(id string) string {
 	return id
 }
 
+func (m *Model) ensureSubagentRowVisible() {
+	vh := m.Viewport.Height()
+	if vh <= 0 || m.SubagentDetail || len(m.SubagentEntries) == 0 {
+		return
+	}
+	const headerLines = 4 // top border + header + subtitle + blank line
+	top := headerLines + m.SubagentIndex*2
+	bottom := top + 1
+	yOff := m.Viewport.YOffset()
+	if top < yOff {
+		m.Viewport.SetYOffset(top)
+	} else if bottom >= yOff+vh {
+		m.Viewport.SetYOffset(bottom - vh + 1)
+	}
+}
+
+func (m *Model) ensureModelPickerRowVisible() {
+	vh := m.Viewport.Height()
+	if vh <= 0 || len(m.ModelPickerAgents) == 0 {
+		return
+	}
+	const headerLines = 4 // header + blank + instructions + blank
+	line := headerLines + m.ModelPickerAgentIndex
+	yOff := m.Viewport.YOffset()
+	if line < yOff {
+		m.Viewport.SetYOffset(line)
+	} else if line >= yOff+vh {
+		m.Viewport.SetYOffset(line - vh + 1)
+	}
+}
+
+func formatSubagentToolsSummary(e SubagentEntry) string {
+	if !e.ToolsSpecified {
+		return "default read-only (read_file, search_content, find_files, skills)"
+	}
+	if len(e.Tools) == 0 {
+		return "(none)"
+	}
+	return strings.Join(e.Tools, ", ")
+}
+
+func (m *Model) renderSubagentsView() {
+	s := m.GetAgentState(m.Focused.ID())
+	s.LastTotalContent = ""
+
+	width := m.Viewport.Width()
+	if width < 1 {
+		width = 80
+	}
+	innerWidth := max(20, width-8)
+
+	if len(m.SubagentEntries) > 0 {
+		if m.SubagentIndex >= len(m.SubagentEntries) {
+			m.SubagentIndex = len(m.SubagentEntries) - 1
+		}
+		if m.SubagentIndex < 0 {
+			m.SubagentIndex = 0
+		}
+	} else {
+		m.SubagentIndex = 0
+		m.SubagentDetail = false
+	}
+
+	emptyLine := lipgloss.NewStyle().Background(appBgColor).Width(innerWidth).Render("")
+
+	if m.SubagentDetail && len(m.SubagentEntries) > 0 {
+		entry := m.SubagentEntries[m.SubagentIndex]
+
+		header := lipgloss.NewStyle().
+			Foreground(primaryColor).
+			Background(appBgColor).
+			Bold(true).
+			Padding(0, 1).
+			Width(innerWidth).
+			Render("Subagent: " + entry.Name)
+
+		execMode := "async"
+		if !entry.Async {
+			execMode = "sync"
+		}
+		maxTurnsStr := "default"
+		if entry.MaxTurns > 0 {
+			maxTurnsStr = fmt.Sprintf("%d", entry.MaxTurns)
+		}
+		modelName, modelSrc := m.effectiveSubagentModel(entry.Name)
+		modelLine := fmt.Sprintf("%s (%s)", modelName, modelSrc)
+		if entry.Model != "" && modelSrc == "agent_models" {
+			modelLine = fmt.Sprintf("%s (agent_models override; frontmatter: %s)", modelName, entry.Model)
+		}
+
+		metaStyle := lipgloss.NewStyle().Foreground(subtextColor).Background(appBgColor).Padding(0, 1).Width(innerWidth)
+		labelStyle := lipgloss.NewStyle().Foreground(mutedTextColor).Background(appBgColor)
+		promptStyle := lipgloss.NewStyle().Foreground(textColor).Background(appBgColor).Padding(0, 1).Width(innerWidth)
+
+		var metaRows []string
+		metaRows = append(metaRows, metaStyle.Render(labelStyle.Render("Source:      ")+fmt.Sprintf("%s (%s)", entry.Source, entry.SourcePath)))
+		metaRows = append(metaRows, metaStyle.Render(labelStyle.Render("Execution:   ")+execMode+"   "+labelStyle.Render("Max turns: ")+maxTurnsStr))
+		metaRows = append(metaRows, metaStyle.Render(labelStyle.Render("Model:       ")+modelLine))
+		metaRows = append(metaRows, metaStyle.Render(labelStyle.Render("Tools:       ")+formatSubagentToolsSummary(entry)))
+		if len(entry.DisallowedTools) > 0 {
+			metaRows = append(metaRows, metaStyle.Render(labelStyle.Render("Disallowed:  ")+strings.Join(entry.DisallowedTools, ", ")))
+		}
+		metaRows = append(metaRows, emptyLine)
+		metaRows = append(metaRows, lipgloss.NewStyle().Foreground(primaryColor).Background(appBgColor).Bold(true).Padding(0, 1).Width(innerWidth).Render("System Prompt"))
+
+		wrapWidth := max(12, innerWidth-2)
+		var promptLines []string
+		for _, rawLine := range strings.Split(strings.TrimRight(entry.SystemPrompt, "\r\n"), "\n") {
+			rawLine = strings.TrimRight(rawLine, "\r")
+			wrapped := ansi.Hardwrap(rawLine, wrapWidth, true)
+			for _, wl := range strings.Split(wrapped, "\n") {
+				promptLines = append(promptLines, promptStyle.Render(wl))
+			}
+		}
+
+		footer := lipgloss.NewStyle().
+			Foreground(mutedTextColor).
+			Background(appBgColor).
+			Padding(0, 1).
+			Width(innerWidth).
+			Render("[Esc/Enter] Back to list  ·  [↑/↓] Scroll")
+
+		sections := append([]string{header, emptyLine}, metaRows...)
+		sections = append(sections, promptLines...)
+		sections = append(sections, emptyLine, footer)
+
+		box := modalBoxStyle.
+			Width(max(20, width-2)).
+			Render(lipgloss.JoinVertical(lipgloss.Left, sections...))
+
+		paddedContent := lipgloss.NewStyle().
+			Width(m.Viewport.Width()).
+			Background(appBgColor).
+			Render(box)
+		m.Viewport.SetContent(paddedContent)
+		return
+	}
+
+	header := lipgloss.NewStyle().
+		Foreground(primaryColor).
+		Background(appBgColor).
+		Bold(true).
+		Padding(0, 1).
+		Width(innerWidth).
+		Render(fmt.Sprintf("Subagents (%d loaded)", len(m.SubagentEntries)))
+
+	subtitle := lipgloss.NewStyle().
+		Foreground(subtextColor).
+		Background(appBgColor).
+		Padding(0, 1).
+		Width(innerWidth).
+		Render("↑/↓ select · enter inspect prompt & tools · esc close")
+
+	if len(m.SubagentEntries) == 0 {
+		empty := lipgloss.NewStyle().
+			Foreground(subtextColor).
+			Background(appBgColor).
+			Padding(0, 1).
+			Width(innerWidth).
+			Render("No subagents loaded.")
+		box := modalBoxStyle.
+			Width(max(20, width-2)).
+			Render(lipgloss.JoinVertical(lipgloss.Left, header, subtitle, emptyLine, empty))
+		paddedContent := lipgloss.NewStyle().
+			Width(m.Viewport.Width()).
+			Background(appBgColor).
+			Render(box)
+		m.Viewport.SetContent(paddedContent)
+		return
+	}
+
+	var rows []string
+	for i, e := range m.SubagentEntries {
+		prefix := "  "
+		rowBg := appBgColor
+		nameFg := textColor
+		bold := false
+		if i == m.SubagentIndex {
+			prefix = "▸ "
+			rowBg = userMsgBg
+			nameFg = primaryColor
+			bold = true
+		}
+
+		mode := "async"
+		if !e.Async {
+			mode = "sync"
+		}
+		effModel, _ := m.effectiveSubagentModel(e.Name)
+		line1 := fmt.Sprintf("%s%s  [%s]  %s  model: %s", prefix, e.Name, e.Source, mode, effModel)
+		line2 := ansi.Truncate("    "+e.Description, max(12, innerWidth-2), "…")
+
+		row1 := lipgloss.NewStyle().
+			Foreground(nameFg).
+			Background(rowBg).
+			Bold(bold).
+			Width(innerWidth).
+			Padding(0, 1).
+			Render(line1)
+		row2 := lipgloss.NewStyle().
+			Foreground(subtextColor).
+			Background(rowBg).
+			Width(innerWidth).
+			Padding(0, 1).
+			Render(line2)
+		rows = append(rows, row1+"\n"+row2)
+	}
+
+	current := m.SubagentEntries[m.SubagentIndex]
+	footerText := fmt.Sprintf("Tools: %s  ·  %s", formatSubagentToolsSummary(current), current.SourcePath)
+	footer := lipgloss.NewStyle().
+		Foreground(subtextColor).
+		Background(appBgColor).
+		Padding(0, 1).
+		Width(innerWidth).
+		Render(ansi.Truncate(footerText, max(12, innerWidth-2), "…"))
+
+	box := modalBoxStyle.
+		Width(max(20, width-2)).
+		Render(lipgloss.JoinVertical(lipgloss.Left,
+			header,
+			subtitle,
+			emptyLine,
+			lipgloss.JoinVertical(lipgloss.Left, rows...),
+			emptyLine,
+			footer,
+		))
+
+	paddedContent := lipgloss.NewStyle().
+		Width(m.Viewport.Width()).
+		Background(appBgColor).
+		Render(box)
+	m.Viewport.SetContent(paddedContent)
+}
+
 func (m *Model) renderCommitLogView() {
 	s := m.GetAgentState(m.Focused.ID())
 	s.LastTotalContent = ""
@@ -1586,7 +1937,11 @@ func (m *Model) renderRewindView() {
 	}
 
 	// Footer hint
-	footer := viewFooterStyle.Render(fmt.Sprintf("↑↓ choose message · Enter rewind here · Esc cancel  (%d messages)", len(m.RewindEntries)))
+	enterHint := "Enter rewind here"
+	if m.RewindCompose {
+		enterHint = "Enter rewind & edit here"
+	}
+	footer := viewFooterStyle.Render(fmt.Sprintf("↑↓ choose message · %s · Esc cancel  (%d messages)", enterHint, len(m.RewindEntries)))
 	lines = append(lines, "", footer)
 
 	m.Viewport.SetContent(strings.Join(lines, "\n"))
@@ -1785,6 +2140,20 @@ func (m *Model) renderModelPickerView() {
 		window := modelPickerWindowSize(m.Width)
 		markerStyle := lipgloss.NewStyle().Foreground(subtextColor)
 
+		colWidth := 22
+		for _, agentName := range m.ModelPickerAgents {
+			label := agentName
+			if agentName == "orchestrator" {
+				label = "main/orchestrator"
+			}
+			if w := lipgloss.Width("▸ "+label) + 3; w > colWidth {
+				colWidth = w
+			}
+		}
+		if colWidth > 36 {
+			colWidth = 36
+		}
+
 		// Print agents and their models
 		for aIdx, agentName := range m.ModelPickerAgents {
 			agentLabel := agentName
@@ -1802,7 +2171,7 @@ func (m *Model) renderModelPickerView() {
 
 			// Render agent name, right-padded
 			agentNamePart := prefix + agentLabel
-			agentNameStr := fmt.Sprintf("%-22s", agentNamePart)
+			agentNameStr := fmt.Sprintf("%-*s", colWidth, agentNamePart)
 			agentNameRendered := agentStyle.Background(appBgColor).Render(agentNameStr)
 
 			selectedIdx := m.ModelPickerAgentSelections[agentName]
@@ -1896,6 +2265,19 @@ func (m *Model) renderModelPickerView() {
 // renderActivityAt is the shared thinking/tool activity row. The marker and
 // text use the same clock; only this visible row is repainted on animation ticks.
 func (m *Model) renderActivityAt(text string, width int, now time.Time) string {
+	// This row pads itself to `width` by hand, so both the cut and the padding
+	// have to use the renderer's own width method (cellwidth.go): measured with
+	// lipgloss's grapheme count while bubbletea is in wcwidth mode, the row
+	// comes out short (an unpainted gap) or too long (the terminal wraps it and
+	// every transcript row below shifts).
+	cw := m.cellWidth()
+	padRow := func(row string) string {
+		truncated := clipToWidth(row, max(1, width), "", cw)
+		if rw := cw.of(truncated); rw < width {
+			truncated += lipgloss.NewStyle().Background(appBgColor).Render(strings.Repeat(" ", width-rw))
+		}
+		return truncated
+	}
 	text = strings.Join(strings.Fields(text), " ")
 	if strings.HasPrefix(text, "interrupted") || strings.Contains(text, "interrupted · retrying") {
 		dots := []string{".", "..", "..."}[(now.UnixMilli()/350)%3]
@@ -1903,13 +2285,7 @@ func (m *Model) renderActivityAt(text string, width int, now time.Time) string {
 		base = strings.TrimPrefix(strings.TrimSpace(base), "↳")
 		base = strings.TrimSpace(base)
 		base = strings.TrimRight(strings.TrimSuffix(base, "..."), ".")
-		row := statusWarningStyle.Render("  ↳ " + base + dots)
-		truncated := ansi.Truncate(row, max(1, width), "")
-		rw := ansi.StringWidth(truncated)
-		if rw < width {
-			truncated += lipgloss.NewStyle().Background(appBgColor).Render(strings.Repeat(" ", width-rw))
-		}
-		return truncated
+		return padRow(statusWarningStyle.Render("  ↳ " + base + dots))
 	}
 	frames := spinner.Dot
 	frame := int(now.UnixNano()/int64(frames.FPS)) % len(frames.Frames)
@@ -1922,15 +2298,30 @@ func (m *Model) renderActivityAt(text string, width int, now time.Time) string {
 	remaining := max(1, width-2-lipgloss.Width(marker)-1)
 	glow := m.renderAnimatedTagAt(text, style, remaining, true, now)
 	row := "  " + marker + " " + glow
-	truncated := ansi.Truncate(row, max(1, width), "")
-	rw := ansi.StringWidth(truncated)
-	if rw < width {
-		truncated += lipgloss.NewStyle().Background(appBgColor).Render(strings.Repeat(" ", width-rw))
-	}
-	return truncated
+	return padRow(row)
 }
 
+// wrapTodoText wraps plain text to maxLen cells, measured the way lipgloss
+// measures (grapheme clusters). Callers that lay a row out for the screen use
+// wrapTodoTextAt with the renderer's own width method instead; this form stays
+// for surfaces that hand their text to lipgloss afterwards and for tests.
 func wrapTodoText(text string, maxLen int) []string {
+	return wrapTodoTextAt(text, maxLen, cellWidth{grapheme: true})
+}
+
+// wrapTodoTextAt wraps plain text to maxLen cells measured by cw.
+//
+// Whether a word still fits on the current line is cw's call, because cw is
+// the measure the terminal applies when it paints the row: while bubbletea is
+// in wcwidth mode (cellwidth.go), a ZWJ emoji cluster lipgloss counts as 2
+// cells is 8 on screen, and a line the pane considered short either wraps —
+// shifting every row below it — or leaves an unpainted gap.
+//
+// The "this one word is longer than a whole line" test, on the other hand,
+// stays on the grapheme measure on purpose: splitTodoWord must never cut
+// inside a grapheme cluster, and a cluster's grapheme width is its lower
+// bound, so splitting only ever happens where a cut is legal.
+func wrapTodoTextAt(text string, maxLen int, cw cellWidth) []string {
 	if maxLen <= 0 {
 		return []string{""}
 	}
@@ -1952,7 +2343,7 @@ func wrapTodoText(text string, maxLen int) []string {
 		}
 		if current == "" {
 			current = word
-		} else if lipgloss.Width(current)+1+lipgloss.Width(word) <= maxLen {
+		} else if cw.of(current)+1+cw.of(word) <= maxLen {
 			current += " " + word
 		} else {
 			lines = append(lines, current)
@@ -1995,14 +2386,28 @@ func (m Model) todoItems() []common.TodoItem {
 	if m.Root != nil {
 		if reg := m.Root.Registry(); reg != nil {
 			if provider, ok := reg.Get("list_todos").(common.TodoProvider); ok {
-				return provider.GetTodos()
+				todos := provider.GetTodos()
+				if !m.narrowText() {
+					return todos
+				}
+				// A copy: the pane lays out its own wrapping and border, so
+				// its text is narrowed before layout (see cellwidth.go).
+				display := make([]common.TodoItem, len(todos))
+				for i, td := range todos {
+					td.Text = narrowClusters(td.Text)
+					display[i] = td
+				}
+				return display
 			}
 		}
 	}
 	return nil
 }
 
-func todoContentLines(todos []common.TodoItem, innerWidth int) []string {
+// todoContentLines lays the todo rows out for a pane innerWidth cells wide,
+// measured with cw (cellwidth.go) — the pane wraps its own text and pads each
+// continuation row by hand, so the ruler has to be the renderer's.
+func todoContentLines(todos []common.TodoItem, innerWidth int, cw cellWidth) []string {
 	var lines []string
 	for i, td := range todos {
 		icon := "○"
@@ -2013,13 +2418,14 @@ func todoContentLines(todos []common.TodoItem, innerWidth int) []string {
 		}
 
 		prefix := fmt.Sprintf(" %2d  %s  ", i+1, icon)
-		textWidth := max(5, innerWidth-lipgloss.Width(prefix)-1)
-		wrapped := wrapTodoText(td.Text, textWidth)
+		prefixWidth := cw.of(prefix)
+		textWidth := max(5, innerWidth-prefixWidth-1)
+		wrapped := wrapTodoTextAt(td.Text, textWidth, cw)
 		for lineIndex, line := range wrapped {
 			if lineIndex == 0 {
 				lines = append(lines, prefix+itemStyle.Render(line))
 			} else {
-				lines = append(lines, strings.Repeat(" ", lipgloss.Width(prefix))+itemStyle.Render(line))
+				lines = append(lines, strings.Repeat(" ", prefixWidth)+itemStyle.Render(line))
 			}
 		}
 	}
@@ -2027,12 +2433,12 @@ func todoContentLines(todos []common.TodoItem, innerWidth int) []string {
 }
 
 func (m Model) todoMaxScrollOffset(height int) int {
-	return todoMaxScrollOffsetFor(m.todoItems(), height)
+	return todoMaxScrollOffsetFor(m.todoItems(), height, m.cellWidth())
 }
 
-func todoMaxScrollOffsetFor(todos []common.TodoItem, height int) int {
+func todoMaxScrollOffsetFor(todos []common.TodoItem, height int, cw cellWidth) int {
 	visibleHeight := max(1, height-2)
-	return max(0, len(todoContentLines(todos, todoPaneWidth-1))-visibleHeight)
+	return max(0, len(todoContentLines(todos, todoPaneWidth-1, cw))-visibleHeight)
 }
 
 func (m Model) todoPaneView(height int) string {
@@ -2062,7 +2468,7 @@ func (m Model) todoPaneView(height int) string {
 			Render("  No todos created yet.\n  Waiting for plan…")
 		lines = append(lines, strings.Split(emptyMsg, "\n")...)
 	} else {
-		content := todoContentLines(todos, innerWidth)
+		content := todoContentLines(todos, innerWidth, m.cellWidth())
 		visibleHeight := max(1, innerHeight-2)
 		maxOffset := max(0, len(content)-visibleHeight)
 		offset := min(max(0, m.TodoScrollOffset), maxOffset)

@@ -35,13 +35,13 @@ var flagGroups = []struct {
 	{"General", []string{"help", "version"}, ""},
 	{"Session & startup", []string{"continue", "continue-project", "recover", "prompt"},
 		`Crash recovery: -recover resumes from the crash journal, not only the history file: it synthesises a tool result for every tool call the dead run committed but never answered (backends reject that history with HTTP 400; -continue is unusable after a crash), restores the todo list, tells the model what was lost. late recover is the read-only side, never edits.`},
-	{"Display & theme", []string{"show-cwd", "theme"}, ""},
+	{"Display & theme", []string{"show-cwd", "theme", "vte-compat"}, ""},
 	{"System prompt", []string{"system-prompt", "system-prompt-file", "append-system-prompt", "inject-cwd", "gemma-thinking"}, ""},
 	// Not alphabetical: the two retry/stop budgets the operator tunes together
 	// lead, the two bias knobs follow. A test pins max-stream-retries before
 	// loop-threshold, so alphabetical output cannot pass for the wrong reason.
 	{"Model & streaming", []string{"max-stream-retries", "loop-threshold", "logit-bias", "suppress-thinking-words"}, ""},
-	{"Subagents", []string{"enable-subagents", "max-async-subagents", "subagent-max-turns", "subagent-logit-bias", "save-subagent-histories"}, ""},
+	{"Subagents", []string{"enable-subagents", "limit-orchestrator-as-planner", "inject-subagents", "max-async-subagents", "subagent-max-turns", "subagent-logit-bias", "save-subagent-histories", "auto-switch-view-on-spawn"}, ""},
 	{"Tools", []string{"use-tools", "enable-bash", "enable-images", "enable-sqz", "project-memory"}, ""},
 	// The compaction surface splits into the three jobs it actually serves —
 	// running the pipeline, calibrating its scores, and setting it up — which
@@ -52,8 +52,13 @@ var flagGroups = []struct {
 		`calibrate-compaction fits per-tool keep thresholds to what you actually expanded or recalled (paste-ready compaction-threshold / compaction-thresholds JSON).`},
 	{"Compaction setup & assessment", []string{"compaction-assess", "compaction-assess-json", "compaction-setup", "compaction-setup-apply", "compaction-setup-project-config"},
 		`The setup flags drive the same flow end to end: compaction-assess judges the shadow log and prints the recommendation (read-only), compaction-setup walks it interactively, and compaction-setup-apply writes the plan without prompting, optionally to the project layer via compaction-setup-project-config. Either write is REFUSED — nothing written, no directory, no backup — when the destination cannot keep the bytes: a read-only mount, or a copy the container discards. Run it on the host, or write the project layer from in here. The assess-json flag is a FORMAT, not a mode, and it accompanies either command that produces output: compaction-assess (the report as the schema_version 1 document) or compaction-setup-apply (which then prints exactly one JSON document on stdout and nothing else, for a CI job to pipe — its refusal sentence stays on stderr). It is never alone, and never with the interactive menu.`},
-	{"Supervision & safety", []string{"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues"},
-		`These two flags are mutually exclusive: pass at most one. The default (ask-for-user-approval) can be changed by adding a "permission-mode" entry to late's config.json with one of the values above.`},
+	// Two independent pairs live here, which is why the note names both: the
+	// permission-mode pair (ask-for-user-approval vs the unsupervised flag, of
+	// which yolo is only an alias) and the folder-trust pair
+	// (trust-folder vs safe-mode). Authored as ONE unwrapped paragraph —
+	// writeGroupNote does the line breaking.
+	{"Supervision & safety", []string{"ask-for-user-approval", "i-promise-i-have-backups-and-will-not-file-issues", "yolo", "trust-folder", "safe-mode"},
+		`These flags come in two mutually exclusive pairs: pass at most one from each. yolo is an alias of i-promise-i-have-backups-and-will-not-file-issues, not a third mode. trust-folder loads this folder's .late sources and remembers the choice; safe-mode ignores them and never prompts. The default (ask-for-user-approval) can be changed by adding a "permission-mode" entry to late's config.json, whose value is one of the two permission flag names above.`},
 }
 
 // commandRows is the root `Commands:` block as data rather than as padded
@@ -69,11 +74,21 @@ var flagGroups = []struct {
 // A row whose name cell is wider than helptext.NameWidth takes the next-line
 // fallback (the `plugin remove | rm | uninstall [--project] <name>` row today):
 // its name owns a line and the summary still starts at the same column, which is
-// what keeps one long verb from pushing all 27 summaries out to its width.
+// what keeps one long verb from pushing all 31 summaries out to its width.
 var commandRows = []helptext.Row{
 	{Name: "session list [-v]", Desc: "List saved sessions (-v for details)"},
 	{Name: "session load <id>", Desc: "Resume a session in the TUI (exact ID or unique prefix)"},
 	{Name: "session delete <id>", Desc: "Delete a session by ID"},
+	// The dynamic-subagent family upstream added in v2.2.0 goes right after the
+	// session family, before plugin: these verbs read and write the definition
+	// files that -inject-subagents (Subagents) turns into the orchestrator's
+	// "## Available Subagents" list, so the block lists them in the order a
+	// reader meets them — sessions, then who works on them, then what extends
+	// the binary.
+	{Name: "subagent list | ls", Desc: "List active subagents"},
+	{Name: "subagent show <name>", Desc: "Inspect a subagent's config and prompt"},
+	{Name: "subagent init [--project] <name>", Desc: "Create a starter subagent template"},
+	{Name: "subagent validate", Desc: "Validate discovered subagent files"},
 	{Name: "plugin list | ls", Desc: "List installed plugins"},
 	{Name: "plugin install | i [--project] <source>", Desc: "Install from npm, git, a local path, or a marketplace name"},
 	{Name: "plugin remove | rm | uninstall [--project] <name>", Desc: "Remove a plugin"},
@@ -119,6 +134,7 @@ func writeHelp(w io.Writer, src *flag.FlagSet) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  late [flags]")
 	fmt.Fprintln(w, "  late session <command> [args]")
+	fmt.Fprintln(w, "  late subagent <command> [args]")
 	fmt.Fprintln(w, "  late plugin <command> [args]")
 	fmt.Fprintln(w, "  late worktree <command> [args]")
 	fmt.Fprintln(w, "  late config <command> [args]")

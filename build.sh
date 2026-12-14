@@ -12,7 +12,7 @@
 #   ./build.sh --test -- ./cmd/late/...   # pass custom args to go test -race
 #
 # Knobs (environment): CONTAINER_RUNTIME (docker|podman, auto-detected),
-# LATE_BUILD_IMAGE (default golang:1.27.4-bookworm), GOMOD_CACHE_VOLUME
+# LATE_BUILD_IMAGE (default golang:1.27.5-bookworm), GOMOD_CACHE_VOLUME
 # (default late-gomod-cache), GOCACHE_VOLUME (default late-gocache),
 # VERSION (default matches the Makefile).
 
@@ -24,7 +24,7 @@ VERSION=${VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null)}
 VERSION=${VERSION:-dev}
 FORK_VERSION=${FORK_VERSION:-$(tr -d '[:space:]' < "$ROOT/FORK_VERSION" 2>/dev/null)}
 FORK_LABEL=${FORK_LABEL:-sophoro}
-LATE_BUILD_IMAGE=${LATE_BUILD_IMAGE:-golang:1.27.4-bookworm}
+LATE_BUILD_IMAGE=${LATE_BUILD_IMAGE:-golang:1.27.5-bookworm}
 GOMOD_CACHE_VOLUME=${GOMOD_CACHE_VOLUME:-late-gomod-cache}
 GOCACHE_VOLUME=${GOCACHE_VOLUME:-late-gocache}
 

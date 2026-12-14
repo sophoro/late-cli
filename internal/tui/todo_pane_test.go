@@ -75,7 +75,7 @@ func TestTodoContentLinesAlignWrappedText(t *testing.T) {
 		{Text: "A task whose description needs to wrap cleanly", Done: false},
 	}
 
-	lines := todoContentLines(todos, 24)
+	lines := todoContentLines(todos, 24, cellWidth{grapheme: true})
 	if len(lines) < 2 {
 		t.Fatalf("expected wrapped content, got %q", lines)
 	}
@@ -92,7 +92,7 @@ func TestTodoContentLinesAlignWrappedText(t *testing.T) {
 }
 
 func TestTodoContentLinesUseCompactCompletedStyle(t *testing.T) {
-	lines := todoContentLines([]common.TodoItem{{Text: "Finished", Done: true}}, 30)
+	lines := todoContentLines([]common.TodoItem{{Text: "Finished", Done: true}}, 30, cellWidth{grapheme: true})
 	rendered := strings.Join(lines, "\n")
 	if !strings.Contains(rendered, "✓") {
 		t.Fatalf("completed item has no check mark: %q", rendered)
@@ -107,13 +107,13 @@ func TestTodoMaxScrollOffset(t *testing.T) {
 	for i := range todos {
 		todos[i] = common.TodoItem{Text: "A short task"}
 	}
-	content := todoContentLines(todos, todoPaneWidth-1)
+	content := todoContentLines(todos, todoPaneWidth-1, cellWidth{grapheme: true})
 	height := 7
 	want := len(content) - (height - 2)
 	if want < 0 {
 		want = 0
 	}
-	if got := todoMaxScrollOffsetFor(todos, height); got != want {
+	if got := todoMaxScrollOffsetFor(todos, height, cellWidth{grapheme: true}); got != want {
 		t.Fatalf("max scroll offset = %d, want %d", got, want)
 	}
 }

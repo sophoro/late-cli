@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"late/internal/common"
 	appconfig "late/internal/config"
@@ -36,18 +35,37 @@ const (
 )
 
 // clipInfo shortens s to at most n columns, marking the cut with an ellipsis.
-func clipInfo(s string, n int) string {
-	return ansi.Truncate(s, n, "…")
+//
+// The cut is made with the renderer's own width method (cw, cellwidth.go): the
+// caps exist so one long endpoint host cannot take the row, and a segment cut
+// with lipgloss's grapheme count can still be painted wider than n by a
+// terminal measuring in wcwidth mode.
+func clipInfo(s string, n int, cw cellWidth) string {
+	return clipToWidth(s, n, "…", cw)
 }
 
 // infoBarSegment is one rendered piece of the row.
+//
+// Its width is deliberately NOT cached at construction: the width depends on
+// which ruler the renderer is using (cellwidth.go), and both bar rows rebuild
+// segments while they drop candidates, so a width measured next to the text
+// could outlive the text it described.
 type infoBarSegment struct {
-	text  string
-	width int
+	text string
 }
 
 func newInfoBarSegment(text string) infoBarSegment {
-	return infoBarSegment{text: text, width: lipgloss.Width(text)}
+	return infoBarSegment{text: text}
+}
+
+// width is the segment's on-screen width measured with cw, the renderer's own
+// width method. An empty segment measures 0, which is how both drop loops read
+// "this segment is gone".
+func (s infoBarSegment) width(cw cellWidth) int {
+	if s.text == "" {
+		return 0
+	}
+	return cw.of(s.text)
 }
 
 // runningSubagents counts non-root agents that are working, and those that
@@ -90,6 +108,10 @@ func (m *Model) infoBarView() string {
 		return ""
 	}
 	w := max(m.Width, 1)
+	// cw is this row's ruler: the row is padded to w by hand and drops whole
+	// segments to fit, so measuring with lipgloss while bubbletea is in wcwidth
+	// mode drops the wrong segments and still wraps (cellwidth.go).
+	cw := m.cellWidth()
 	now := time.Now()
 
 	bg := func(c color.Color) lipgloss.Style {
@@ -107,10 +129,10 @@ func (m *Model) infoBarView() string {
 	// endpoint host in front of it is the first thing to go when space runs
 	// out.
 	host, name := m.focusedModelInfo()
-	bareModel := strong.Render(clipInfo(name, infoBarModelMax))
+	bareModel := strong.Render(clipInfo(name, infoBarModelMax, cw))
 	fullModel := bareModel
 	if host != "" {
-		fullModel = value.Render(clipInfo(host, infoBarHostMax)) + label.Render(" · ") + bareModel
+		fullModel = value.Render(clipInfo(host, infoBarHostMax, cw)) + label.Render(" · ") + bareModel
 	}
 
 	// Approval mode: always shown, loud when nothing asks first.
@@ -172,17 +194,17 @@ func (m *Model) infoBarView() string {
 	}
 
 	avail := max(1, w-2) // one column of padding on each side
-	sepW := lipgloss.Width(sep)
+	sepW := cw.of(sep)
 	layoutWidth := func() int {
 		total := 0
 		for i, c := range candidates {
 			if i > 0 {
 				total += sepW
 			}
-			total += c.seg.width
+			total += c.seg.width(cw)
 		}
-		if right.width > 0 {
-			total += infoBarGap + right.width
+		if rw := right.width(cw); rw > 0 {
+			total += infoBarGap + rw
 		}
 		return total
 	}
@@ -197,7 +219,7 @@ func (m *Model) infoBarView() string {
 			candidates[0].seg = newInfoBarSegment(bareModel)
 			continue
 		}
-		if right.width > 0 {
+		if right.width(cw) > 0 {
 			right = infoBarSegment{}
 			continue
 		}
@@ -218,11 +240,11 @@ func (m *Model) infoBarView() string {
 		parts[i] = c.seg.text
 	}
 	left := strings.Join(parts, sep)
-	gap := max(0, avail-lipgloss.Width(left)-right.width)
+	gap := max(0, avail-cw.of(left)-right.width(cw))
 	row := " " + left + strings.Repeat(" ", gap) + right.text + " "
 
-	row = ansi.Truncate(row, w, "…")
-	if rw := ansi.StringWidth(row); rw < w {
+	row = clipToWidth(row, w, "…", cw)
+	if rw := cw.of(row); rw < w {
 		row += lipgloss.NewStyle().Background(appBgColor).Render(strings.Repeat(" ", w-rw))
 	}
 	return row

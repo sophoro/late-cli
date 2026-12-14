@@ -1,0 +1,151 @@
+# Upstream Sync: v2.2.0
+
+Review record of merging upstream [`mlhher/late-cli`](https://github.com/mlhher/late-cli)
+`main` at `fd72b71` (release `v2.2.0`) into `sophoro/late-cli`. It states what
+landed, every place the merge deliberately diverges from upstream, what the
+user will notice, and what is still owed.
+
+## Scope and method
+
+| | |
+| --- | --- |
+| Merge base | `7cc08b6` |
+| Upstream head | `fd72b71` — 23 commits, 83 files since the merge base |
+| Fork position before merge | 119 commits ahead |
+| Conflicted paths | 20 content conflicts plus 2 modify/delete (`README.zh-CN.md`, `docs/quickstart.zh-CN.md`), all resolved by hand |
+| Shape | one merge commit on branch `sync/upstream-2.2.0`, created with `git merge --no-ff --no-commit upstream/main`; local `main` then fast-forwarded to it |
+| Pushed | nothing — the merge is local only |
+
+### Version result
+
+| Knob | Before | After |
+| --- | --- | --- |
+| `VERSION` | `2.1.1` | `2.2.0` |
+| `FORK_VERSION` | `13` | `13` (deliberately unchanged, see deviation 2) |
+| `late --version` | `2.1.1+sophoro.13` | `2.2.0+sophoro.13` |
+
+## Upstream work accepted
+
+Everything below is in the tree and adapted to the fork's structure, not
+grafted in blindly.
+
+| Change | Lands as | Fork adaptation |
+| --- | --- | --- |
+| Dynamic subagents (#165) | `internal/subagent` (spec / loader / registry), `late subagent list\|show\|init\|validate`, Markdown agent files under `<config>/late/subagents` and `.late/subagents`, built-ins at `internal/assets/subagents/{coder,researcher}.md` | Upstream deleted `assets.SubagentConfig` / `assets.GetSubagents()`. The fork's spawn-argument validator was retyped onto `subagent.Spec`; `cmd/late/config_models.go` was rebuilt over `subagent.BuiltInSpecs()`; `internal/agent/agent.go` now funnels four constructors through one body so no path can lose the fork's `SubagentOptions{Store, Notes, Recall}`; the fork spawn path calls `NewSubagentOrchestratorWithRegistryAndOptions` |
+| Folder trust gate (#169) | `internal/trust`, `cmd/late/project_trust.go`, `internal/tui/trustgate.go`, `--trust-folder`, env `LATE_TRUST_EPHEMERAL` | Untrusted folders stop reading project-local `.late` state (plugins, skills, `mcp_config.json`, allowlists) |
+| Message menu | menu with copy / copy code block / rewind, double-click guard, VTE and layout width sync, `internal/tui/cellwidth.go` | See deviation 4 |
+| `/rewind-compose` (#171) | new slash command | See known gaps |
+| Queued messages preempt pending tool calls (#172) | orchestrator queue behaviour | Rewritten to keep the fork's queue invariant, see deviation 6 |
+| Auto-switch view on spawn (#163) | TUI view switch | — |
+| MCP bootstrap gate (#164) | startup gate | — |
+| `--limit-orchestrator-as-planner` (#166) | new flag with `<!-- planner -->` / `<!-- default -->` prompt blocks | Flags registered in the fork's help tables, see invariants |
+| `--yolo` alias, suppress-thinking registry fix | flag + registry | — |
+| `late-podman` updates | `--nvidia`, `-e LATE_TRUST_EPHEMERAL=1`, trust-by-default with `--safe-mode` suppression, `VTE_VERSION` passthrough | Re-landed by hand on the fork's much larger script; the fork's exec line keeps no `--i-promise…` flag |
+| Misc | `SECURITY.md`, `assets/late-icon.svg`, README/docs refresh, Go 1.27.5 bumps in CI and devcontainer | Docs are English-only, see deviation 3 |
+
+## Deviations from upstream
+
+Each of these is a deliberate non-adoption of upstream's resolution, with the
+reason.
+
+1. **`go.mod` keeps `go 1.27.4`.** CI, `.devcontainer/Dockerfile` and
+   `build.sh`'s `LATE_BUILD_IMAGE` moved to `golang:1.27.5-bookworm`, but the
+   local toolchain is go1.27.4 with `GOTOOLCHAIN=local`, so a `1.27.5`
+   directive fails every local build; a newer Go still satisfies a lower
+   directive. The new direct dep `github.com/charmbracelet/ultraviolet` is
+   accepted.
+2. **Fork file-based versioning wins.** Upstream's `Makefile VERSION?=2.2.0`
+   line was rejected in favour of the `VERSION` / `FORK_VERSION` /
+   `FORK_LABEL` files. `make bump-upstream U=2.2.0` was deliberately *not*
+   used — it resets `FORK_VERSION` to `1`. The mandatory `make bump-fork` was
+   waived for this change at the operator's instruction.
+3. **English-only docs.** Upstream's updated `README.zh-CN.md` and
+   `docs/quickstart.zh-CN.md` were deleted (the fork went English-only
+   earlier); upstream's new `README.ja.md` and `docs/quickstart.ja.md` were
+   not adopted.
+4. **One double-click owner.** Transcript double-click is owned by the message
+   menu (copy / copy code block / rewind), with the fork's block-copy as
+   fallback — one click-bookkeeping field set instead of two competing ones.
+5. **Model-picker commit path kept.** The fork's off-`Update` commit path
+   stays, avoiding a documented `p.Send` self-deadlock, instead of upstream's
+   inline `config.SaveConfig`.
+6. **Bootstrap-gate queue preserved.** Upstream's stop branch cleared
+   `pendingMsgs`; it was rewritten to preserve the queue, per the fork's
+   `internal/orchestrator/base_execute_guard_test.go` invariant.
+7. **`cmd/late/main.go` parses under `ContinueOnError` and decides itself.**
+   The stdlib `-h` handling exited before the new trust validation could run.
+   Contradictory `--trust-folder --safe-mode` now exits 1 with an error, an
+   unknown flag exits 2, `-h` exits 0.
+8. **Fork surfaces survive.** `/status`, `/config`, `/expand`, `/todos`,
+   `/timestamps`, the compaction bar and `late expand|recover|project` all
+   survive; `ViewState` keeps fork ordering with upstream's `ViewSubagents`
+   appended last.
+
+## Two invariants that drove whole-file resolutions
+
+- **Every CLI help surface renders through `internal/helptext`.** Descriptions
+  at column 38, each registered flag listed exactly once, no `Other:` section,
+  no hand-padded literals. Upstream's raw `Fprintln` command blocks and its
+  padded `subagent` usage therefore became row tables.
+- **`internal/config/docs_test.go` machine-checks `docs/config-reference.md`.**
+  Both sides' key rows had to be carried, not just upstream's.
+
+## User-visible consequences
+
+- **Approval grants are re-prompted once.** Grants are keyed to the upstream
+  base version, so entries saved under `2.1.1` in
+  `.late/allowed_commands.json` / `.late/allowed_tools.json` and the global
+  equivalents stop matching after this bump
+  (`internal/tool/permissions.go`, `isEntryValid`). Nothing is deleted and
+  there is no migration — the user is simply re-prompted once per rule.
+- **Folder trust.** A one-time folder-trust prompt per project, with
+  `--trust-folder` / `--safe-mode`; `late-podman` trusts the mounted folder
+  for the run without persisting it.
+- **Subagent definitions change format.** Old JSON definitions are replaced by
+  Markdown files; a built-in name cannot be overridden.
+
+## Known gaps / follow-ups
+
+- **`/rewind-compose` lacks the fork's stale-index protection.** It uses
+  upstream's `rewindEntriesFromHistory`, which does not skip the fork's
+  eviction-marker rows, has no `CompactionRunning` guard and no
+  history-generation reset. Follow-up: port those three onto that path.
+- **`test/late-mock-llm-test.sh` fails 3 scenarios — pre-existing.** `ctx400`
+  expects a >10% request shrink while the guard gives ~8.9% (assertion at
+  `test/late-mock-llm-test.sh:472`); `profiled` and `gateway` expect an
+  elided-pointer in output. Verified pre-existing by building the pre-merge
+  tree read-only via `git archive`, which reproduces all three. Not
+  merge-caused; not fixed here.
+- **`GOOS=windows go vet ./...` fails** on fork-only
+  `internal/recovery/journal_test.go:874` (`syscall.Stat_t`) — pre-existing.
+- **`gofmt -l` lists 7 files**, including upstream's
+  `internal/tui/messagemenu.go`, which is already misformatted upstream.
+
+## Verification record
+
+All of this was run on the resolved merge.
+
+| Check | Result |
+| --- | --- |
+| `go build ./...` | clean |
+| `go vet ./...` | clean |
+| `go test ./... -count=1` | all 25 packages ok |
+| Upstream's new suites confirmed running | cellwidth 7, messagemenu 11, trustgate 13, vtecompat 3, rewind_compose 8, subagents 3, base_queue 1, skills_gate 3, `internal/subagent` 8, `internal/trust` 11 |
+| `go test -race` | clean on tui / orchestrator / tool / agent / config / cmd-late |
+| `./test/late-podman-test.sh` | 76 pass / 0 fail |
+| Help surfaces (`-h`, `config help`, `subagent -h`, `expand -h`, `recover -h`, `project -h`, `session -h`, `worktree -h`, `plugin -h`) | no tabs, no trailing whitespace, descriptions at column 38, no `Other:` section, every new flag listed once |
+| `late subagent list\|validate\|show coder` | OK |
+| `make build` + `./bin/late --version` | stamps the composed fork version |
+
+## How to redo this sync
+
+1. Fetch upstream and branch from `main`.
+2. `git merge --no-ff --no-commit upstream/main`.
+3. Resolve with these rules: keep the `Makefile` ours; keep docs English-only;
+   re-land the `late-podman` deltas by hand; append new `ViewState` values
+   last; add flags to `flagGroups` / `commandRows` rather than printing them.
+4. `go build ./... && go test ./... -count=1`.
+5. Bump `VERSION` only — leave `FORK_VERSION` alone.
+6. Commit with `--no-verify`: the `.githooks` pre-commit hook would otherwise
+   bump `FORK_VERSION`.
+7. Fast-forward `main`.

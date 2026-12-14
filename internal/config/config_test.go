@@ -601,6 +601,67 @@ func TestResolveSaveSubagentHistories(t *testing.T) {
 	}
 }
 
+func TestResolveAutoSwitchViewOnSpawn(t *testing.T) {
+	tests := []struct {
+		name        string
+		cfg         *Config
+		cliExplicit bool
+		cliValue    bool
+		want        bool
+	}{
+		{
+			name:        "explicit flag on wins over config off",
+			cfg:         &Config{AutoSwitchViewOnSpawn: false},
+			cliExplicit: true,
+			cliValue:    true,
+			want:        true,
+		},
+		{
+			name:        "explicit flag off wins over config on",
+			cfg:         &Config{AutoSwitchViewOnSpawn: true},
+			cliExplicit: true,
+			cliValue:    false,
+			want:        false,
+		},
+		{
+			name:        "no flag uses config on",
+			cfg:         &Config{AutoSwitchViewOnSpawn: true},
+			cliExplicit: false,
+			cliValue:    false,
+			want:        true,
+		},
+		{
+			name:        "no flag uses config off",
+			cfg:         &Config{AutoSwitchViewOnSpawn: false},
+			cliExplicit: false,
+			cliValue:    false,
+			want:        false,
+		},
+		{
+			name:        "no flag and nil config defaults to off",
+			cfg:         nil,
+			cliExplicit: false,
+			cliValue:    false,
+			want:        false,
+		},
+		{
+			name:        "explicit flag on with nil config",
+			cfg:         nil,
+			cliExplicit: true,
+			cliValue:    true,
+			want:        true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ResolveAutoSwitchViewOnSpawn(tt.cfg, tt.cliExplicit, tt.cliValue); got != tt.want {
+				t.Fatalf("ResolveAutoSwitchViewOnSpawn() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestConfig_GetModelForAgent(t *testing.T) {
 	cfg := &Config{
 		Models: []ModelSetting{
@@ -2360,5 +2421,39 @@ func TestConfig_SubagentSummaryKeysJSON(t *testing.T) {
 	}
 	if got := back.ResolveSubagentSummaryPercent(); got != 45 {
 		t.Errorf("ResolveSubagentSummaryPercent() = %d, want the parsed 45", got)
+	}
+}
+
+func TestResolveVTECompat(t *testing.T) {
+	env := func(kv map[string]string) EnvLookup {
+		return func(k string) (string, bool) { v, ok := kv[k]; return v, ok }
+	}
+	vte := map[string]string{"VTE_VERSION": "7800"}
+	tests := []struct {
+		name    string
+		cfg     *Config
+		cli     string
+		env     map[string]string
+		want    bool
+		wantErr bool
+	}{
+		{name: "auto without VTE", want: false},
+		{name: "auto in VTE", env: vte, want: true},
+		{name: "empty VTE_VERSION is not VTE", env: map[string]string{"VTE_VERSION": ""}, want: false},
+		{name: "config off beats auto", cfg: &Config{VTECompat: "off"}, env: vte, want: false},
+		{name: "config on outside VTE", cfg: &Config{VTECompat: "on"}, want: true},
+		{name: "env beats config", cfg: &Config{VTECompat: "off"}, env: map[string]string{"LATE_VTE_COMPAT": "on"}, want: true},
+		{name: "flag beats env", cli: "off", env: map[string]string{"LATE_VTE_COMPAT": "on", "VTE_VERSION": "1"}, want: false},
+		{name: "case and spaces", cli: " ON ", want: true},
+		{name: "invalid falls back to auto", cli: "yes", env: vte, want: true, wantErr: true},
+		{name: "invalid config falls back to auto", cfg: &Config{VTECompat: "maybe"}, want: false, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ResolveVTECompat(tt.cfg, tt.cli, env(tt.env))
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Fatalf("ResolveVTECompat() = %v, %v; want %v, err=%v", got, err, tt.want, tt.wantErr)
+			}
+		})
 	}
 }

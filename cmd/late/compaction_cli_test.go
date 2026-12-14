@@ -571,8 +571,14 @@ func TestCompactionSetupDiagnosticCheckOrderInMain(t *testing.T) {
 		t.Fatal(`main.go must validate the compaction setup command line early as ` + "`if problems := validateCompactionSetupFlags(compactionSetupFlags{…}); len(problems) > 0 {…}`")
 	}
 
-	// AFTER flag.Parse (nothing is known before it) …
+	// AFTER flag.Parse (nothing is known before it). main() may parse through
+	// flag.CommandLine directly — that is the same parse, just with the
+	// package's exit-on-error shortcut for an undefined -h taken back so the
+	// early rules are still heard — so either spelling is the anchor.
 	parse := strings.Index(src, "flag.Parse()")
+	if parse < 0 {
+		parse = strings.Index(src, "flag.CommandLine.Parse(")
+	}
 	if parse < 0 {
 		t.Fatal("main.go's flag.Parse() is gone — update this test's anchor")
 	}

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	appconfig "late/internal/config"
 )
@@ -189,6 +188,11 @@ func (m *Model) compactionBarView() string {
 	}
 	w := max(m.Width, 1)
 	avail := max(1, w-2)
+	// cw is this row's ruler (cellwidth.go): the compaction row pads itself to
+	// w and drops whole segments to fit, so every measure here — separators,
+	// segment widths, the final clip — has to be the renderer's, not lipgloss's
+	// grapheme count.
+	cw := m.cellWidth()
 
 	bg := func(c color.Color) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(c).Background(appBgColor)
@@ -199,7 +203,7 @@ func (m *Model) compactionBarView() string {
 	good := statusSuccessStyle
 	accent := bg(primaryColor).Bold(true)
 	sep := dim.Render("  ·  ")
-	sepW := lipgloss.Width(sep)
+	sepW := cw.of(sep)
 
 	hp := m.CompactionHandoffPercent
 	if hp == 0 {
@@ -276,7 +280,7 @@ func (m *Model) compactionBarView() string {
 				reason = "backend unavailable"
 			}
 			candidates = append(candidates, barSeg{
-				newInfoBarSegment(warn.Render("⚠ " + clipInfo(reason, compactionBarReasonMaxCols))),
+				newInfoBarSegment(warn.Render("⚠ " + clipInfo(reason, compactionBarReasonMaxCols, cw))),
 				10,
 			})
 		}
@@ -379,15 +383,15 @@ func (m *Model) compactionBarView() string {
 			if i > 0 {
 				total += sepW
 			}
-			total += c.seg.width
+			total += c.seg.width(cw)
 		}
-		if right.width > 0 {
-			total += compactionBarGap + right.width
+		if rw := right.width(cw); rw > 0 {
+			total += compactionBarGap + rw
 		}
 		return total
 	}
 	for layoutWidth() > avail {
-		if right.width > 0 {
+		if right.width(cw) > 0 {
 			right = infoBarSegment{}
 			continue
 		}
@@ -408,10 +412,10 @@ func (m *Model) compactionBarView() string {
 		parts[i] = c.seg.text
 	}
 	left := strings.Join(parts, sep)
-	gap := max(0, avail-lipgloss.Width(left)-right.width)
+	gap := max(0, avail-cw.of(left)-right.width(cw))
 	row := bg(appBgColor).Render(" ") + left + bg(appBgColor).Render(strings.Repeat(" ", gap)) + right.text + bg(appBgColor).Render(" ")
-	row = ansi.Truncate(row, w, "…")
-	if rw := ansi.StringWidth(row); rw < w {
+	row = clipToWidth(row, w, "…", cw)
+	if rw := cw.of(row); rw < w {
 		row += bg(appBgColor).Render(strings.Repeat(" ", w-rw))
 	}
 	return row
