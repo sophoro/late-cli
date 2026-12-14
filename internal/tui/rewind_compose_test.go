@@ -98,6 +98,17 @@ func runEditorCommand(t *testing.T, command tea.Cmd) tea.Msg {
 	return finishEditorRun(t, executable, callback)
 }
 
+// HistoryGen makes the shared rewind mock report a history generation, so the
+// stale-history re-check in the rewind-compose finish handler is exercised
+// instead of inert: historyGenFor (update.go) reports (0, false) for an
+// orchestrator without this method, and every guard gated on it then declines
+// to fire. A real session counts every mutation of its history; the mock's only
+// mutable state is its history slice, so its length stands in for that counter —
+// the generation moves exactly when a test moves the history, which is what the
+// refuse-if-moved tests below perform. Tests that leave the history alone see a
+// generation that never changes, so their behaviour is unchanged.
+func (o *rewindRecorder) HistoryGen() uint64 { return uint64(len(o.history)) }
+
 func TestRewindCompose_DispatchOpensComposeRewind(t *testing.T) {
 	m, _ := menuTestModel(t)
 	m.Input.SetValue("/rewind-compose")
@@ -284,5 +295,89 @@ func TestRewindCompose_ComposeRegression(t *testing.T) {
 	}
 	if len(m.RewindEntries) != 0 {
 		t.Fatalf("rewind entries = %+v, want none", m.RewindEntries)
+	}
+}
+
+// TestRewindCompose_FinishedMessageAfterHistoryShiftRefuses pins the last
+// re-validation in the compose flow: the index was picked before $EDITOR opened,
+// and an editor can stay open for minutes. If the history moved meanwhile,
+// truncating at the pinned index would drop the wrong turn, so the finish handler
+// refuses — the composed text goes back into the input and the picker stays open
+// for a fresh target, instead of rewinding or erroring out.
+func TestRewindCompose_FinishedMessageAfterHistoryShiftRefuses(t *testing.T) {
+	m, orch := menuTestModel(t)
+	m.Input.SetValue("/rewind-compose")
+	pressKeyForCommand(m, tea.Key{Code: tea.KeyEnter})
+
+	// Precondition: the open pinned the live generation of the history the
+	// entries were built from — without it the re-check cannot fire at all.
+	if !m.RewindHasHistoryGen || m.RewindHistoryGen != orch.HistoryGen() {
+		t.Fatalf("precondition: pinned generation = (%d, has=%v), want the live %d",
+			m.RewindHistoryGen, m.RewindHasHistoryGen, orch.HistoryGen())
+	}
+
+	// A turn lands while $EDITOR is open, so index 2 no longer names the prompt
+	// the user picked.
+	orch.history = append(orch.history, client.ChatMessage{Role: "user", Content: client.TextContent("a turn landed during the edit")})
+	historyLen := len(orch.history)
+
+	feedMessageToModel(m, rewindComposeFinishedMsg{index: 2, content: "edited prompt"})
+
+	if len(orch.rewound) != 0 {
+		t.Fatalf("rewound = %v, want none after the history moved", orch.rewound)
+	}
+	if len(orch.history) != historyLen {
+		t.Fatalf("history length = %d, want the untruncated %d", len(orch.history), historyLen)
+	}
+	if got := m.Input.Value(); got != "edited prompt" {
+		t.Fatalf("input = %q, want the composed text back so it is not lost", got)
+	}
+	const wantToast = "history changed while the editor was open — nothing was rewound; pick a target again"
+	if !m.ToastWarning || m.ToastMessage != wantToast {
+		t.Fatalf("toast = (%q, warning=%v), want %q", m.ToastMessage, m.ToastWarning, wantToast)
+	}
+	if m.Mode != ViewRewind {
+		t.Fatalf("mode = %v, want ViewRewind so the target can be picked again", m.Mode)
+	}
+}
+
+// TestRewindCompose_FinishedMessageAppliesForkResets pins what the fork adds on
+// top of the upstream rewind once the editor closes cleanly: the picker's pinned
+// generation is dropped (the next picker re-pins it) and the one-shot 413
+// payload-recovery compaction is re-armed — exactly like /new and the /rewind
+// Enter path — so rolling back to a smaller history does not leave a 413
+// permanent.
+func TestRewindCompose_FinishedMessageAppliesForkResets(t *testing.T) {
+	m, orch := menuTestModel(t)
+	m.Input.SetValue("/rewind-compose")
+	pressKeyForCommand(m, tea.Key{Code: tea.KeyEnter})
+
+	epochBefore := m.compactionEpoch
+	// Burn the one-shot recovery guard and leave the picker holding a pinned
+	// generation, so both resets are observable.
+	m.GetAgentState(m.Focused.ID()).PayloadRecoveryUsed = true
+	m.RewindHasHistoryGen = true
+
+	feedMessageToModel(m, rewindComposeFinishedMsg{index: 2, content: "edited prompt"})
+
+	// The rewind itself must have happened: the resets are its tail, not a
+	// substitute for it.
+	if len(orch.rewound) != 1 || orch.rewound[0] != 2 {
+		t.Fatalf("rewound = %v, want [2]", orch.rewound)
+	}
+	if len(orch.history) != 2 {
+		t.Fatalf("history length = %d, want 2 after truncation", len(orch.history))
+	}
+	if m.compactionEpoch != epochBefore+1 {
+		t.Fatalf("compactionEpoch = %d, want %d so a superseded compaction result is dropped", m.compactionEpoch, epochBefore+1)
+	}
+	if m.RewindHasHistoryGen {
+		t.Fatal("RewindHasHistoryGen survived the rewind; the next picker must pin afresh")
+	}
+	if m.RewindHistoryGen != 0 {
+		t.Fatalf("RewindHistoryGen = %d, want 0", m.RewindHistoryGen)
+	}
+	if m.GetAgentState(m.Focused.ID()).PayloadRecoveryUsed {
+		t.Fatal("a rewind must re-arm the one-shot 413 payload-recovery guard")
 	}
 }

@@ -298,6 +298,122 @@ func TestAdversarial_PC04(t *testing.T) {
 	}
 }
 
+// TestAdversarial_PC04Compose verifies INV-PERSIST-03 on the compose path:
+// /rewind-compose pins the generation of the history its entries were built
+// from, so an eviction that shifts indices while the picker is open refreshes
+// the targets instead of handing $EDITOR — and then history — an index that
+// names a different message. Twin of TestAdversarial_PC04.
+func TestAdversarial_PC04Compose(t *testing.T) {
+	advWithTempSessionDirTUI(t)
+	sess := advSampleSession(10)
+	root := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess, nil, 0)
+	m := NewModel(root, nil, &config.Config{})
+	m.SetSize(80, 24)
+	m.Renderer = m.GetRenderer(80)
+
+	m.Input.SetValue("/rewind-compose")
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if m.Mode != ViewRewind || !m.RewindCompose || len(m.RewindEntries) < 3 {
+		t.Fatalf("expected ViewRewind in compose mode with >=3 entries, got mode=%v compose=%v len=%d",
+			m.Mode, m.RewindCompose, len(m.RewindEntries))
+	}
+	// (a) The picker pins the live generation of the history it was built from.
+	pinned, pinnedOK := historyGenFor(m.Focused)
+	if !m.RewindHasHistoryGen || !pinnedOK {
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): /rewind-compose opened without pinning a history generation (RewindHasHistoryGen=%v, orchestrator exposes HistoryGen=%v)",
+			m.RewindHasHistoryGen, pinnedOK)
+	}
+	if m.RewindHistoryGen != pinned {
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): pinned generation %d, live generation %d at open", m.RewindHistoryGen, pinned)
+	}
+	targetEntry := m.RewindEntries[len(m.RewindEntries)-1]
+
+	// Evict oldest turns while the compose picker is open, shifting indices!
+	if _, err := sess.EvictOldestTurns(session.NewCompactStore(), 500); err != nil {
+		t.Fatalf("EvictOldestTurns: %v", err)
+	}
+	postEvictLen := len(root.History())
+
+	// Press Enter in the compose picker: the stale index must NOT be applied,
+	// and it must not reach $EDITOR either — the entries refresh instead.
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if m.Err == nil && len(root.History()) != postEvictLen {
+		// If it succeeded without error, verify it refreshed targets instead of truncating at a shifted index.
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): compose picker Enter applied stale index %d after EvictOldestTurns shifted history (new len=%d, want %d)",
+			targetEntry.Index, len(root.History()), postEvictLen)
+	}
+	if m.Err != nil {
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): compose picker Enter failed with stale index %d error=%v instead of refreshing/detecting epoch",
+			targetEntry.Index, m.Err)
+	}
+	if cmd != nil {
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): compose picker Enter launched $EDITOR from stale index %d instead of refreshing the targets", targetEntry.Index)
+	}
+	if m.Mode != ViewRewind || !strings.Contains(m.ToastMessage, "refreshed") {
+		t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): stale Enter left mode=%v toast=%q, want the picker open with a refreshed-targets warning", m.Mode, m.ToastMessage)
+	}
+
+	// Sub-check: eviction marker messages must not appear as compose targets.
+	sess3 := advSampleSession(10)
+	if _, err := sess3.EvictOldestTurns(session.NewCompactStore(), 500); err != nil {
+		t.Fatalf("EvictOldestTurns: %v", err)
+	}
+	root3 := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess3, nil, 0)
+	m3 := NewModel(root3, nil, &config.Config{})
+	m3.SetSize(80, 24)
+	m3.Input.SetValue("/rewind-compose")
+	updated3, _ := m3.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m3 = updated3.(Model)
+	for _, entry := range m3.RewindEntries {
+		if strings.HasPrefix(entry.Content, session.EvictionMarkerPrefix) {
+			t.Fatalf("INV-PERSIST-03 violated (PC-04 compose): /rewind-compose exposed synthetic eviction marker %q as rewind target", entry.Content)
+		}
+	}
+}
+
+// TestAdversarial_PC03Compose verifies INV-TEA-02 on the compose path: the
+// /rewind-compose picker must be refused while CompactionRunning is true, so a
+// run that evicts turns cannot shift the indices under the picker (and, on this
+// path, carry them into $EDITOR). Twin of TestAdversarial_PC03_TUI.
+func TestAdversarial_PC03Compose(t *testing.T) {
+	advWithTempSessionDirTUI(t)
+	sess := advSampleSession(6)
+	root := orchestrator.NewBaseOrchestrator(common.MainAgentID, sess, nil, 0)
+	m := NewModel(root, nil, &config.Config{})
+	m.SetSize(80, 24)
+	m.Renderer = m.GetRenderer(80)
+	m.Compactor = okRunner(session.CompactionReport{TokensSaved: 100})
+
+	m.Input.SetValue("/jev-compact-context")
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if !m.CompactionRunning {
+		t.Fatal("expected CompactionRunning=true")
+	}
+
+	m.Input.SetValue("/rewind-compose")
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if m.Mode == ViewRewind {
+		t.Fatalf("INV-TEA-02 violated (PC-03 compose): /rewind-compose opened the picker while CompactionRunning=true (len=%d)", len(root.History()))
+	}
+	if len(m.RewindEntries) != 0 {
+		t.Fatalf("INV-TEA-02 violated (PC-03 compose): /rewind-compose built rewind entries while CompactionRunning=true: %+v", m.RewindEntries)
+	}
+	if m.RewindCompose {
+		t.Fatal("INV-TEA-02 violated (PC-03 compose): /rewind-compose armed compose mode while CompactionRunning=true")
+	}
+	const wantStatus = "cannot rewind while a context compaction is running — try again when it finishes"
+	if got := m.GetAgentState(m.Focused.ID()).StatusText; got != wantStatus {
+		t.Fatalf("INV-TEA-02 violated (PC-03 compose): StatusText = %q, want %q", got, wantStatus)
+	}
+	if len(root.History()) != 6 {
+		t.Fatalf("INV-TEA-02 violated (PC-03 compose): history truncated while CompactionRunning=true (len=%d, want 6)", len(root.History()))
+	}
+}
+
 // TestAdversarial_PC07 verifies INV-TEA-05: Update() during submitMessage must not
 // block for >25ms waiting on s.historyMu held by CompactContext across scorer I/O.
 func TestAdversarial_PC07(t *testing.T) {

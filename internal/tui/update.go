@@ -684,7 +684,44 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			m.Err = msg.err
 			return m, nil
 		}
-		return m, m.rewindTo(msg.index, msg.content)
+		// The index was picked before $EDITOR opened and an editor can stay open
+		// for minutes, so re-validate here — this is the last point where a
+		// shifted history can still be caught. A compaction that ran meanwhile, or
+		// any other change to the history, would truncate the wrong turn (see
+		// INV-PERSIST-03 at the /rewind and /rewind-compose open paths).
+		curGen, hasGen := historyGenFor(m.Focused)
+		if m.CompactionRunning || (m.RewindHasHistoryGen && hasGen && curGen != m.RewindHistoryGen) {
+			// Refuse rather than guess: the composed text goes back into the input
+			// and the picker stays open, so the user re-picks a target (the Enter
+			// handler refreshes stale entries on its own).
+			m.Input.Reset()
+			m.Input.SetValue(msg.content)
+			m.Input.CursorEnd()
+			m.Mode = ViewRewind
+			m.ToastMessage = "history changed while the editor was open — nothing was rewound; pick a target again"
+			m.ToastWarning = true
+			m.ToastExpireTime = time.Now().UnixMilli() + 3000
+			m.updateViewport()
+			return m, tea.Tick(3*time.Second, func(time.Time) tea.Msg { return clearToastMsg{} })
+		}
+		cmd := m.rewindTo(msg.index, msg.content)
+		if cmd == nil {
+			// rewindTo recorded m.Err and left the picker open.
+			return m, nil
+		}
+
+		// The fork's resets on top of rewindTo, neither of which rewindTo knows
+		// about: the picker's pinned history generation, and — exactly like /new —
+		// re-arming the one-shot 413 payload-recovery compaction, so a conversation
+		// that already burned its recovery pass does not keep a 413 permanent even
+		// after the user rolled back to a smaller history.
+		m.RewindHistoryGen = 0
+		m.RewindHasHistoryGen = false
+		m.compactionEpoch++
+
+		m.GetAgentState(m.Focused.ID()).PayloadRecoveryUsed = false
+
+		return m, tea.Batch(cmd, refreshHistoryTokensCmd(m.Focused, m.compactionEpoch))
 	}
 	if msg, ok := msg.(PluginChangeMsg); ok {
 		m.SetPluginCommands(msg.Commands)
@@ -1324,30 +1361,6 @@ func composeInEditor(text string, done func(error, string) tea.Msg) (tea.Cmd, er
 		}
 		return done(nil, strings.TrimRight(string(data), "\r\n"))
 	}), nil
-}
-
-// rewindEntriesFromHistory builds the rewind picker's entries from a
-// conversation history: one entry per user message, indexed by its position
-// in the history. Messages whose content is empty in both UI and raw form
-// and that carry no attached files are skipped.
-func rewindEntriesFromHistory(history []client.ChatMessage) []RewindEntry {
-	var entries []RewindEntry
-	for idx, msg := range history {
-		if msg.Role == "user" {
-			content := strings.TrimSpace(msg.Content.UIString())
-			if content == "" {
-				content = strings.TrimSpace(msg.Content.String())
-			}
-			if content == "" && len(msg.AttachedFiles) == 0 {
-				continue
-			}
-			entries = append(entries, RewindEntry{
-				Index:   idx,
-				Content: content,
-			})
-		}
-	}
-	return entries
 }
 
 func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
@@ -2361,7 +2374,18 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				if s := m.GetAgentState(m.Focused.ID()); s.State != StateIdle && s.State != StateContextWarning {
 					return m, m.toast("wait until the agent is idle to rewind", true)
 				}
-				entries := rewindEntriesFromHistory(m.Focused.History())
+				// INV-PERSIST-03, same as /rewind above: a rewind truncates history
+				// by INDEX, so the picker is refused while a compaction can evict
+				// turns under it, and the generation of the history the entries were
+				// built from is pinned. The compose path needs this even more than
+				// /rewind, because the index is then carried across an open $EDITOR.
+				if m.CompactionRunning {
+					m.GetAgentState(m.Focused.ID()).StatusText = "cannot rewind while a context compaction is running — try again when it finishes"
+					m.updateViewport()
+					return m, nil
+				}
+				gen, hasGen := historyGenFor(m.Focused)
+				entries := buildRewindEntries(m.Focused.History())
 				if len(entries) == 0 {
 					m.ToastMessage = "no messages to rewind to"
 					m.ToastWarning = false
@@ -2373,6 +2397,8 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 					return m, clearCmd
 				}
 				m.RewindEntries = entries
+				m.RewindHistoryGen = gen
+				m.RewindHasHistoryGen = hasGen
 				m.RewindIndex = len(entries) - 1 // Default to last user message
 				m.RewindCompose = true
 				m.Mode = ViewRewind
