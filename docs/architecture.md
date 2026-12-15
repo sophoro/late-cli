@@ -8,12 +8,6 @@ Standard coding agents accumulate codebase scans, compiler traces, file dumps, a
 
 Late splits planning from execution: the **Lead Orchestrator** retains only high-level plans, architectural decisions, and verified results. All intermediate execution noise is absorbed and discarded inside isolated, disposable worker contexts.
 
-<div align="center">
-  <br/>
-  <img src="../assets/workflow.jpg" alt="Late Architecture: Main Orchestrator routing to ephemeral subagents with automatic context destruction">
-  <br/>
-</div>
-
 ---
 
 ## Core Components

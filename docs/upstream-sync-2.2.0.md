@@ -117,6 +117,13 @@ reason.
   is kept in the input and nothing is truncated, with a warning toast.
   Upstream's `rewindEntriesFromHistory` helper was deleted as dead code.
   Implementation: `internal/tui/update.go`; see post-merge fork changes.
+- **Working-tree leftovers from upstream renames — closed.** `fd72b71`'s
+  subagent rename and `5fe402a`'s image deletion recorded the removals but left
+  five pre-rename copies on disk untracked, two of them still embedded by
+  `//go:embed prompts/*.md` at `internal/assets/assets.go:5`. All five were
+  byte-identical to the blobs git had already deleted, so they are gone from
+  disk with no commit and no `FORK_VERSION` bump, and `docs/architecture.md`'s
+  stale image reference went with them. See post-merge fork changes.
 - **`test/late-mock-llm-test.sh` fails 3 scenarios — pre-existing.** `ctx400`
   expects a >10% request shrink while the guard gives ~8.9% (assertion at
   `test/late-mock-llm-test.sh:472`); `profiled` and `gateway` expect an
@@ -178,6 +185,58 @@ push-time ledger entry:
 This docs-only commit does not bump again — the hook skips
 `docs/` and `*.md`.
 
+### Working-tree leftovers from upstream renames
+
+`fd72b71 feat: dynamic subagents (#165)` renamed
+`internal/assets/prompts/instruction-coding.md` to
+`internal/assets/subagents/coder.md` and `instruction-researcher.md` to
+`subagents/researcher.md`, and deleted
+`internal/assets/subagents/subagent-coder.json` and
+`subagent-researcher.json`. The renames and deletions were recorded, but the
+four pre-rename copies survived on disk as untracked files. Each was confirmed
+byte-identical to the blob git deleted, so nothing was lost.
+
+The stranded prompt files were not inert.
+`//go:embed prompts/*.md subagents/*.md` (`internal/assets/assets.go:5`) takes
+every `prompts/*.md` on disk, so both were embedded into every stamped binary
+although no code reads them — `cmd/late/main.go:840` reads only
+`prompts/instruction-orchestrator.md`. The `.json` files never entered the
+embed: the pattern takes `*.md`, and `subagent.BuiltInSpecs`
+(`internal/subagent/loader.go`) filters `.md` as well, so they were inert.
+After the removal, `go list -f '{{.EmbedFiles}}' ./internal/assets` lists
+exactly `prompts/instruction-orchestrator.md`,
+`prompts/section-plain-language.md`, `subagents/coder.md` and
+`subagents/researcher.md`. An out-of-tree A/B build of the same tree, with and
+without the four files restored, measured 4,136 bytes coming out of the binary.
+
+**No commit was possible for these removals.** The files were untracked, so
+their removal stages nothing, and there was no commit to attach a bump to.
+`AGENTS.md`'s mandatory `make bump-fork` therefore did not apply: it covers
+tracked code changes, and the hook skips `docs/` and `*.md` regardless.
+`FORK_VERSION` stays `14`.
+
+`assets/workflow.jpg` was the same kind of leftover — the byte-identical copy
+of the blob `5fe402a docs: align readme with updates` deleted (md5
+`addd4bc80192d138a3bf0a077794b783`, 2,001,182 bytes, still recoverable at
+`5fe402a^:assets/workflow.jpg`). The tracked doc `docs/architecture.md` still
+had an `<img src="../assets/workflow.jpg">` block at line 13, so the
+architecture page rendered a broken image upstream; that block is now deleted
+from the doc (6 lines removed, 0 added) and the JPEG is deleted from disk.
+`git grep workflow.jpg` now matches no tracked file.
+
+The consequence is stated honestly: the two untracked Chinese pages still on
+disk (`README.zh-CN.md`, `docs/architecture.zh-CN.md` — duplicates of the
+archived copies in `.sync-backup/`, retired by `3ec9e5c`) also reference that
+JPEG, so they show a broken image locally, exactly as their `.sync-backup`
+twins already did. They are deliberately out of scope.
+
+Verification: `go build ./...`, `go vet ./...` and `make build` clean;
+`./bin/late --version` still `2.2.0+sophoro.14`; `./bin/late subagent list`
+still lists both built-ins; `./bin/late subagent show coder` resolves
+`embedded:subagents/coder.md`; `./bin/late subagent validate` reports 2 active
+subagents, 0 warnings; `go test ./internal/subagent/ -count=1` and
+`go test ./cmd/late/ -count=1` pass.
+
 ## How to redo this sync
 
 1. Fetch upstream and branch from `main`.
@@ -185,8 +244,20 @@ This docs-only commit does not bump again — the hook skips
 3. Resolve with these rules: keep the `Makefile` ours; keep docs English-only;
    re-land the `late-podman` deltas by hand; append new `ViewState` values
    last; add flags to `flagGroups` / `commandRows` rather than printing them.
-4. `go build ./... && go test ./... -count=1`.
-5. Bump `VERSION` only — leave `FORK_VERSION` alone.
-6. Commit with `--no-verify`: the `.githooks` pre-commit hook would otherwise
+4. Check for stranded working-tree copies — an upstream rename or deletion
+   records the removal but can leave the file on disk untracked:
+
+   ```bash
+   git ls-files -o --exclude-standard | while read -r f; do
+     d=$(git log --diff-filter=D --oneline -1 -- "$f" 2>/dev/null | head -1)
+     [ -n "$d" ] && echo "LEFTOVER: $f  <= $d"
+   done
+   ```
+
+   The check also flags files that are deliberately kept out of git — the
+   retired `*.zh-CN.md` trio — so those are read, not deleted.
+5. `go build ./... && go test ./... -count=1`.
+6. Bump `VERSION` only — leave `FORK_VERSION` alone.
+7. Commit with `--no-verify`: the `.githooks` pre-commit hook would otherwise
    bump `FORK_VERSION`.
-7. Fast-forward `main`.
+8. Fast-forward `main`.
