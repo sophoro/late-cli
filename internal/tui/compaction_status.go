@@ -144,7 +144,7 @@ func (m *Model) compactionViewFor(id string) compactionAgentView {
 	var v compactionAgentView
 	// Both-empty must NOT light the badge: a model with no recorded owner and
 	// no focused agent (startup, tests, a torn-down tab) would otherwise match
-	// "" == "" and paint "jev compacting…" on nothing.
+	// "" == "" and paint "jev compacting..." on nothing.
 	owner := m.compactionRunAgentID()
 	v.Running = owner != "" && id != "" && owner == id
 	if s, ok := m.AgentStates[id]; ok && s != nil {
@@ -202,7 +202,11 @@ func (m *Model) compactionBarView() string {
 	warn := statusWarningStyle
 	good := statusSuccessStyle
 	accent := bg(primaryColor).Bold(true)
-	sep := dim.Render("  ·  ")
+	// Punctuation rule for this row: a pipe " | " means NEXT ENTRY, a comma
+	// means MORE ABOUT THIS ENTRY. Anything joined with the pipe below is a
+	// separate entry; anything describing one entry stays on a comma so it can
+	// never be misread as a boundary.
+	sep := dim.Render(" | ")
 	sepW := cw.of(sep)
 
 	hp := m.CompactionHandoffPercent
@@ -218,7 +222,7 @@ func (m *Model) compactionBarView() string {
 	agent := m.compactionViewFor(focusedID)
 
 	// The mode badge is per agent. When the children resolved a DIFFERENT mode
-	// from the root, both are named — `jev shadow (main) · enabled (subagents)`
+	// from the root, both are named — `jev shadow (main), enabled (subagents)`
 	// — because printing one mode for the whole process would misreport at
 	// least one agent, and the difference (report-only root, applying children)
 	// is exactly what a user needs to see before trusting a token-savings
@@ -227,7 +231,9 @@ func (m *Model) compactionBarView() string {
 	subWord := f.subagentModeWord()
 	subBadge := ""
 	if subWord != "" {
-		subBadge = dim.Render(" · ") + compactionModeStyle(f.SubagentMode, dim, good).Render(subWord+" (subagents)")
+		// Comma, not pipe: both agent classes are ONE entry (see the rule at
+		// `sep`), so the badge reads `jev enabled (main), shadow (subagents)`.
+		subBadge = dim.Render(", ") + compactionModeStyle(f.SubagentMode, dim, good).Render(subWord+" (subagents)")
 	}
 	modeBadge := func(word string, style lipgloss.Style) string {
 		if subBadge == "" {
@@ -253,19 +259,19 @@ func (m *Model) compactionBarView() string {
 		var badge string
 		switch {
 		case agent.Running:
-			badge = accent.Render("jev compacting…")
+			badge = accent.Render("jev compacting...")
 		case m.Compactor == nil:
-			badge = warn.Render("jev ⚠ no backend")
+			badge = warn.Render("jev ! no backend")
 		case f.Degraded:
-			badge = warn.Render("jev ⚠ fail-open")
+			badge = warn.Render("jev ! fail-open")
 		case f.LastErr != "":
-			badge = warn.Render("jev ⚠ error")
+			badge = warn.Render("jev ! error")
 		case m.JevAutocompact && agent.Disarmed:
-			badge = warn.Render("jev ⚠ disarmed")
+			badge = warn.Render("jev ! disarmed")
 		default:
 			// One branch for both modes: compactionModeWord/Style reproduce the
 			// two historical renderings exactly ("jev shadow" muted, "jev enabled"
-			// green) and add "(main) · <subagent mode> (subagents)" only when the
+			// green) and add "(main), <subagent mode> (subagents)" only when the
 			// children resolved a different mode.
 			badge = modeBadge(compactionModeWord(f.Mode), compactionModeStyle(f.Mode, dim, good))
 		}
@@ -279,8 +285,13 @@ func (m *Model) compactionBarView() string {
 			if reason == "" {
 				reason = "backend unavailable"
 			}
+			// Clipped with the ASCII tail, NOT clipInfo: row 3 must contain only
+			// cells every font measures as one column, and clipInfo's ellipsis
+			// tail is U+2026 — East-Asian-Ambiguous, two cells wide in some
+			// fonts, which overflows m.Width and wraps the row. Rows 1 and 2
+			// keep clipInfo; they are out of scope.
 			candidates = append(candidates, barSeg{
-				newInfoBarSegment(warn.Render("⚠ " + clipInfo(reason, compactionBarReasonMaxCols, cw))),
+				newInfoBarSegment(warn.Render("! " + clipToWidth(reason, compactionBarReasonMaxCols, "...", cw))),
 				10,
 			})
 		}
@@ -292,16 +303,16 @@ func (m *Model) compactionBarView() string {
 		}
 		if f.Backend != "" {
 			candidates = append(candidates, barSeg{
-				newInfoBarSegment(val.Render(f.Backend)),
+				newInfoBarSegment(val.Render(compactionBackendLabel(f.Backend))),
 				6,
 			})
 		}
 		if f.TokensSaved > 0 || f.SegmentsElided > 0 || f.StoreSize > 0 || f.Runs > 0 {
 			var parts []string
 			if f.TokensSaved > 0 {
-				s := "−" + m.formatTokenCount(f.TokensSaved)
+				s := "-" + m.formatTokenCount(f.TokensSaved)
 				if f.SegmentsElided > 0 {
-					s += fmt.Sprintf("·%d", f.SegmentsElided)
+					s += fmt.Sprintf("/%d", f.SegmentsElided)
 				}
 				parts = append(parts, good.Render(s))
 			} else if f.SegmentsElided > 0 {
@@ -340,7 +351,7 @@ func (m *Model) compactionBarView() string {
 		if f.Decisions > 0 {
 			shadowTxt := fmt.Sprintf("cand %s (%d%%)", m.formatTokenCount(f.Decisions), f.ElidedDecisions*100/f.Decisions)
 			if f.Expands > 0 {
-				shadowTxt += fmt.Sprintf(" · exp %d", f.Expands)
+				shadowTxt += fmt.Sprintf(", exp %d", f.Expands)
 			}
 			candidates = append(candidates, barSeg{newInfoBarSegment(val.Render(shadowTxt)), 3})
 		}
@@ -366,7 +377,7 @@ func (m *Model) compactionBarView() string {
 		}
 
 		if f.Threshold > 0 {
-			rightText = dim.Render("thr " + strconv.FormatFloat(f.Threshold, 'g', -1, 64) + " · /compaction")
+			rightText = dim.Render("thr " + strconv.FormatFloat(f.Threshold, 'g', -1, 64) + ", /compaction")
 		} else {
 			rightText = dim.Render("/compaction")
 		}
@@ -414,11 +425,32 @@ func (m *Model) compactionBarView() string {
 	left := strings.Join(parts, sep)
 	gap := max(0, avail-cw.of(left)-right.width(cw))
 	row := bg(appBgColor).Render(" ") + left + bg(appBgColor).Render(strings.Repeat(" ", gap)) + right.text + bg(appBgColor).Render(" ")
-	row = clipToWidth(row, w, "…", cw)
+	row = clipToWidth(row, w, "...", cw)
 	if rw := cw.of(row); rw < w {
 		row += bg(appBgColor).Render(strings.Repeat(" ", w-rw))
 	}
 	return row
+}
+
+// compactionBackendShort is row 3's abbreviated scorer name: the full backend
+// string plus the separator around it costs a droppable candidate's worth of
+// columns. Unknown names print verbatim — a scorer added later must never be
+// shown under a name it did not choose. "offline" and "stale" stay out of the
+// table on purpose: they are already short, and shortening "offline" would make
+// the scorer read as the "jev off" badge.
+var compactionBackendShort = map[string]string{
+	"typesafe":   "tsafe",
+	"openrouter": "router",
+	"gateway":    "gw",
+}
+
+// compactionBackendLabel is the scorer name row 3 prints: the abbreviation the
+// backend chose, or the name itself when it has none.
+func compactionBackendLabel(name string) string {
+	if short, ok := compactionBackendShort[name]; ok {
+		return short
+	}
+	return name
 }
 
 // humanBytes formats a BYTE count for the compaction bar ("512 B", "12.1 KB",

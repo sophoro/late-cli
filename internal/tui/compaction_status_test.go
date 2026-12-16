@@ -72,7 +72,9 @@ func TestCompactionBarStatusAndInfoBarsStayClean(t *testing.T) {
 
 	line1 := ansi.Strip(m.statusBarView())
 	line2 := ansi.Strip(m.infoBarView())
-	for _, unwanted := range []string{"jev", "compacting", "shadow·", "handoff"} {
+	// "shadow" is the row-3 mode word; it used to be probed as "shadow·" because
+	// the row joined its segments with a middot, and row 3 prints no middot now.
+	for _, unwanted := range []string{"jev", "compacting", "shadow", "handoff"} {
 		if strings.Contains(line1, unwanted) {
 			t.Errorf("line 1 statusBarView leaked %q: %q", unwanted, line1)
 		}
@@ -82,7 +84,7 @@ func TestCompactionBarStatusAndInfoBarsStayClean(t *testing.T) {
 	}
 
 	line3 := plainCompactionBar(m)
-	for _, want := range []string{"jev compacting…", "stale", "−4k·12", "store 8", "runs 3", "frozen 10", "auto 95%", "handoff 80%", "handoffs 2", "thr 0.35", "/compaction"} {
+	for _, want := range []string{"jev compacting...", "stale", "-4k/12", "store 8", "runs 3", "frozen 10", "auto 95%", "handoff 80%", "handoffs 2", "thr 0.35", "/compaction"} {
 		if !strings.Contains(line3, want) {
 			t.Errorf("line 3 compactionBarView missing %q: %q", want, line3)
 		}
@@ -117,7 +119,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 		m := newCompactionBarModel(t)
 		m.Compactor = nil
 		m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled}
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ no backend") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev ! no backend") {
 			t.Fatalf("got %q, want no-backend badge", got)
 		}
 	})
@@ -135,7 +137,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 			Runs:        3,
 		}
 		plain := plainCompactionBar(m)
-		if !strings.Contains(plain, "jev ⚠ fail-open") || !strings.Contains(plain, "⚠ auth rejected") {
+		if !strings.Contains(plain, "jev ! fail-open") || !strings.Contains(plain, "! auth rejected") {
 			t.Fatalf("degraded line 3 dropped badge or reason: %q", plain)
 		}
 	})
@@ -154,14 +156,14 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 		}
 
 		m.Focused = root
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev ! disarmed") {
 			t.Fatalf("expected the root's own disarmed badge while the root is focused: %q", got)
 		}
 
 		m.GetAgentState(root.ID()).AutocompactDisarmed = false
 		m.GetAgentState(child.ID()).AutocompactDisarmed = true
 		m.Focused = child
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev ! disarmed") {
 			t.Fatalf("each agent reports its own arm, so a disarmed subagent must badge its own tab: %q", got)
 		}
 	})
@@ -174,7 +176,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 
 		m.beginCompactionRun(root.ID())
 		m.Focused = root
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 			t.Fatalf("the run's own tab must show the in-flight badge: %q", got)
 		}
 		m.Focused = child
@@ -183,7 +185,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 		}
 
 		m.beginCompactionRun(child.ID())
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 			t.Fatalf("the badge must move to the new owner's tab: %q", got)
 		}
 		m.Focused = root
@@ -211,7 +213,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 		m.CompactionRunning = true // no beginCompactionRun: compactionOwnerID stays empty
 
 		m.Focused = root
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 			t.Fatalf("an ownerless run must badge the root tab: %q", got)
 		}
 		m.Focused = child
@@ -224,7 +226,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 	// stored per agent and rendered only while that agent is focused.
 	t.Run("expand hint is per agent", func(t *testing.T) {
 		m, root, child := twoTabCompactionModel(t)
-		m.GetAgentState(root.ID()).ExpandHint = "3 archived runs · /expand to list them"
+		m.GetAgentState(root.ID()).ExpandHint = "3 archived, /expand"
 
 		m.Focused = root
 		if got := plainCompactionBar(m); !strings.Contains(got, "archived") {
@@ -235,7 +237,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 			t.Fatalf("a subagent tab must not advertise pointers from another agent's transcript: %q", got)
 		}
 
-		m.GetAgentState(child.ID()).ExpandHint = "1 archived run · /expand to list them"
+		m.GetAgentState(child.ID()).ExpandHint = "1 archived, /expand"
 		if got := plainCompactionBar(m); !strings.Contains(got, "archived") {
 			t.Fatalf("the child's own hint must render on the child's tab: %q", got)
 		}
@@ -252,7 +254,7 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 			Tripwires:       2,
 		}
 		plain := plainCompactionBar(m)
-		for _, want := range []string{"jev shadow", "tripped 2", "offline", "cand 1k (32%) · exp 3"} {
+		for _, want := range []string{"jev shadow", "tripped 2", "offline", "cand 1k (32%), exp 3"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("shadow line 3 missing %q: %q", want, plain)
 			}
@@ -260,12 +262,15 @@ func TestCompactionBarStatesAndPriority(t *testing.T) {
 	})
 }
 
-func TestCompactionBarSingleLineWidthAndBackgroundInvariant(t *testing.T) {
-	m := newCompactionBarModel(t)
-	m.JevAutocompact = true
-	m.JevAutocompactPercent = 95
-
-	states := []struct {
+// compactionBarWidthStates is the shared row-3 state table: one entry per badge
+// branch plus the fullest rows the bar can render. A function rather than a
+// package var, so each test owns its copy.
+func compactionBarWidthStates() []struct {
+	name    string
+	running bool
+	facts   CompactionFacts
+} {
+	return []struct {
 		name    string
 		running bool
 		facts   CompactionFacts
@@ -277,7 +282,19 @@ func TestCompactionBarSingleLineWidthAndBackgroundInvariant(t *testing.T) {
 		{"shadow", false, CompactionFacts{Mode: config.CompactionModeShadow, Backend: "offline", Decisions: 1234, ElidedDecisions: 500, Expands: 4}},
 		{"enabled", false, CompactionFacts{Mode: config.CompactionModeEnabled, Backend: "stale", TokensSaved: 987_654, SegmentsElided: 42, StoreSize: 99, Runs: 7, FrozenPrefix: 24, Handoffs: 3, Threshold: 0.35}},
 	}
+}
 
+func TestCompactionBarSingleLineWidthAndBackgroundInvariant(t *testing.T) {
+	m := newCompactionBarModel(t)
+	m.JevAutocompact = true
+	m.JevAutocompactPercent = 95
+
+	states := compactionBarWidthStates()
+
+	// Row 3 now prints only printable ASCII (TestCompactionBarIsFontPortable
+	// pins that), so lipgloss's grapheme count and cellwidth.go's wcwidth ruler
+	// agree on every rune: this equality measures the layout rather than passing
+	// by luck on a glyph whose width depends on the reader's font.
 	for _, w := range []int{24, 50, 80, 120, 180} {
 		m.SetSize(w, 30)
 		for _, st := range states {
@@ -296,6 +313,182 @@ func TestCompactionBarSingleLineWidthAndBackgroundInvariant(t *testing.T) {
 			if other := strings.Count(row, "48;") - strings.Count(row, "48;2;11;12;14"); other != 0 {
 				t.Fatalf("width %d state %q: non-appBgColor background sequence count=%d", w, st.name, other)
 			}
+		}
+	}
+}
+
+// Row 3 pays for the scorer name out of a budget that is already short, so it
+// prints the abbreviation the backend chose instead of the raw config string.
+// Unknown names print VERBATIM — a scorer added later must never be shown under
+// a name it did not choose.
+func TestCompactionBarScorerIsAbbreviated(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"typesafe", "tsafe"},
+		{"openrouter", "router"},
+		{"gateway", "gw"},
+		{"offline", "offline"}, // already short, and "offl" would read as the "jev off" badge
+		{"stale", "stale"},
+		{"whatever", "whatever"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			m := newCompactionBarModel(t)
+			m.Width = 160
+			m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled, Backend: tc.in}
+
+			plain := plainCompactionBar(m)
+			if !strings.Contains(plain, tc.want) {
+				t.Fatalf("scorer %q must render as %q: %q", tc.in, tc.want, plain)
+			}
+			// The point of the table: the row must not pay for the long name.
+			if tc.want != tc.in && strings.Contains(plain, tc.in) {
+				t.Errorf("scorer %q printed its long form, which costs a droppable segment's worth of columns: %q", tc.in, plain)
+			}
+		})
+	}
+}
+
+// TestCompactionBarIsFontPortable is the guard for "every entry renders with the
+// font in use". The marks this row used to print — · U+00B7, − U+2212,
+// … U+2026, ⚠ U+26A0 — are East-Asian-Ambiguous or emoji-capable, so a font
+// or a CJK-configured locale that draws one of them two cells wide makes the row
+// consume more columns than the budget cellwidth.go measured, and the terminal
+// wraps it: exactly the failure class internal/tui/cellwidth.go exists to
+// prevent. Printable ASCII is the one range every font and locale agrees is a
+// single cell, so row 3 now prints nothing else.
+func TestCompactionBarIsFontPortable(t *testing.T) {
+	m := newCompactionBarModel(t)
+	m.JevAutocompact = true
+	m.JevAutocompactPercent = 95
+
+	for _, w := range []int{80, 120, 180} {
+		m.SetSize(w, 30)
+		for _, st := range compactionBarWidthStates() {
+			m.CompactionRunning = st.running
+			m.Compaction = st.facts
+			for _, r := range plainCompactionBar(m) {
+				if r < 0x20 || r > 0x7e {
+					t.Fatalf("width %d state %q: row 3 prints U+%04X, which no ruler in this repo can promise is one cell wide", w, st.name, r)
+				}
+			}
+		}
+	}
+}
+
+// The row's real budget, measured rather than asserted: the smallest terminal
+// width at which a fully loaded row still shows EVERY entry. Abbreviating the
+// scorer and the /expand hint is what moved that figure — the same row printed
+// with the retired vocabulary needed 239 columns.
+func TestCompactionBarEveryEntryRendersOnOneLine(t *testing.T) {
+	facts := CompactionFacts{
+		Mode:            config.CompactionModeEnabled,
+		Backend:         "openrouter",
+		TokensSaved:     987_654,
+		SegmentsElided:  42,
+		StoreSize:       99,
+		StoreBytes:      12_378_368,
+		Runs:            7,
+		FrozenPrefix:    24,
+		Decisions:       1234,
+		ElidedDecisions: 400,
+		Expands:         3,
+		Tripwires:       2,
+		Handoffs:        3,
+		Threshold:       0.35,
+	}
+	wants := []string{
+		"jev enabled", "tripped 2", "router", "-987k/42", "store 99",
+		"retained 11.8 MB", "runs 7", "3 archived, /expand", "frozen 24",
+		"cand 1k (32%), exp 3", "auto 95%", "handoff 80%", "handoffs 3",
+		"thr 0.35, /compaction",
+	}
+
+	m := newCompactionBarModel(t)
+	m.JevAutocompact = true
+	m.JevAutocompactPercent = 95
+	m.GetAgentState(m.Focused.ID()).ExpandHint = "3 archived, /expand"
+
+	// firstWidthShowingEverything walks up from 150 and returns the first width
+	// at which the drop loop has given nothing up.
+	firstWidthShowingEverything := func(t *testing.T, wants []string) int {
+		t.Helper()
+		var missing []string
+		for w := 150; w <= 260; w++ {
+			m.SetSize(w, 30)
+			plain := plainCompactionBar(m)
+			missing = missing[:0]
+			for _, want := range wants {
+				if !strings.Contains(plain, want) {
+					missing = append(missing, want)
+				}
+			}
+			if len(missing) == 0 {
+				return w
+			}
+		}
+		m.SetSize(260, 30)
+		t.Fatalf("no width in 150..260 shows every entry, still missing %v: %q", missing, plainCompactionBar(m))
+		return 0
+	}
+
+	m.Compaction = facts
+	if got := firstWidthShowingEverything(t, wants); got > 210 {
+		t.Errorf("fully loaded single-mode row needs width %d, want <= 210 (measured 196 with the comma joins; the same row printed with the retired vocabulary needed 239)", got)
+	} else {
+		t.Logf("every entry (single mode) fits from width %d", got)
+	}
+
+	// The two-mode badge doubles the first segment: "jev enabled" (11 columns)
+	// becomes "jev enabled (main), shadow (subagents)" (38), so +27 — and the
+	// measured row below moves by exactly that. The comma is what keeps it 27 and
+	// not 28: both agent classes are ONE entry, and ", " costs one column less
+	// than the entry separator.
+	twoMode := facts
+	twoMode.SubagentMode = config.CompactionModeShadow
+	m.Compaction = twoMode
+	twoModeWants := append([]string(nil), wants...)
+	// The comma is pinned INSIDE the badge, so a pipe cannot come back: matching
+	// the whole badge as one string is what says "one entry", and it is what the
+	// bar actually emits (style boundaries vanish under ansi.Strip).
+	twoModeWants[0] = "jev enabled (main), shadow (subagents)"
+	if got := firstWidthShowingEverything(t, twoModeWants); got > 250 {
+		t.Errorf("fully loaded two-mode row needs width %d, want <= 250 (measured 223; the comma-joined badge accounts for 27 of it)", got)
+	} else {
+		t.Logf("every entry (two-mode badge) fits from width %d", got)
+	}
+
+	// The two entries a 120-column window used to lose. The drop loop sacrifices
+	// the RIGHT-hand segment before any candidate, so the /expand hint and the
+	// threshold only coexist while the rest of the row is inside 92 columns: this
+	// fixture's left side is 84 now where the retired 38-column hint plus the
+	// 10-column scorer made it 114 and cost the threshold. (Auto-compact is off
+	// here for the same reason: `auto <p>%` is one more candidate out of the
+	// same 92.)
+	narrow := newCompactionBarModel(t)
+	narrow.SetSize(120, 30)
+	narrow.GetAgentState(narrow.Focused.ID()).ExpandHint = "3 archived, /expand"
+	narrow.Compaction = CompactionFacts{
+		Mode: config.CompactionModeEnabled, Backend: "openrouter",
+		TokensSaved: 987_654, SegmentsElided: 42, StoreSize: 99, Runs: 7, Threshold: 0.35,
+	}
+	plain120 := plainCompactionBar(narrow)
+	for _, want := range []string{"3 archived, /expand", "thr 0.35"} {
+		if !strings.Contains(plain120, want) {
+			t.Errorf("width 120 lost %q: %q", want, plain120)
+		}
+	}
+
+	// At 60 columns the row is down to the badge and the reason: the reason is
+	// keep = 10, the last candidate the drop loop gives up, so a degraded backend
+	// still says why at any width.
+	degraded := facts
+	degraded.Degraded = true
+	degraded.Reason = "scoring backend timeout"
+	m.Compaction = degraded
+	m.SetSize(60, 30)
+	plain60 := plainCompactionBar(m)
+	for _, want := range []string{"jev ! fail-open", "! scoring backend timeout"} {
+		if !strings.Contains(plain60, want) {
+			t.Errorf("width 60 degraded row lost %q: %q", want, plain60)
 		}
 	}
 }
@@ -350,7 +543,7 @@ func TestCompactionStatusMsgStoresFactsVerbatim(t *testing.T) {
 	}
 
 	plain := plainCompactionBar(next)
-	if !strings.Contains(plain, "jev ⚠ fail-open") || !strings.Contains(plain, "handoffs 3") {
+	if !strings.Contains(plain, "jev ! fail-open") || !strings.Contains(plain, "handoffs 3") {
 		t.Errorf("rendered bar after push = %q", plain)
 	}
 
@@ -421,11 +614,14 @@ func TestCompactionBarRetainedBytesOnlyWhenKnown(t *testing.T) {
 }
 
 // compactionBadgeOf extracts the badge — the FIRST segment of the rendered bar,
-// split on the bar's own two-space separator. The two-mode badge's inner
-// separator is a single-spaced " · ", so it survives the split intact.
+// split on the bar's own " | " separator, which is now unambiguously the ENTRY
+// separator: the two-mode badge joins its two halves with a comma
+// (`jev shadow (main), enabled (subagents)`), so a two-mode badge comes back
+// whole here rather than split in two. It is still only ever called by the
+// modes-agree pin below, whose cases all render a single badge word.
 func compactionBadgeOf(t *testing.T, m Model) string {
 	t.Helper()
-	return strings.TrimSpace(strings.Split(plainCompactionBar(m), "  ·  ")[0])
+	return strings.TrimSpace(strings.Split(plainCompactionBar(m), " | ")[0])
 }
 
 // dimBadgeStyle reproduces the badge's muted rendering (the bar's local `dim`
@@ -449,7 +645,10 @@ func TestCompactionBarBadgeNamesBothModes(t *testing.T) {
 
 	m.Compaction = CompactionFacts{Mode: config.CompactionModeShadow, SubagentMode: config.CompactionModeEnabled}
 	plain := plainCompactionBar(m)
-	for _, want := range []string{"jev shadow (main)", "enabled (subagents)"} {
+	// The whole badge as one string: the two halves are ONE entry, so they are
+	// joined with a comma (" | " would claim a second entry and the badge would
+	// split in two under the bar's own separator).
+	for _, want := range []string{"jev shadow (main), enabled (subagents)"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("root-shadow / subagent-enabled bar missing %q: %q", want, plain)
 		}
@@ -458,7 +657,7 @@ func TestCompactionBarBadgeNamesBothModes(t *testing.T) {
 	// The other way round: applying root, report-only children.
 	m.Compaction = CompactionFacts{Mode: config.CompactionModeEnabled, SubagentMode: config.CompactionModeShadow}
 	plain = plainCompactionBar(m)
-	for _, want := range []string{"jev enabled (main)", "shadow (subagents)"} {
+	for _, want := range []string{"jev enabled (main), shadow (subagents)"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("root-enabled / subagent-shadow bar missing %q: %q", want, plain)
 		}
@@ -466,7 +665,7 @@ func TestCompactionBarBadgeNamesBothModes(t *testing.T) {
 
 	// An off root with applying children is the same class of blend.
 	m.Compaction = CompactionFacts{Mode: config.CompactionModeOff, SubagentMode: config.CompactionModeEnabled}
-	if plain = plainCompactionBar(m); !strings.Contains(plain, "jev off (main)") || !strings.Contains(plain, "enabled (subagents)") {
+	if plain = plainCompactionBar(m); !strings.Contains(plain, "jev off (main), enabled (subagents)") {
 		t.Errorf("root-off / subagent-enabled bar must show both: %q", plain)
 	}
 

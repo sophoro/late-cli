@@ -55,7 +55,7 @@ func TestTabSwitchRerendersPerAgentCompactionState(t *testing.T) {
 
 	m.GetAgentState(root.ID()).AutocompactDisarmed = true
 
-	if got := plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
+	if got := plainCompactionBar(m); !strings.Contains(got, "jev ! disarmed") {
 		t.Fatalf("the root's own disarmed trigger must badge the root tab: %q", got)
 	}
 
@@ -65,12 +65,12 @@ func TestTabSwitchRerendersPerAgentCompactionState(t *testing.T) {
 	m.beginCompactionRun(root.ID())
 	// Deliberate, and the reason the disarm assertion moves below: the badge
 	// switch is FIRST-MATCH-WINS, so while a pass is in flight the in-flight
-	// badge occupies the slot and "jev ⚠ disarmed" is not rendered even though
+	// badge occupies the slot and "jev ! disarmed" is not rendered even though
 	// the root's trigger is still disarmed. Pinning that here means a later
 	// reader cannot mistake the missing disarm badge for a leak — and the
 	// subagent's silence below is measured against a bar that really does carry
 	// a run badge somewhere.
-	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 		t.Fatalf("the run's own tab must show the in-flight badge: %q", got)
 	} else if strings.Contains(got, "disarmed") {
 		t.Fatalf("the in-flight badge must replace the disarm badge on the owner's tab, not stack with it: %q", got)
@@ -100,7 +100,7 @@ func TestTabSwitchRerendersPerAgentCompactionState(t *testing.T) {
 	// The run is still in flight across the round trip: the owner's badge comes
 	// back, which is only possible because focus is a lookup key and never the
 	// run's identity.
-	if got = plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+	if got = plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 		t.Fatalf("tabbing away and back must not lose the root's in-flight badge: %q", got)
 	}
 
@@ -111,7 +111,7 @@ func TestTabSwitchRerendersPerAgentCompactionState(t *testing.T) {
 	if m.CompactionRunning || m.compactionOwnerID != "" {
 		t.Fatalf("endCompactionRun must clear the guard and the owner together, got %v/%q", m.CompactionRunning, m.compactionOwnerID)
 	}
-	if got = plainCompactionBar(m); !strings.Contains(got, "jev ⚠ disarmed") {
+	if got = plainCompactionBar(m); !strings.Contains(got, "jev ! disarmed") {
 		t.Fatalf("tabbing away and back must not lose the root's own disarm: %q", got)
 	}
 
@@ -213,7 +213,7 @@ func TestNewConversationClearsPerAgentExpandHint(t *testing.T) {
 
 	for _, o := range []common.Orchestrator{root, child} {
 		s := m.GetAgentState(o.ID())
-		s.ExpandHint = "3 archived runs · /expand to list them"
+		s.ExpandHint = "3 archived, /expand"
 		s.AutocompactDisarmed = true
 	}
 
@@ -248,7 +248,7 @@ func TestNewConversationClearsPerAgentExpandHint(t *testing.T) {
 //     session, so both must belong to the root (beginCompactionRun(m.Root.ID()))
 //     even while a subagent is focused. Attributing them to the focused tab
 //     would blame a subagent for the orchestrator's full context window — and
-//     would put the "compacting…" badge on a tab that is not being rewritten.
+//     would put the "compacting..." badge on a tab that is not being rewritten.
 //
 // Reading only the badge would pin none of this (a swap of m.Focused.ID() and
 // m.Root.ID() at these three sites would keep every other test green), so the
@@ -295,7 +295,7 @@ func TestCompactionRunOwnerFollowsTheDispatchingAgent(t *testing.T) {
 		if next.compactionOwnerID != child.ID() {
 			t.Fatalf("a pass started on the subagent tab must be owned by that tab, got %q, want %q", next.compactionOwnerID, child.ID())
 		}
-		if got := plainCompactionBar(next); !strings.Contains(got, "jev compacting…") {
+		if got := plainCompactionBar(next); !strings.Contains(got, "jev compacting...") {
 			t.Fatalf("the dispatching tab must show its own in-flight badge: %q", got)
 		}
 		// And the badge must NOT also appear on the root: one run, one tab.
@@ -332,7 +332,7 @@ func TestCompactionRunOwnerFollowsTheDispatchingAgent(t *testing.T) {
 			t.Fatalf("a root-triggered pass must not badge the focused subagent tab: %q", got)
 		}
 		m.Focused = root
-		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+		if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 			t.Fatalf("the root tab must carry its own trigger's badge: %q", got)
 		}
 
@@ -414,7 +414,7 @@ func TestCompactionBarDoesNotCreateAgentStates(t *testing.T) {
 	// The owner's own render too: the root lookup is the one that used to call
 	// GetAgentState unconditionally.
 	m.Focused = root
-	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 		t.Fatalf("the root tab must show its own in-flight badge: %q", got)
 	}
 
@@ -451,7 +451,7 @@ func TestCompactionResultClearsTheRunOwner(t *testing.T) {
 	// result lands — and the tab that ends up showing the completion status is
 	// not the root, which is the case a stale owner would otherwise keep painting.
 	m.beginCompactionRun(child.ID())
-	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting…") {
+	if got := plainCompactionBar(m); !strings.Contains(got, "jev compacting...") {
 		t.Fatalf("precondition: the owner's tab must show the badge before the result: %q", got)
 	}
 

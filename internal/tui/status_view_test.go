@@ -37,8 +37,16 @@ func TestStatusCommandListed(t *testing.T) {
 //
 // The second half is the reverse direction: ↩, ▸ and shadow·N belong to a
 // pre-row-3 design and were purged from the docs; the page must not resurrect
-// them. Note what is deliberately NOT asserted here — "stored" — because the
-// page legitimately says "restored".
+// them. The guard now also pins row 3 to the ASCII-only vocabulary — ⚠, − and
+// the "… /expand to list them" hint are retired forms, and the marks row 3 used
+// to print (·, ⚠, −, …) are East-Asian-Ambiguous or emoji-capable, so a font
+// drawing one of them two cells wide makes the measured budget smaller than the
+// columns the terminal consumes, the row overflows m.Width, and the terminal
+// wraps it. The check runs over the row-3 section and the prose that explains
+// it rather than the whole page, because row 1 still prints ⚠ legitimately
+// ("⚠ coder #0 needs approval · tab to switch") and rows 1-2 keep their ·
+// separators. Note what is deliberately NOT asserted here — "stored" — because
+// the page legitimately says "restored".
 func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 	page := strings.Join(statusGlossaryLines(), "\n")
 
@@ -56,11 +64,11 @@ func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 		"turn 1m42s",
 		"/infobar",
 		// row 3, the compaction badges
-		"jev compacting…",
-		"jev ⚠ no backend",
-		"jev ⚠ fail-open",
-		"jev ⚠ error",
-		"jev ⚠ disarmed",
+		"jev compacting...",
+		"jev ! no backend",
+		"jev ! fail-open",
+		"jev ! error",
+		"jev ! disarmed",
 		"jev shadow",
 		"jev enabled",
 		"jev off",
@@ -68,6 +76,11 @@ func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 		"(subagents)",
 		// row 3, the compaction segments
 		"tripped <N>",
+		// row 3 prints the abbreviated scorer, so the page must carry both
+		// halves: what the row shows and the full name behind it.
+		"tsafe",
+		"router",
+		"gw",
 		"typesafe",
 		"openrouter",
 		"gateway",
@@ -76,14 +89,20 @@ func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 		"store <N>",
 		"retained <size>",
 		"runs <N>",
-		"archived",
+		// The two entries that carry a second clause pin the COMMA join
+		// verbatim: "(main)" and "(subagents)" alone would still pass if the
+		// badge went back to a pipe, and a pipe inside one entry reads as an
+		// entry boundary.
+		"archived <id>, /expand",
+		"<N> archived, /expand",
+		"jev shadow (main), enabled (subagents)",
 		"frozen <N>",
 		"cand <N> (<P>%)",
 		"exp <N>",
 		"auto <P>%",
 		"handoff <P>%",
 		"handoffs <N>",
-		"thr <floor>",
+		"thr <floor>, /compaction",
 		// the commands the page points at, and the help key
 		"/compaction",
 		"/expand",
@@ -95,9 +114,31 @@ func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 		}
 	}
 
-	for _, gone := range []string{"↩", "▸", "shadow·N"} {
+	// Scoped to the row-3 section plus the prose that explains it, not the whole
+	// page: row 1 prints "⚠ coder #0 needs approval · tab to switch" and rows 1-2
+	// keep their · separators, so a page-wide ban would make this guard force the
+	// glossary to misdescribe the rows it is not about.
+	split := strings.SplitN(page, "── ROW 3", 2)
+	if len(split) != 2 {
+		t.Fatal("glossary lost its ROW 3 section header, so the retired forms cannot be checked")
+	}
+	row3Onward := "── ROW 3" + split[1]
+	for _, gone := range []string{"↩", "▸", "shadow·N", "⚠", "−", "expand to list them"} {
+		if strings.Contains(row3Onward, gone) {
+			t.Errorf("status glossary resurrects the retired row-3 form %q — row 3 prints ASCII-only marks now", gone)
+		}
+	}
+
+	// The punctuation rule, checked over the WHOLE page: on row 3 " | " means
+	// NEXT entry and ", " means MORE ABOUT THIS entry, so a pipe inside the
+	// /expand hint or the thr entry would tell the reader those two clauses are
+	// separate entries. Pinned as the exact strings "| /expand" and
+	// "| /compaction" rather than a bare pipe: the page legitimately shows the
+	// entry separator " | " (see the punctuation clause above), so only these two
+	// spellings are retired.
+	for _, gone := range []string{"| /expand", "| /compaction"} {
 		if strings.Contains(page, gone) {
-			t.Errorf("status glossary resurrects the pre-row-3 form %q — it was purged from the docs", gone)
+			t.Errorf("status glossary resurrects the retired intra-entry pipe %q — a pipe on row 3 means NEXT entry, and both of these are one entry", gone)
 		}
 	}
 }
@@ -139,7 +180,7 @@ func TestStatusCommandOpensViewAndDismisses(t *testing.T) {
 		t.Errorf("input = %q after /status, want it cleared", m.Input.Value())
 	}
 	rendered := ansi.Strip(m.Viewport.GetContent())
-	for _, want := range []string{"Status bar", "HOW THEY RELATE", "jev ⚠ fail-open", "/compaction"} {
+	for _, want := range []string{"Status bar", "HOW THEY RELATE", "jev ! fail-open", "/compaction"} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("status view missing %q, got:\n%s", want, rendered)
 		}

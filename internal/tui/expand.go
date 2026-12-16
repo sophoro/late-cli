@@ -354,8 +354,30 @@ func renderExpandSummary(entries []ExpandEntry) string {
 	}
 }
 
-// pointerExpandHint is the chat-line hint for pointers in text — typically the
-// last assistant or tool message.
+// pointerExpandHint is the footer's third-row affordance for the pointers
+// visible in ONE agent's transcript — the text of that agent's last assistant
+// or tool message, or of its whole history.
+//
+// It is bounded on purpose: 28 columns for the single-pointer form and 19 for
+// the count form with a single-digit count (one column more per extra digit).
+// The shared chrome is 18 cells ("archived " plus ", /expand"), so the
+// single-pointer form is that chrome plus the id — 10 columns, since a store id
+// is "r:" plus 8 characters, not 8 (see ContentID in
+// internal/compaction/relocate.go) — and the count form is the chrome plus its
+// digit. Row 3 has a hard one-line budget and answers a narrow window by
+// DROPPING entries rather than reflowing, and this hint is the cheapest
+// candidate the drop loop gives up (the threshold segment on the right goes
+// just before it) — every column it spends is a column another entry loses.
+// It prints only ASCII cells for the same reason: the marks row 3 used to
+// carry are East-Asian-Ambiguous, and a font that draws one of them two cells
+// wide makes the measured budget smaller than the columns the terminal
+// actually consumes, which wraps the row.
+//
+// Its two clauses are joined with a COMMA, never a pipe, because on row 3 a
+// pipe means "next entry" and a comma means "more about this entry": this hint
+// is ONE entry, so an internal pipe is indistinguishable from an entry
+// boundary — "runs 7 | 3 archived | /expand | frozen 24" reads as three entries
+// where there is only one.
 //
 // It is a separate hint rather than an inline suffix on the tool text because
 // pointer text inside tool output is VERBATIM: it is the archived run's own
@@ -378,9 +400,9 @@ func pointerExpandHint(text string) string {
 	case 0:
 		return ""
 	case 1:
-		return fmt.Sprintf("archived %s · /expand to restore", last)
+		return fmt.Sprintf("archived %s, /expand", last)
 	default:
-		return fmt.Sprintf("%d archived runs · /expand to list them", count)
+		return fmt.Sprintf("%d archived, /expand", count)
 	}
 }
 

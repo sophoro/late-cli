@@ -142,6 +142,21 @@ func TestExpandPointerHint(t *testing.T) {
 	if got := pointerExpandHint(one + "\n" + one); strings.Contains(got, "2") {
 		t.Errorf("repeated id hint %q over-counts distinct runs", got)
 	}
+
+	// Row 3 has a hard one-line budget: the hint is a droppable candidate there,
+	// so every column it spends is a column another entry loses. Its two clauses
+	// are joined with a COMMA, never a pipe — on row 3 a pipe means "next entry",
+	// so an internal pipe would read as an entry boundary — which makes the shared
+	// chrome ("archived " + ", /expand") 18 cells: the single-pointer form is 28
+	// for a real store id ("r:" plus 8 characters, per ContentID in
+	// internal/compaction/relocate.go) and the count form is 19 for a single-digit
+	// count. The bounds below are deliberately looser than the measured widths.
+	if got := ansi.StringWidth(pointerExpandHint(two)); got > 20 {
+		t.Errorf("two-pointer hint is %d wide, want at most 20: %q", got, pointerExpandHint(two))
+	}
+	if got := ansi.StringWidth(hint); got > 29 {
+		t.Errorf("single-pointer hint is %d wide, want at most 29 (18 chrome + 10-char id): %q", got, hint)
+	}
 }
 
 func TestExpandPointerLinesKeepsWholeLine(t *testing.T) {

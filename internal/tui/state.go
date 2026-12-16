@@ -263,8 +263,9 @@ type AppState struct {
 	// it together with AutocompactDisarmed.
 	PayloadRecoveryUsed bool
 
-	// ExpandHint is this agent's one-line "N archived runs · /expand to list
-	// them" affordance, shown on the compaction bar while its tab is focused.
+	// ExpandHint is this agent's one-line footer row-3 affordance —
+	// "archived <id>, /expand" for a single pointer, "<N> archived, /expand"
+	// for more — shown on the compaction bar while its tab is focused.
 	// It is per-agent because the pointers it advertises live in THIS agent's
 	// history: a hint derived from the root's transcript would offer /expand on
 	// a subagent tab that has nothing elided in view. Refreshed on the Update
