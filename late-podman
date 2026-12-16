@@ -37,6 +37,9 @@ Environment:
                            Apply devcontainer.json mounts even over a connection
   LATE_PODMAN_SKIP_BIND_PROBE
                            Assume this machine's directories are not shared
+  LATE_PODMAN_NO_DELETE_REPORT
+                           Skip the report of files the run deleted inside the
+                           container but left on this machine
 
 When a separate config file is selected (via --config, LATE_PODMAN_CONFIG,
 .late/podman-config.json, or ~/.config/late/podman-config.json), it is presented
@@ -47,8 +50,13 @@ When the Podman service runs on another host, directories of this machine are
 not visible to it, so the workspace is kept in a named volume on the service
 host and copied in before the run and back afterwards:
 
-  late-podman-ws-<workspace>      /workspace, synchronised in both directions
+  late-podman-ws-<workspace>      /workspace, copied in and back
   late-podman-config-<workspace>  /root/.config/late, copied from this machine
+
+The two directions are not symmetric: the copy in is a mirror, so a deletion
+here is a deletion there, while the copy back only adds and overwrites. Every
+file the run deletes inside the container is named at the end of the run, so
+you can decide whether to remove it here as well.
 
 Whole-directory mounts cannot replace a single-file mount, so the late binary is
 baked into a small image derived from the image above (cached by image and
@@ -489,6 +497,93 @@ sync_out() {
         fi
         return 1
     fi
+    return 0
+}
+
+# volume_inventory VOLUME: every path the volume holds, one per line, relative
+# to the volume root, sorted. The workspace's private state directory is left
+# out for the same reason sync_excludes leaves it out of the copy.
+volume_inventory() {
+    sync_helper
+    # No -printf here: the helper image may be busybox or alpine, whose find
+    # lacks it. Prefix stripping and filtering happen on this machine.
+    podman run --rm --user 0 --mount "type=volume,source=$1,dst=/late-sync" --workdir / \
+        --entrypoint find "$sync_image" /late-sync -mindepth 1 2>/dev/null |
+        sed 's|^/late-sync/||' |
+        awk '$0 != ".late/podman" && index($0, ".late/podman/") != 1' |
+        LC_ALL=C sort
+}
+
+# report_session_deletions BEFORE_LIST VOLUME: name the paths the run deleted
+# inside the container that are still on this machine. sync_out can only add
+# and overwrite, so a deletion in the run has no route to disk; the user has
+# to make it. This function never removes anything itself, and it names every
+# such path — no cap, so that nothing survives the report unnoticed.
+report_session_deletions() {
+    local before=$1 volume=$2
+    [[ -n "$before" && -s "$before" ]] || return 0
+    local after
+    after=$(mktemp) || return 0
+    volume_inventory "$volume" > "$after" || { rm -f "$after"; return 0; }
+    local gone
+    gone=$(mktemp) || { rm -f "$after"; return 0; }
+    # comm must compare with the same byte order the lists were sorted in.
+    LC_ALL=C comm -23 "$before" "$after" > "$gone"
+    rm -f "$after"
+    # A deleted directory already covers everything under it, so list the
+    # directory and not its contents. This keeps a whole-tree removal to one
+    # line without hiding anything.
+    local collapsed
+    collapsed=$(mktemp) || { rm -f "$gone"; return 0; }
+    awk 'NR == FNR { del[$0] = 1; next }
+         { p = $0; keep = 1
+           while (sub(/\/[^/]*$/, "", p) != 0) if (p in del) { keep = 0; break }
+           if (keep) print }' "$gone" "$gone" > "$collapsed"
+    # Skip build output and other paths git already ignores, then keep only
+    # what is still on this machine — the rest is already gone everywhere.
+    local report
+    report=$(mktemp) || { rm -f "$gone" "$collapsed"; return 0; }
+    if [[ -d "$workspace/.git" ]] || git -C "$workspace" rev-parse --git-dir >/dev/null 2>&1; then
+        local ignored
+        ignored=$(mktemp)
+        # git check-ignore exits 1 when nothing matched; that is not an error,
+        # and this function is called with || true, so errexit stays quiet.
+        git -C "$workspace" check-ignore --stdin < "$collapsed" > "$ignored" 2>/dev/null || true
+        grep -Fxv -f "$ignored" "$collapsed" > "$report" 2>/dev/null || true
+        rm -f "$ignored"
+    else
+        cp "$collapsed" "$report"
+    fi
+    local list="$state_dir/deleted-in-session.txt" n line
+    mkdir -p "$state_dir"
+    : > "$list"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ -e "$workspace/$line" || -L "$workspace/$line" ]] || continue
+        printf '%s\n' "$line" >> "$list"
+    done < "$report"
+    # The arithmetic form strips wc's padding, so the count prints bare.
+    n=$(( $(wc -l < "$list") ))
+    ((n > 0)) || { rm -f "$gone" "$collapsed" "$report"; return 0; }
+    if ((n == 1)); then
+        notice "note: the run deleted 1 path inside the container that is still on this machine — copying the workspace back only adds and overwrites, never removes:"
+    else
+        notice "note: the run deleted ${n} paths inside the container that is still on this machine — copying the workspace back only adds and overwrites, never removes:"
+    fi
+    # Every path, not the first few: a truncated deletion list leaves the
+    # reader believing the rest of the tree came back intact.
+    while IFS= read -r line; do
+        if [[ -d "$workspace/$line" && ! -L "$workspace/$line" ]]; then
+            printf 'late-podman:   %s/\n' "$line" >&2
+        else
+            printf 'late-podman:   %s\n' "$line" >&2
+        fi
+    done < "$list"
+    notice "hint: to apply the same deletions here: cd \"$workspace\" && xargs -d '\n' -r -a \"${list#"$workspace/"}\" rm -rf --"
+    if [[ -d "$workspace/.git" ]] || git -C "$workspace" rev-parse --git-dir >/dev/null 2>&1; then
+        notice "hint: a git command in the container records the deletion in the repository you copied back, so git status may not list these files"
+    fi
+    rm -f "$gone" "$collapsed" "$report"
     return 0
 }
 
@@ -1261,6 +1356,21 @@ container_cmd=(
     "${late_args[@]}"
 )
 
+# The copy back never deletes, so record what the volume holds before the run
+# starts; finish() diffs the volume against this to name what the run removed.
+# Best effort: no snapshot, no report.
+session_before=""
+if $volume_mode && [[ "$sync_mode" != none && "$sync_mode" != in ]] &&
+    [[ -z "${LATE_PODMAN_NO_DELETE_REPORT:-}" ]]; then
+    mkdir -p "$state_dir"
+    if volume_inventory "$workspace_volume" > "$state_dir/session-before.tmp"; then
+        mv "$state_dir/session-before.tmp" "$state_dir/session-before"
+        session_before="$state_dir/session-before"
+    else
+        rm -f "$state_dir/session-before.tmp"
+    fi
+fi
+
 if ! $volume_mode || [[ "$sync_mode" == none || "$sync_mode" == in ]]; then
     # Replace this shell with the client, as before. The function cannot be
     # exec'd, so the global options are spelled out here.
@@ -1275,7 +1385,13 @@ finish() {
     # A client that was killed leaves the container running on the service host,
     # where it would keep changing the workspace after the copy back.
     stop_active_run
-    sync_out "$workspace_volume" workspace "$workspace" || true
+    local copied_back=0
+    sync_out "$workspace_volume" workspace "$workspace" || copied_back=$?
+    # Only when the copy-back landed; otherwise the host tree is stale in every
+    # direction and a deletion report would be noise on top of the warning.
+    if ((copied_back == 0)) && [[ -n "$session_before" ]]; then
+        report_session_deletions "$session_before" "$workspace_volume" || true
+    fi
     current_manifest=$(tree_manifest "$workspace")
     mkdir -p "$state_dir"
     printf '%s\n' "$current_manifest" > "$state_dir/sync-hash"

@@ -29,6 +29,23 @@ fi
 if [[ -n "${PODMAN_RUN_CAPTURE:-}" && "${1:-}" == "run" ]] && printf '%s\n' "$*" | grep -Fq '/workspace'; then
     printf '%s\0' "$@" > "$PODMAN_RUN_CAPTURE"
 fi
+if [[ -n "${PODMAN_WS_TAR_DIR:-}" && "${1:-}" == "run" ]] && printf '%s\n' "$*" | grep -Fq 'source=late-podman-ws-' && printf '%s\n' "$*" | grep -Fq -- '--entrypoint tar'; then
+    tar -cf - -C "$PODMAN_WS_TAR_DIR" .
+    exit 0
+fi
+if [[ -n "${PODMAN_WS_INVENTORY_BEFORE:-}" && "${1:-}" == "run" ]] && printf '%s\n' "$*" | grep -Fq 'source=late-podman-ws-' && printf '%s\n' "$*" | grep -Fq -- '--entrypoint find'; then
+    [[ -z "${PODMAN_WS_INVENTORY_LOG:-}" ]] || printf '%s\n' "$*" >> "$PODMAN_WS_INVENTORY_LOG"
+    if [[ "${PODMAN_WS_INVENTORY_FAIL:-}" == 1 ]]; then
+        exit 1
+    fi
+    if [[ -e "$TEST_ROOT/inventory-second" ]]; then
+        cat "$PODMAN_WS_INVENTORY_AFTER"
+    else
+        touch "$TEST_ROOT/inventory-second"
+        cat "$PODMAN_WS_INVENTORY_BEFORE"
+    fi
+    exit 0
+fi
 printf '%s\0' "$@" > "$PODMAN_CAPTURE"
 EOF
 chmod +x "$TEST_ROOT/bin/podman"
@@ -1238,5 +1255,545 @@ grep -Fx -- '  --nvidia         Expose NVIDIA GPUs (requires the NVIDIA Containe
 )
 tr '\0' '\n' < "$TEST_ROOT/capture-vte" > "$TEST_ROOT/args-vte"
 assert_arg 'VTE_VERSION=0.78.0' "$TEST_ROOT/args-vte"
+
+# Test 18: Report of paths the run deleted inside the container but left here.
+
+# 18a: A file 'rm'ed inside the container survives on this machine because the
+# copy back only adds and overwrites, so the run has to name it. The two volume
+# inventories come from fixture files written deliberately unordered, which also
+# proves the lists are sorted before they are diffed.
+mkdir -p "$TEST_ROOT/delreport-project/.late" "$TEST_ROOT/delreport-volume" "$TEST_ROOT/del-xdg"
+printf '%s\n' 'registry.example/del:1' > "$TEST_ROOT/delreport-project/.late/podman-image"
+printf 'gone\n' > "$TEST_ROOT/delreport-project/gone.txt"
+printf 'keep\n' > "$TEST_ROOT/delreport-project/keep.txt"
+printf 'new\n' > "$TEST_ROOT/delreport-project/new.txt"
+# What the volume holds once the run is over: gone.txt is not among it.
+printf 'keep\n' > "$TEST_ROOT/delreport-volume/keep.txt"
+printf 'new\n' > "$TEST_ROOT/delreport-volume/new.txt"
+# Exactly what 'find /late-sync -mindepth 1' prints. The .late/podman entry of
+# the pre-run list must never be reported: it is private state, not workspace.
+cat > "$TEST_ROOT/inventory-before" <<'EOF'
+/late-sync/keep.txt
+/late-sync/.late/podman/sync-hash
+/late-sync/gone.txt
+EOF
+cat > "$TEST_ROOT/inventory-after" <<'EOF'
+/late-sync/new.txt
+/late-sync/keep.txt
+EOF
+
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/delreport-inventory-log"
+(
+    cd "$TEST_ROOT/delreport-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/del-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-delreport-last" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-delreport-build" \
+        PODMAN_WS_TAR_DIR="$TEST_ROOT/delreport-volume" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/inventory-after" \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/delreport-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/delreport-stderr" || {
+    echo "expected the run to exit 0 even while reporting a deletion" >&2
+    cat "$TEST_ROOT/delreport-stderr" >&2
+    exit 1
+}
+
+grep -F -- 'note: the run deleted 1 path inside the container that is still on this machine' "$TEST_ROOT/delreport-stderr" >/dev/null || {
+    echo "expected the notice naming the 1 path the run deleted" >&2
+    cat "$TEST_ROOT/delreport-stderr" >&2
+    exit 1
+}
+grep -Fx -- 'late-podman:   gone.txt' "$TEST_ROOT/delreport-stderr" >/dev/null || {
+    echo "expected gone.txt in the indented deletion list" >&2
+    cat "$TEST_ROOT/delreport-stderr" >&2
+    exit 1
+}
+if grep -F -- 'keep.txt' "$TEST_ROOT/delreport-stderr" >/dev/null ||
+    grep -F -- 'new.txt' "$TEST_ROOT/delreport-stderr" >/dev/null; then
+    echo "the deletion report must name only the path the run deleted" >&2
+    exit 1
+fi
+if grep -F -- 'sync-hash' "$TEST_ROOT/delreport-stderr" >/dev/null ||
+    grep -F -- 'late-podman:   .' "$TEST_ROOT/delreport-stderr" >/dev/null; then
+    echo "the private state directory must never be reported as deleted" >&2
+    exit 1
+fi
+
+delreport_list="$TEST_ROOT/delreport-project/.late/podman/deleted-in-session.txt"
+[[ $(wc -l < "$delreport_list") -eq 1 ]] || {
+    echo "expected deleted-in-session.txt to hold exactly one line" >&2
+    cat "$delreport_list" >&2
+    exit 1
+}
+grep -Fx -- 'gone.txt' "$delreport_list" >/dev/null || {
+    echo "expected deleted-in-session.txt to name gone.txt" >&2
+    exit 1
+}
+
+grep -F -- 'to apply the same deletions here' "$TEST_ROOT/delreport-stderr" >/dev/null || {
+    echo "expected the hint that applies the deletions on this machine" >&2
+    exit 1
+}
+grep -F -- '-a ".late/podman/deleted-in-session.txt"' "$TEST_ROOT/delreport-stderr" >/dev/null || {
+    echo "expected the xargs hint to name the saved list relative to the workspace" >&2
+    exit 1
+}
+
+# One inventory before the run and one after it; no more container starts.
+[[ $(wc -l < "$TEST_ROOT/delreport-inventory-log") -eq 2 ]] || {
+    echo "expected exactly 2 volume inventories, one before the run and one after" >&2
+    cat "$TEST_ROOT/delreport-inventory-log" >&2
+    exit 1
+}
+
+# 18b: A deleted directory is reported once, as the directory: the whole tree
+# under it is implied, so listing the contents too would bury the one decision
+# the user has to make. The trailing '/' belongs to the printed line only — the
+# saved list is fed straight to 'rm -rf' by the xargs hint and must stay plain.
+mkdir -p "$TEST_ROOT/deldir-project/.late" "$TEST_ROOT/deldir-project/old" \
+    "$TEST_ROOT/deldir-volume" "$TEST_ROOT/deldir-xdg"
+printf '%s\n' 'registry.example/del:1' > "$TEST_ROOT/deldir-project/.late/podman-image"
+printf 'a\n' > "$TEST_ROOT/deldir-project/old/a.c"
+printf 'b\n' > "$TEST_ROOT/deldir-project/old/b.c"
+printf 'keep\n' > "$TEST_ROOT/deldir-project/keep.txt"
+# The volume lost the whole directory; keep.txt is all it still holds.
+printf 'keep\n' > "$TEST_ROOT/deldir-volume/keep.txt"
+cat > "$TEST_ROOT/deldir-inventory-before" <<'EOF'
+/late-sync/old
+/late-sync/old/a.c
+/late-sync/old/b.c
+/late-sync/keep.txt
+EOF
+cat > "$TEST_ROOT/deldir-inventory-after" <<'EOF'
+/late-sync/keep.txt
+EOF
+
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/deldir-inventory-log"
+(
+    cd "$TEST_ROOT/deldir-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/deldir-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-deldir-last" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-deldir-build" \
+        PODMAN_WS_TAR_DIR="$TEST_ROOT/deldir-volume" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/deldir-inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/deldir-inventory-after" \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/deldir-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/deldir-stderr" || {
+    echo "expected the deleted-directory run to exit 0 while reporting it" >&2
+    cat "$TEST_ROOT/deldir-stderr" >&2
+    exit 1
+}
+
+grep -F -- 'the run deleted 1 path inside the container' "$TEST_ROOT/deldir-stderr" >/dev/null || {
+    echo "expected the collapsed directory to be counted as the 1 path it is" >&2
+    cat "$TEST_ROOT/deldir-stderr" >&2
+    exit 1
+}
+grep -Fx -- 'late-podman:   old/' "$TEST_ROOT/deldir-stderr" >/dev/null || {
+    echo "expected the deleted directory itself, decorated with a trailing slash" >&2
+    cat "$TEST_ROOT/deldir-stderr" >&2
+    exit 1
+}
+if grep -F -- 'old/a.c' "$TEST_ROOT/deldir-stderr" >/dev/null ||
+    grep -F -- 'old/b.c' "$TEST_ROOT/deldir-stderr" >/dev/null; then
+    echo "the contents of a deleted directory must be implied by the directory, not listed" >&2
+    cat "$TEST_ROOT/deldir-stderr" >&2
+    exit 1
+fi
+
+deldir_list="$TEST_ROOT/deldir-project/.late/podman/deleted-in-session.txt"
+[[ $(wc -l < "$deldir_list") -eq 1 ]] || {
+    echo "expected deleted-in-session.txt to hold the directory alone" >&2
+    cat "$deldir_list" >&2
+    exit 1
+}
+grep -Fx -- 'old' "$deldir_list" >/dev/null || {
+    echo "expected deleted-in-session.txt to name old" >&2
+    cat "$deldir_list" >&2
+    exit 1
+}
+if grep -Fq -- 'old/' "$deldir_list"; then
+    echo "the saved list must stay xargs-safe: no trailing slash on the directory" >&2
+    cat "$deldir_list" >&2
+    exit 1
+fi
+
+[[ $(wc -l < "$TEST_ROOT/deldir-inventory-log") -eq 2 ]] || {
+    echo "expected exactly 2 volume inventories for the deleted-directory run" >&2
+    cat "$TEST_ROOT/deldir-inventory-log" >&2
+    exit 1
+}
+
+# 18c: The list is complete past any plausible cap. The report is deliberately
+# uncapped, so a dozen deletions must arrive as a dozen lines: a truncated list
+# would read as though the rest of the tree came back intact. The count of
+# indented lines is the real guard; the wording checks pin that no ellipsis or
+# "and N more" ever stands in for paths.
+mkdir -p "$TEST_ROOT/manydel-project/.late" "$TEST_ROOT/manydel-volume" "$TEST_ROOT/manydel-xdg"
+printf '%s\n' 'registry.example/del:1' > "$TEST_ROOT/manydel-project/.late/podman-image"
+printf 'keep\n' > "$TEST_ROOT/manydel-project/keep.txt"
+printf 'keep\n' > "$TEST_ROOT/manydel-volume/keep.txt"
+# The pre-run list is written deliberately out of order: the twelve deleted
+# files first, the survivor last.
+: > "$TEST_ROOT/manydel-inventory-before"
+for i in $(seq 1 12); do
+    printf 'd%s\n' "$i" > "$TEST_ROOT/manydel-project/d$i.txt"
+    printf '/late-sync/d%s.txt\n' "$i" >> "$TEST_ROOT/manydel-inventory-before"
+done
+printf '/late-sync/keep.txt\n' >> "$TEST_ROOT/manydel-inventory-before"
+printf '/late-sync/keep.txt\n' > "$TEST_ROOT/manydel-inventory-after"
+
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/manydel-inventory-log"
+(
+    cd "$TEST_ROOT/manydel-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/manydel-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-manydel-last" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-manydel-build" \
+        PODMAN_WS_TAR_DIR="$TEST_ROOT/manydel-volume" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/manydel-inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/manydel-inventory-after" \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/manydel-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/manydel-stderr" || {
+    echo "expected the run to exit 0 while reporting 12 deletions" >&2
+    cat "$TEST_ROOT/manydel-stderr" >&2
+    exit 1
+}
+
+grep -F -- 'the run deleted 12 paths inside the container' "$TEST_ROOT/manydel-stderr" >/dev/null || {
+    echo "expected the notice to count all 12 deleted paths" >&2
+    cat "$TEST_ROOT/manydel-stderr" >&2
+    exit 1
+}
+for i in $(seq 1 12); do
+    grep -Fx -- "late-podman:   d$i.txt" "$TEST_ROOT/manydel-stderr" >/dev/null || {
+        printf 'expected d%s.txt in the indented deletion list\n' "$i" >&2
+        cat "$TEST_ROOT/manydel-stderr" >&2
+        exit 1
+    }
+done
+
+# Twelve named paths and nothing else in the list region: a missing path or a
+# placeholder line both land here, even when the count line above is right.
+manydel_shown=$(grep -c '^late-podman:   ' "$TEST_ROOT/manydel-stderr" || true)
+[[ "$manydel_shown" == 12 ]] || {
+    printf 'expected exactly 12 indented deletion lines, found %s\n' "$manydel_shown" >&2
+    cat "$TEST_ROOT/manydel-stderr" >&2
+    exit 1
+}
+for wording in 'more, listed in' 'truncated'; do
+    if grep -Fq -- "$wording" "$TEST_ROOT/manydel-stderr"; then
+        printf 'the deletion list must never be truncated: found %s\n' "$wording" >&2
+        cat "$TEST_ROOT/manydel-stderr" >&2
+        exit 1
+    fi
+done
+for ellipsis in '…' '...'; do
+    if grep -Fxq -- "$ellipsis" "$TEST_ROOT/manydel-stderr" ||
+        grep -Fxq -- "late-podman:   $ellipsis" "$TEST_ROOT/manydel-stderr"; then
+        printf 'no deleted path may be replaced by an ellipsis: found %s\n' "$ellipsis" >&2
+        cat "$TEST_ROOT/manydel-stderr" >&2
+        exit 1
+    fi
+done
+# An ellipsis may not trail off the end of a list entry either. Compared with
+# case patterns so the three dots stay literal instead of becoming a regex.
+while IFS= read -r shown; do
+    case "$shown" in
+        *'…'* | *'...'*)
+            echo "a deleted path may not be elided: $shown" >&2
+            cat "$TEST_ROOT/manydel-stderr" >&2
+            exit 1
+            ;;
+    esac
+done < <(grep '^late-podman:   ' "$TEST_ROOT/manydel-stderr")
+
+manydel_saved="$TEST_ROOT/manydel-project/.late/podman/deleted-in-session.txt"
+[[ $(wc -l < "$manydel_saved") -eq 12 ]] || {
+    echo "expected deleted-in-session.txt to hold all 12 paths, not a shortened copy" >&2
+    cat "$manydel_saved" >&2
+    exit 1
+}
+
+# 18d: The escape hatch works, and a local run pays nothing for the feature:
+# LATE_PODMAN_NO_DELETE_REPORT has to remove the cost of the inventories as well
+# as their output, because a user reaches for it precisely when a container
+# start per run is the thing they object to.
+# (i) The 18a fixture with the hatch set: same fixture, so only the variable can
+# account for the difference.
+rm -rf "$TEST_ROOT/delreport-project/.late/podman"
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/delreport-hatch-inventory-log"
+(
+    cd "$TEST_ROOT/delreport-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    LATE_PODMAN_NO_DELETE_REPORT=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/del-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-delreport-hatch-last" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-delreport-hatch-build" \
+        PODMAN_WS_TAR_DIR="$TEST_ROOT/delreport-volume" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/inventory-after" \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/delreport-hatch-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/delreport-hatch-stderr" || {
+    echo "expected the run to exit 0 with the deletion report switched off" >&2
+    cat "$TEST_ROOT/delreport-hatch-stderr" >&2
+    exit 1
+}
+if grep -Fq -- 'note: the run deleted' "$TEST_ROOT/delreport-hatch-stderr"; then
+    echo "expected LATE_PODMAN_NO_DELETE_REPORT to suppress the deletion notice" >&2
+    cat "$TEST_ROOT/delreport-hatch-stderr" >&2
+    exit 1
+fi
+if [[ -e "$TEST_ROOT/delreport-project/.late/podman/deleted-in-session.txt" ]]; then
+    echo "expected LATE_PODMAN_NO_DELETE_REPORT not to save a deletion list either" >&2
+    cat "$TEST_ROOT/delreport-project/.late/podman/deleted-in-session.txt" >&2
+    exit 1
+fi
+# The stronger half of the hatch: the mock appends to this log on every
+# inventory call, so a log that was never written proves the two container
+# starts did not happen — a merely muted message would still leave it here.
+if [[ -e "$TEST_ROOT/delreport-hatch-inventory-log" ]]; then
+    echo "expected LATE_PODMAN_NO_DELETE_REPORT to skip the volume inventories, not only their report" >&2
+    cat "$TEST_ROOT/delreport-hatch-inventory-log" >&2
+    exit 1
+fi
+
+# (ii) A local run: no LATE_PODMAN_REMOTE here, so the workspace is bind-mounted
+# and a deletion inside the container applies to this machine directly — there is
+# nothing to report and no probe to pay for.
+mkdir -p "$TEST_ROOT/localdel-project/.late"
+printf '%s\n' 'registry.example/del:1' > "$TEST_ROOT/localdel-project/.late/podman-image"
+printf 'gone\n' > "$TEST_ROOT/localdel-project/gone.txt"
+printf 'keep\n' > "$TEST_ROOT/localdel-project/keep.txt"
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/localdel-inventory-log"
+(
+    cd "$TEST_ROOT/localdel-project"
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/localdel-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-localdel" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-localdel-build" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/inventory-after" \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/localdel-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/localdel-stderr" || {
+    echo "expected the local run to exit 0" >&2
+    cat "$TEST_ROOT/localdel-stderr" >&2
+    exit 1
+}
+# Local really means bind-mounted: without this the untouched inventory log
+# would only show that the run never reached a volume at all.
+tr '\0' '\n' < "$TEST_ROOT/capture-localdel" > "$TEST_ROOT/args-localdel"
+assert_arg "type=bind,src=$TEST_ROOT/localdel-project,target=/workspace" "$TEST_ROOT/args-localdel"
+if [[ -e "$TEST_ROOT/localdel-inventory-log" ]]; then
+    echo "expected a local bind-mounted run to take no volume inventory" >&2
+    cat "$TEST_ROOT/localdel-inventory-log" >&2
+    exit 1
+fi
+
+# 18e: An inventory that cannot be taken degrades silently and never changes the
+# exit status: the user cannot fix a Podman hiccup from a warning, and the run
+# itself succeeded, so a missing snapshot may not turn a green run red nor add
+# noise about machinery that quietly gave up.
+rm -rf "$TEST_ROOT/delreport-project/.late/podman"
+rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/delreport-fail-inventory-log"
+(
+    cd "$TEST_ROOT/delreport-project"
+    LATE_PODMAN_REMOTE=force \
+    LATE_PODMAN_SKIP_BIND_PROBE=1 \
+    PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/del-xdg" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-delreport-fail-last" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-delreport-fail-build" \
+        PODMAN_WS_TAR_DIR="$TEST_ROOT/delreport-volume" \
+        PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/inventory-before" \
+        PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/inventory-after" \
+        PODMAN_WS_INVENTORY_FAIL=1 \
+        PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/delreport-fail-inventory-log" \
+        late-podman
+) 2> "$TEST_ROOT/delreport-fail-stderr" || {
+    echo "expected the run to exit 0 although the volume inventory fails" >&2
+    cat "$TEST_ROOT/delreport-fail-stderr" >&2
+    exit 1
+}
+if grep -Fq -- 'note: the run deleted' "$TEST_ROOT/delreport-fail-stderr"; then
+    echo "expected no deletion report when the inventory is unavailable" >&2
+    cat "$TEST_ROOT/delreport-fail-stderr" >&2
+    exit 1
+fi
+if grep -E '^late-podman: warning:' "$TEST_ROOT/delreport-fail-stderr" |
+    grep -Eiq 'inventor|snapshot|session|deletion|deleted'; then
+    echo "expected a failing inventory to stay silent; a warning would blame the user for a Podman hiccup" >&2
+    cat "$TEST_ROOT/delreport-fail-stderr" >&2
+    exit 1
+fi
+delreport_fail_state="$TEST_ROOT/delreport-project/.late/podman"
+for delreport_leftover in deleted-in-session.txt session-before session-before.tmp; do
+    if [[ -e "$delreport_fail_state/$delreport_leftover" ]]; then
+        printf 'expected %s not to be left behind when the inventory fails\n' "$delreport_leftover" >&2
+        ls -l "$delreport_fail_state" >&2
+        exit 1
+    fi
+done
+# The pre-run snapshot is the call that failed, so the script must not have gone
+# on to take the post-run one: one start, not two.
+[[ $(wc -l < "$TEST_ROOT/delreport-fail-inventory-log") -eq 1 ]] || {
+    echo "expected exactly 1 volume inventory once the pre-run snapshot fails" >&2
+    cat "$TEST_ROOT/delreport-fail-inventory-log" >&2
+    exit 1
+}
+
+# 18f: Paths git already ignores are not reported, and the git-specific hint is
+# printed only in a repository: 'rm -rf dist' after a build is the common case,
+# and with an uncapped list build output would drown the paths that need a
+# decision. Skipped cleanly where git is not installed.
+if ! command -v git >/dev/null 2>&1; then
+    echo '# 18f skipped: git is not available' >&2
+else
+    mkdir -p "$TEST_ROOT/gitdel-project/.late" "$TEST_ROOT/gitdel-project/dist" \
+        "$TEST_ROOT/gitdel-project/src" "$TEST_ROOT/gitdel-volume" "$TEST_ROOT/gitdel-xdg"
+    printf '%s\n' 'registry.example/del:1' > "$TEST_ROOT/gitdel-project/.late/podman-image"
+    printf 'dist/\n' > "$TEST_ROOT/gitdel-project/.gitignore"
+    printf 'app\n' > "$TEST_ROOT/gitdel-project/dist/app.js"
+    printf 'gone\n' > "$TEST_ROOT/gitdel-project/src/gone.c"
+    printf 'keep\n' > "$TEST_ROOT/gitdel-project/keep.txt"
+    printf 'keep\n' > "$TEST_ROOT/gitdel-volume/keep.txt"
+    # Deliberately unordered: the ignored build output first, the survivor last,
+    # so the sort and the git filter are both exercised by one run.
+    cat > "$TEST_ROOT/gitdel-inventory-before" <<'EOF'
+/late-sync/dist/app.js
+/late-sync/src/gone.c
+/late-sync/keep.txt
+EOF
+    printf '/late-sync/keep.txt\n' > "$TEST_ROOT/gitdel-inventory-after"
+    git -C "$TEST_ROOT/gitdel-project" init -q 2>/dev/null || {
+        echo "could not create a git repository for the ignored-paths test" >&2
+        exit 1
+    }
+
+    rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/gitdel-inventory-log"
+    (
+        cd "$TEST_ROOT/gitdel-project"
+        LATE_PODMAN_REMOTE=force \
+        LATE_PODMAN_SKIP_BIND_PROBE=1 \
+        PATH="$TEST_ROOT/bin:$PATH" \
+            TEST_ROOT="$TEST_ROOT" \
+            XDG_CONFIG_HOME="$TEST_ROOT/gitdel-xdg" \
+            PODMAN_CAPTURE="$TEST_ROOT/capture-gitdel-last" \
+            PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-gitdel-build" \
+            PODMAN_WS_TAR_DIR="$TEST_ROOT/gitdel-volume" \
+            PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/gitdel-inventory-before" \
+            PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/gitdel-inventory-after" \
+            PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/gitdel-inventory-log" \
+            late-podman
+    ) 2> "$TEST_ROOT/gitdel-stderr" || {
+        echo "expected the run to exit 0 while reporting the ignored-paths case" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    }
+
+    grep -F -- 'the run deleted 1 path inside the container' "$TEST_ROOT/gitdel-stderr" >/dev/null || {
+        echo "expected only src/gone.c to be counted, not the gitignored build output" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    }
+    grep -Fx -- 'late-podman:   src/gone.c' "$TEST_ROOT/gitdel-stderr" >/dev/null || {
+        echo "expected src/gone.c in the indented deletion list" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    }
+    if grep -Fq -- 'dist/app.js' "$TEST_ROOT/gitdel-stderr"; then
+        echo "a path git already ignores must not be reported as deleted" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    fi
+    gitdel_shown=$(grep -c '^late-podman:   ' "$TEST_ROOT/gitdel-stderr" || true)
+    [[ "$gitdel_shown" == 1 ]] || {
+        printf 'expected exactly 1 indented deletion line, found %s\n' "$gitdel_shown" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    }
+    gitdel_saved="$TEST_ROOT/gitdel-project/.late/podman/deleted-in-session.txt"
+    [[ $(wc -l < "$gitdel_saved") -eq 1 ]] || {
+        echo "expected deleted-in-session.txt to hold the one reported path" >&2
+        cat "$gitdel_saved" >&2
+        exit 1
+    }
+    grep -Fx -- 'src/gone.c' "$gitdel_saved" >/dev/null || {
+        echo "expected deleted-in-session.txt to name src/gone.c" >&2
+        cat "$gitdel_saved" >&2
+        exit 1
+    }
+    if grep -Fq -- 'dist/app.js' "$gitdel_saved"; then
+        echo "the saved list must not offer to delete gitignored build output" >&2
+        cat "$gitdel_saved" >&2
+        exit 1
+    fi
+
+    # The git half of the report: a 'git rm' inside the container records the
+    # deletion in the repository that came back, so 'git status' can look clean
+    # while the file sits on disk. Only a repository can be in that state.
+    git_hint='late-podman: hint: a git command in the container records the deletion in the repository you copied back, so git status may not list these files'
+    grep -Fx -- "$git_hint" "$TEST_ROOT/gitdel-stderr" >/dev/null || {
+        echo "expected the git hint in a repository workspace" >&2
+        cat "$TEST_ROOT/gitdel-stderr" >&2
+        exit 1
+    }
+
+    # ... and not in a plain directory. The 18a fixture is reused unchanged, so
+    # the only difference between the two captures is whether .git exists; the
+    # report itself is re-asserted here so the absence below cannot be vacuous.
+    rm -rf "$TEST_ROOT/delreport-project/.late/podman"
+    rm -f "$TEST_ROOT/inventory-second" "$TEST_ROOT/delreport-norepo-inventory-log"
+    (
+        cd "$TEST_ROOT/delreport-project"
+        LATE_PODMAN_REMOTE=force \
+        LATE_PODMAN_SKIP_BIND_PROBE=1 \
+        PATH="$TEST_ROOT/bin:$PATH" \
+            TEST_ROOT="$TEST_ROOT" \
+            XDG_CONFIG_HOME="$TEST_ROOT/del-xdg" \
+            PODMAN_CAPTURE="$TEST_ROOT/capture-delreport-norepo-last" \
+            PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-delreport-norepo-build" \
+            PODMAN_WS_TAR_DIR="$TEST_ROOT/delreport-volume" \
+            PODMAN_WS_INVENTORY_BEFORE="$TEST_ROOT/inventory-before" \
+            PODMAN_WS_INVENTORY_AFTER="$TEST_ROOT/inventory-after" \
+            PODMAN_WS_INVENTORY_LOG="$TEST_ROOT/delreport-norepo-inventory-log" \
+            late-podman
+    ) 2> "$TEST_ROOT/delreport-norepo-stderr" || {
+        echo "expected the non-repository run to exit 0 while reporting the deletion" >&2
+        cat "$TEST_ROOT/delreport-norepo-stderr" >&2
+        exit 1
+    }
+    grep -F -- 'note: the run deleted 1 path inside the container' "$TEST_ROOT/delreport-norepo-stderr" >/dev/null || {
+        echo "expected the non-repository run to report its deletion, so the hint check below is not vacuous" >&2
+        cat "$TEST_ROOT/delreport-norepo-stderr" >&2
+        exit 1
+    }
+    if grep -Fq -- 'a git command in the container records the deletion' "$TEST_ROOT/delreport-norepo-stderr"; then
+        echo "the git hint must stay out of a workspace that is not a repository" >&2
+        cat "$TEST_ROOT/delreport-norepo-stderr" >&2
+        exit 1
+    fi
+fi
 
 echo 'late-podman tests passed'

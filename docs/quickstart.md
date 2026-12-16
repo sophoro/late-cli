@@ -409,6 +409,8 @@ late-podman --config ~/.config/late/podman-config.json
 
 > **Note:** Devcontainer configurations may declare additional mounts. Late respects those when constructing the container.
 
+When `late-podman` talks to a remote Podman service it copies your workspace instead of mounting it. The copy in is a mirror, so a file you delete here is deleted there too. The copy back only adds and overwrites, so a file the run deletes inside the container is still on your disk afterwards. `late-podman` prints every such path at the end of the run and also writes the list to `.late/podman/deleted-in-session.txt`; it applies nothing itself, so you read the list and either delete the paths or keep them. A directory the run removed is listed once, as the directory, and paths your `.gitignore` already covers are left out of the list. Set `LATE_PODMAN_NO_DELETE_REPORT` to skip the report entirely. A local `podman` installation needs none of this, because your workspace is bind-mounted and a deletion is applied immediately. Note that a `git` command inside the container records the deletion in the repository that comes back with the workspace, so `git status` can look clean while the files are still there.
+
 ---
 
 ## Start with a Prompt
