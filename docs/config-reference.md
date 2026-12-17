@@ -41,6 +41,7 @@ Layered exceptions to that order:
   which win over the main `openai_*` values.
 * `theme` — `--theme` flag > `LATE_THEME` env > config > bundled base theme.
 * `max_async_subagents` — `--max-async-subagents` flag > `LATE_MAX_ASYNC_SUBAGENTS` env > config > default.
+* The three subagent stall controls — `LATE_SUBAGENT_STALL_NOTICE_SECONDS` / `LATE_SUBAGENT_STALL_TIMEOUT_SECONDS` / `LATE_SUBAGENT_TOOL_STALL_TIMEOUT_SECONDS` env > config > default. There is no CLI flag for these. `0` turns a control off from either source: `0` in config.json means off permanently, `0` in the env var means off for that run and re-arms whatever the file says when it is unset. An env value that is not a number or is negative is ignored and the config value wins (never a silent `0`); a negative config value falls back to the default.
 * The three `permission-mode` flags are mutually exclusive: pass at most one.
 * `compaction-backend` — a set config value WINS over the `JEV_API` env-based
   backend resolution; env is only consulted when the entry is absent. That
@@ -191,6 +192,9 @@ equivalent flag where one exists; Go's flag package accepts one or two dashes
 | `save_subagent_histories` | boolean | `false` | `--save-subagent-histories` | Persist subagent conversation histories under `<sessions>/<session-id>/subagents/`. |
 | `max_async_subagents` | number | `1` | `--max-async-subagents` | Maximum number of subagents running at the same time. `LATE_MAX_ASYNC_SUBAGENTS` env overrides the config value; the CLI flag wins over both. Values ≤ 0 fall back to the default. Above 1, `spawn_subagents` replaces `spawn_subagent` (unless disabled via `enabled_tools`). |
 | `auto_switch_view_on_spawn` | boolean | `false` | `--auto-switch-view-on-spawn` | Focus a newly spawned subagent's view automatically, no TAB press needed. When that subagent closes, the view returns to its parent. |
+| `subagent_stall_notice_seconds` | number | `120` | — | How long a subagent may go with no sign of life before Late reports it as quiet. In config.json, `0` = off (never report) and the key being absent = the default `120`; a negative value falls back to the default. `LATE_SUBAGENT_STALL_NOTICE_SECONDS` overrides the config value, and `0` there turns it off for that run; an unparseable or negative env value is ignored so the config value wins. |
+| `subagent_stall_timeout_seconds` | number | `900` | — | Silence while the subagent is waiting on the model before it is stopped automatically and the work it had already produced is returned to the parent. In config.json, `0` = off (never stop) and the key being absent = the default `900`; a negative value falls back to the default. `LATE_SUBAGENT_STALL_TIMEOUT_SECONDS` overrides the config value, and `0` there turns it off for that run; an unparseable or negative env value is ignored so the config value wins. A subagent waiting on your approval is never stopped, whatever this says. |
+| `subagent_tool_stall_timeout_seconds` | number | `0` | — | The same ceiling for a subagent whose tool call is in flight and producing no output. Default `0` = off, because a silent long build (`make test`) is legitimate, so a positive value is an opt-in and `0` in config.json is how you opt back out for good. `LATE_SUBAGENT_TOOL_STALL_TIMEOUT_SECONDS` overrides the config value, `0` there included, for that run only; an unparseable or negative env value is ignored so the config value wins, and a negative config value falls back to the default. |
 
 ### Supervision and retries
 

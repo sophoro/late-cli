@@ -216,9 +216,20 @@ func recoverList(stdout, stderr io.Writer, projectOnly bool) int {
 		} else if projectOnly {
 			shown++
 		}
-		fmt.Fprintf(stdout, "%-40s %s  turns=%-3d tool-results=%-3d subagents=%-2d %s\n",
+		// The two child-fate counts are appended ONLY when non-zero. A row for a
+		// session whose children were all accounted for must stay byte-for-byte
+		// what it was before they existed, and a row that does carry them names
+		// them rather than making the reader guess which of "subagents" moved.
+		extra := ""
+		if rep.SubagentsUnfinished > 0 {
+			extra += fmt.Sprintf(" unfinished=%-2d", rep.SubagentsUnfinished)
+		}
+		if rep.SubagentsStalled > 0 {
+			extra += fmt.Sprintf(" stalled=%-2d", rep.SubagentsStalled)
+		}
+		fmt.Fprintf(stdout, "%-40s %s  turns=%-3d tool-results=%-3d subagents=%-2d%s %s\n",
 			e.SessionID, recoverDisplayTS(rep.LastTS),
-			rep.TurnsCommitted, rep.ToolResultsRecorded, rep.SubagentsFinished, state)
+			rep.TurnsCommitted, rep.ToolResultsRecorded, rep.SubagentsFinished, extra, state)
 	}
 	if projectOnly {
 		if shown == 0 && unattributed == 0 {
@@ -330,6 +341,16 @@ func recoverShow(stdout, stderr io.Writer, args []string) int {
 	fmt.Fprintf(stdout, "  turns committed    %d\n", rep.TurnsCommitted)
 	fmt.Fprintf(stdout, "  tool results       %d\n", rep.ToolResultsRecorded)
 	fmt.Fprintf(stdout, "  subagents finished %d\n", rep.SubagentsFinished)
+	// Both child-fate lines are printed only when non-zero: zero unfinished
+	// children is the normal case and needs no announcement, and the existing
+	// "subagents finished" line stays byte-identical for every journal.
+	// Wording is printable ASCII only — this is terminal output.
+	if rep.SubagentsUnfinished > 0 {
+		fmt.Fprintf(stdout, "  subagents unfinished %d -- started but never finished; their work may be partially applied\n", rep.SubagentsUnfinished)
+	}
+	if rep.SubagentsStalled > 0 {
+		fmt.Fprintf(stdout, "  subagents stalled    %d -- stopped automatically after going quiet; their work may be partially applied\n", rep.SubagentsStalled)
+	}
 
 	if rep.LastToolName != "" || rep.LastToolErr != "" {
 		fmt.Fprintln(stdout, "\nlast tool")

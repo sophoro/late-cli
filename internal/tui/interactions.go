@@ -6,10 +6,23 @@ import (
 	"fmt"
 	"late/internal/client"
 	"late/internal/common"
+	"late/internal/liveness"
 	"late/internal/tool"
 	"runtime"
 	"strings"
+	"time"
 )
+
+// phaseNow returns the phase the liveness tracker attached to ctx is currently
+// in, or "" when there is no tracker — the case outside an orchestrator (a
+// direct tool call, a test), where every paired Touch is a no-op anyway.
+//
+// It exists so a wait can put the phase back when it ends: the tracker has one
+// phase slot and no stack, and a prompt has no tool call in scope to name the
+// phase it is restoring, unlike TUIConfirmMiddleware.
+func phaseNow(ctx context.Context) string {
+	return liveness.FromContext(ctx).Snapshot(time.Now()).Phase
+}
 
 // TUIInputProvider implements common.InputProvider by sending messages to the TUI.
 type TUIInputProvider struct {
@@ -28,6 +41,15 @@ func (p *TUIInputProvider) Prompt(ctx context.Context, req common.PromptRequest)
 	resultCh := make(chan json.RawMessage, 1)
 	errCh := make(chan error, 1)
 
+	// Parking on a human is not a stall, but it must not read as silence
+	// either: stamp the wait, and restore the previous phase on every way out
+	// (including the cancelled one) so a tracker can never be left claiming an
+	// approval that was already answered. A prompt has no tool call in scope, so
+	// what gets restored is the phase already on the tracker — normally the
+	// executor's "tool <name>" stamp for the call that asked.
+	resume := phaseNow(ctx)
+	liveness.Touch(ctx, "awaiting approval")
+
 	p.Messenger.Send(PromptRequestMsg{
 		OrchestratorID: common.GetOrchestratorID(ctx),
 		Request:        req,
@@ -37,10 +59,13 @@ func (p *TUIInputProvider) Prompt(ctx context.Context, req common.PromptRequest)
 
 	select {
 	case result := <-resultCh:
+		liveness.Touch(ctx, resume)
 		return result, nil
 	case err := <-errCh:
+		liveness.Touch(ctx, resume)
 		return nil, err
 	case <-ctx.Done():
+		liveness.Touch(ctx, resume)
 		return nil, ctx.Err()
 	}
 }
@@ -123,6 +148,14 @@ func TUIConfirmMiddleware(messenger Messenger, reg *common.ToolRegistry) common.
 			resultCh := make(chan string, 1)
 			errCh := make(chan error, 1)
 
+			// Waiting for the user's answer is the one phase that must never be
+			// mistaken for a hang, so it gets its own name before the request
+			// goes out. Every branch of the select below restores the
+			// tool-in-flight phase: the approve branch enters the tool itself,
+			// and a refusal or a cancel returns to the executor loop, which
+			// stamps "tool done " moments later.
+			liveness.Touch(ctx, "awaiting approval")
+
 			messenger.Send(ConfirmRequestMsg{
 				OrchestratorID: common.GetOrchestratorID(ctx),
 				ToolCall:       tc,
@@ -132,6 +165,7 @@ func TUIConfirmMiddleware(messenger Messenger, reg *common.ToolRegistry) common.
 
 			select {
 			case choice := <-resultCh:
+				liveness.Touch(ctx, "tool "+tc.Function.Name)
 				switch choice {
 				case "y", "s", "S", "p", "P", "g", "G":
 					if t := reg.Get(tc.Function.Name); t != nil {
@@ -171,8 +205,13 @@ func TUIConfirmMiddleware(messenger Messenger, reg *common.ToolRegistry) common.
 					return "Tool execution cancelled by user", nil
 				}
 			case err := <-errCh:
+				liveness.Touch(ctx, "tool "+tc.Function.Name)
 				return "", err
 			case <-ctx.Done():
+				// Cancellation is still an exit: the agent moved (it was told to
+				// stop), and leaving the phase on "awaiting approval" would
+				// report a prompt nobody is waiting for any more.
+				liveness.Touch(ctx, "tool "+tc.Function.Name)
 				return "", ctx.Err()
 			}
 		}

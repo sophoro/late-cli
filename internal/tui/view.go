@@ -643,6 +643,51 @@ func (m *Model) otherAgentAwaitingApproval() string {
 	return ids[0]
 }
 
+// otherAgentStalled returns the ID of an agent other than the focused one that
+// the liveness watchdog had to intervene on, or "" if there is none. It is the
+// stalled twin of otherAgentAwaitingApproval, and the two must not be confused:
+// awaiting means the child is stopped because it needs you, stalled means it
+// stopped producing anything at all.
+//
+// The root agent is never reported. Its own stream is not watched — stopping the
+// root's turn needs an explicit user gesture — and pointing the user at a tab
+// they are already on would be noise.
+func (m *Model) otherAgentStalled() string {
+	rootID := ""
+	if m.Root != nil {
+		rootID = m.Root.ID()
+	}
+	focused := ""
+	if m.Focused != nil {
+		focused = m.Focused.ID()
+	}
+	ids := make([]string, 0, len(m.AgentStates))
+	for id, state := range m.AgentStates {
+		if !state.Stalled || state.Closed || id == focused || id == rootID || id == common.MainAgentID {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	sort.Strings(ids) // map order is random; keep the label stable between frames
+	return ids[0]
+}
+
+// stallWarningText is the row-1 notice for a quiet child, built with the same
+// glyphs and separator as the approval warning it sits beside:
+// "⚠ coder #0 quiet for 4m (streaming) · tab to switch". The parenthetical is
+// dropped when the watchdog reported no phase rather than printing empty
+// parentheses.
+func stallWarningText(id string, quiet time.Duration, phase string) string {
+	text := "⚠ " + formatAgentBreadcrumb(id) + " quiet for " + stallDuration(quiet)
+	if p := strings.TrimSpace(phase); p != "" {
+		text += " (" + p + ")"
+	}
+	return text + " · tab to switch"
+}
+
 // blockedDescendant returns the ID of an agent below the focused one that is
 // waiting for tool approval, or "" if there is none. Until that approval is
 // given, the focused agent cannot make progress.
@@ -836,6 +881,22 @@ func (m *Model) statusBarView() string {
 	// Tell the user when another agent is waiting for approval, and how to get to it.
 	if waitingID := m.otherAgentAwaitingApproval(); waitingID != "" {
 		warn := statusWarningStyle.Render("⚠ " + formatAgentBreadcrumb(waitingID) + " needs approval · tab to switch")
+		if status != "" {
+			status += " · " + warn
+		} else {
+			status = warn
+		}
+	}
+
+	// And when another child has gone quiet. Without this a stalled child is
+	// indistinguishable from a working one: same spinner, same tab, same
+	// nothing. The line names the agent, how long it has been silent, and what
+	// it was stuck on, so the reader can tell "quiet" apart from the approval
+	// warning just above. Suppressed while the stalled agent is the focused one
+	// — there its own status row already says "quiet 4m (streaming)".
+	if stalledID := m.otherAgentStalled(); stalledID != "" {
+		st := m.GetAgentState(stalledID)
+		warn := statusWarningStyle.Render(stallWarningText(stalledID, st.StalledQuiet, st.StalledPhase))
 		if status != "" {
 			status += " · " + warn
 		} else {

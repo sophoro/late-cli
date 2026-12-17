@@ -57,10 +57,12 @@ func TestStatusGlossaryNamesEveryFooterEntry(t *testing.T) {
 		"workers",
 		"⎇",
 		"📎",
+		"⚠ coder #0 quiet for 4m (streaming) · tab to switch",
 		// row 2, the info bar
 		"approval ask",
 		"todos",
 		"subagents",
+		"', 1 stalled'",
 		"turn 1m42s",
 		"/infobar",
 		// row 3, the compaction badges

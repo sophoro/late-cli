@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -457,5 +458,162 @@ func TestRecoverUnknownSessionIsAnError(t *testing.T) {
 		} else if stdout != "" {
 			t.Errorf("show %q wrote to stdout: %q", bad, stdout)
 		}
+	}
+}
+
+// recoverChildFateJournal is a run that spawned three children and did not
+// account for all of them: one finished, one was stopped for going quiet, and
+// one started and was never heard from again. That last one is the blind spot
+// this fixture exists to test — before the unfinished count existed, its journal
+// reported only "subagents finished 1" and the missing child was invisible.
+func recoverChildFateJournal(t *testing.T, id string) string {
+	t.Helper()
+	return recoverSeed(t, id,
+		recovery.Record{Kind: recovery.RunKindStarted, TS: "2026-01-03T09:00:00Z",
+			WorkingDir: "/home/dev/kids", Goal: "spawn three and report"},
+		recovery.Record{Kind: recovery.RunKindSubagentStarted, TS: "2026-01-03T09:01:00Z",
+			ChildID: "child-1", AgentType: "researcher", Goal: "read the suite"},
+		recovery.Record{Kind: recovery.RunKindSubagentFinished, TS: "2026-01-03T09:05:00Z",
+			ChildID: "child-1", AgentType: "researcher", Output: "3 failures"},
+		recovery.Record{Kind: recovery.RunKindSubagentStarted, TS: "2026-01-03T09:02:00Z",
+			ChildID: "child-2", AgentType: "coder"},
+		recovery.Record{Kind: recovery.RunKindSubagentStalled, TS: "2026-01-03T09:22:00Z",
+			ChildID: "child-2", AgentType: "coder",
+			Err: "no sign of life for 15m0s while tool bash"},
+		recovery.Record{Kind: recovery.RunKindSubagentStarted, TS: "2026-01-03T09:23:00Z",
+			ChildID: "child-3", AgentType: "scout"},
+	)
+}
+
+// TestRecoverShowsUnfinishedAndStalledChildren pins the child-fate surface: one
+// finished child, one stalled child and one unresolved child render as three
+// separate facts, with the finished line byte-identical to what it always said.
+func TestRecoverShowsUnfinishedAndStalledChildren(t *testing.T) {
+	recoverDir(t)
+	const id = "session-20260103-children"
+	recoverChildFateJournal(t, id)
+
+	code, stdout, stderr := runRecover(t, "show", id)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0 (stderr %q)", code, stderr)
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want nothing", stderr)
+	}
+	for _, want := range []string{
+		// The pre-existing line, byte for byte: no rewording, no reordering.
+		"  subagents finished 1\n",
+		"  subagents unfinished 1 -- started but never finished; their work may be partially applied\n",
+		"  subagents stalled    1 -- stopped automatically after going quiet; their work may be partially applied\n",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("digest is missing %q:\n%s", want, stdout)
+		}
+	}
+	// Exactly one line each: a stalled child must not ALSO be counted unfinished,
+	// so neither count may appear twice under any wording.
+	for _, prefix := range []string{"  subagents finished ", "  subagents unfinished ", "  subagents stalled "} {
+		n := 0
+		for _, line := range strings.Split(stdout, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%q appears on %d lines, want exactly 1:\n%s", prefix, n, stdout)
+		}
+	}
+
+	// Terminal-safe wording: printable ASCII only. An em dash or an ellipsis here
+	// reaches a user over ssh and a tmux pane, where the glyph can arrive as "?".
+	for _, line := range strings.Split(stdout, "\n") {
+		if !strings.HasPrefix(line, "  subagents unfinished ") && !strings.HasPrefix(line, "  subagents stalled ") {
+			continue
+		}
+		for _, r := range line {
+			if r < 0x20 || r > 0x7E {
+				t.Errorf("child-fate line is not printable ASCII (%U in %q):\n%s", r, line, stdout)
+				break
+			}
+		}
+	}
+
+	// The listing carries the same two facts on the row, so `late recover` alone
+	// is enough to spot a session that lost a child.
+	code, stdout, stderr = runRecover(t, "list")
+	if code != 0 || stderr != "" {
+		t.Fatalf("list: code = %d stderr %q", code, stderr)
+	}
+	var row string
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.Contains(line, id) {
+			row = line
+		}
+	}
+	if row == "" {
+		t.Fatalf("listing has no row for %s:\n%s", id, stdout)
+	}
+	for _, want := range []string{"subagents=1", "unfinished=1", "stalled=1", "CRASHED"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("row %q is missing %q", row, want)
+		}
+	}
+
+	// And the machine surface, since `--json` is what scripts read.
+	code, stdout, stderr = runRecover(t, "show", id, "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("--json: code = %d stderr %q", code, stderr)
+	}
+	var rep recovery.Report
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, stdout)
+	}
+	if rep.SubagentsFinished != 1 || rep.SubagentsStalled != 1 || rep.SubagentsUnfinished != 1 {
+		t.Errorf("counters = finished %d stalled %d unfinished %d, want 1/1/1:\n%s",
+			rep.SubagentsFinished, rep.SubagentsStalled, rep.SubagentsUnfinished, stdout)
+	}
+	for _, key := range []string{`"subagents_finished": 1`, `"subagents_stalled": 1`, `"subagents_unfinished": 1`} {
+		if !strings.Contains(stdout, key) {
+			t.Errorf("--json document is missing %s:\n%s", key, stdout)
+		}
+	}
+}
+
+// TestRecoverIsQuietAboutAccountedChildren pins the other half: a session whose
+// children were all accounted for says nothing new. The listing row is compared
+// against the exact bytes it rendered before these counts existed.
+func TestRecoverIsQuietAboutAccountedChildren(t *testing.T) {
+	recoverDir(t)
+	recoverMidTurnJournal(t, "session-20260101-crashed")
+
+	code, stdout, _ := runRecover(t, "show", "session-20260101-crashed")
+	if code != 0 {
+		t.Fatalf("code = %d", code)
+	}
+	if !strings.Contains(stdout, "  subagents finished 1\n") {
+		t.Errorf("the finished line changed:\n%s", stdout)
+	}
+	for _, banned := range []string{"unfinished", "stalled"} {
+		if strings.Contains(stdout, banned) {
+			t.Errorf("a journal with no %s child still printed it:\n%s", banned, stdout)
+		}
+	}
+
+	code, stdout, _ = runRecover(t, "list")
+	if code != 0 {
+		t.Fatalf("list: code = %d", code)
+	}
+	// Exactly the row shape this command has always produced: id, ts, the three
+	// original counters, the state marker. No suffix, no extra space.
+	wantRow := fmt.Sprintf("%-40s %s  turns=%-3d tool-results=%-3d subagents=%-2d %s",
+		"session-20260101-crashed", "2026-01-01 10:09:00", 1, 1, 1, "CRASHED")
+	var row string
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.Contains(line, "session-20260101-crashed") {
+			row = line
+		}
+	}
+	if row != wantRow {
+		t.Errorf("row changed for an accounted-for session:\n got  %q\n want %q", row, wantRow)
 	}
 }

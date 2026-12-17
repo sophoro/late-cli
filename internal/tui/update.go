@@ -2763,6 +2763,12 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 		switch event := msg.Event.(type) {
 		case common.ContentEvent:
 			s.Perf.observe(event, time.Now())
+			// Any content event ends a stall episode: the watchdog's notice
+			// described a silence that has now broken — even prompt-evaluation
+			// progress is the provider visibly working — so the marker and its
+			// "quiet 4m (streaming)" line go, and a later stall is noticed on
+			// its own terms.
+			s.clearStall()
 			if isPrefillOnly(event) {
 				// Only prompt-evaluation progress: nothing is streaming yet, so the
 				// agent stays in its "thinking" state.
@@ -2856,6 +2862,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				s.StreamingChunkCount = 0
 			case "closed":
 				s.Perf.abort()
+				s.clearStall()
 				s.State = StateIdle
 				s.StatusText = "Closed"
 				s.Closed = true
@@ -2873,6 +2880,7 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				}
 			case "error":
 				s.Perf.abort()
+				s.clearStall()
 				s.State = StateIdle
 				if event.Error != nil && event.Error.Error() == "image_unsupported" {
 					s.StatusText = "Model does not support images"
@@ -2921,10 +2929,38 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				s.RetryVerb = ""
 				// We don't clear rendered history so user can see what happened
 			default:
+				s.clearStall()
 				s.State = StateIdle
 				s.StatusText = "Ready"
 				s.StreamingStyledCache = ""
 				s.StreamingChunkCount = 0
+			}
+			if event.ID == m.Focused.ID() {
+				m.updateViewport()
+			}
+		case common.StallEvent:
+			// The liveness watchdog noticed this agent going quiet — and when
+			// event.Stopped is set, it cancelled the child so the parent's turn
+			// could continue. The State is deliberately left alone: a quiet
+			// agent still occupies a slot, still owns its tab, and still has a
+			// turn in flight, so the spinner and the running count must not
+			// change here. What changes is that it is now visibly quiet:
+			// AppState.Stalled drives the "N stalled" segment on the info bar
+			// and the "⚠ <agent> quiet for …" warning on row 1, and this status
+			// text names the silence for the focused agent.
+			//
+			// The duration is rendered compactly and never ticks: it is the
+			// silence measured at the deciding moment, accurate only to the
+			// watchdog's tick, so a live countdown here would be a fiction.
+			// Anything the agent says next clears the marker (see
+			// AppState.clearStall).
+			s.Stalled = true
+			s.StalledQuiet = event.Quiet
+			s.StalledPhase = event.Phase
+			if phase := strings.TrimSpace(event.Phase); phase != "" {
+				s.StatusText = fmt.Sprintf("quiet %s (%s)", stallDuration(event.Quiet), phase)
+			} else {
+				s.StatusText = fmt.Sprintf("quiet %s", stallDuration(event.Quiet))
 			}
 			if event.ID == m.Focused.ID() {
 				m.updateViewport()

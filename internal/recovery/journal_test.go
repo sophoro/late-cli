@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -67,6 +68,19 @@ func jrnlWriteRaw(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("WriteFile(%s): %v", path, err)
 	}
+}
+
+// jrnlPathForTest resolves a session's journal path, failing the test rather
+// than returning an error the caller would have to switch on. Tests that lay a
+// file down by hand need it BEFORE any Open, since the read-only paths never
+// create the directory.
+func jrnlPathForTest(t *testing.T, sessionID string) string {
+	t.Helper()
+	path, err := JournalPath(sessionID)
+	if err != nil {
+		t.Fatalf("JournalPath(%q): %v", sessionID, err)
+	}
+	return path
 }
 
 // TestJournalAppendReadRoundTrip pins the core promise: five records of five
@@ -198,6 +212,189 @@ func TestJournalAppendReadRoundTrip(t *testing.T) {
 			t.Errorf("line %d is not the exact encoding of the parsed record:\n on disk: %s\n re-made : %s", i+1, line, re)
 		}
 	}
+}
+
+// preExistingRecordKeys is the on-disk vocabulary as it stood BEFORE the
+// subagent_stalled kind was added. It is deliberately a literal copy of the
+// old field set rather than something derived from Record by reflection: the
+// point is that a stalled record introduces no key of its own (its reason rides
+// in the err field every failure-ish kind already used), and a reflection-based
+// list would grow silently in the same commit that broke it.
+var preExistingRecordKeys = map[string]bool{
+	"seq": true, "kind": true, "ts": true, "session_id": true,
+	"working_dir": true, "history_path": true, "turn": true,
+	"tool_call_id": true, "tool_name": true, "tool_call_ids": true,
+	"child_id": true, "agent_type": true,
+	"goal": true, "output": true, "result": true, "err": true,
+	"todos": true, "history_len": true,
+}
+
+// TestJournalSubagentStalledRoundTrip pins the on-disk contract of the new kind
+// from both directions: a subagent_stalled record comes back through Read with
+// its reason in Err (there is no dedicated field, by design), and a journal
+// written by a binary that never heard of the kind still parses.
+func TestJournalSubagentStalledRoundTrip(t *testing.T) {
+	t.Run("a stalled record survives write and read", func(t *testing.T) {
+		jrnlDir(t)
+		const id = "session-20260101-stalled"
+		const reason = "no sign of life for 15m0s while tool bash — quoted \"unicode\" ✓"
+
+		j, err := Open(id)
+		if err != nil {
+			t.Fatalf("Open(%q): %v", id, err)
+		}
+		written := []Record{
+			{Kind: RunKindStarted, SessionID: id, WorkingDir: "/work", HistoryLen: 2},
+			{Kind: RunKindSubagentStarted, ChildID: "child-2", AgentType: "coder", Goal: "run the suite"},
+			{Kind: RunKindSubagentStalled, ChildID: "child-2", AgentType: "coder", Err: reason},
+		}
+		for _, r := range written {
+			if err := j.Append(r); err != nil {
+				t.Fatalf("Append(%s): %v", r.Kind, err)
+			}
+		}
+		if err := j.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		got, err := Read(id)
+		if err != nil {
+			t.Fatalf("Read(%q): %v", id, err)
+		}
+		if len(got) != len(written) {
+			t.Fatalf("Read returned %d records, want %d", len(got), len(written))
+		}
+		last := got[len(got)-1]
+		if last.Kind != RunKindSubagentStalled {
+			t.Errorf("last Kind = %q, want %q", last.Kind, RunKindSubagentStalled)
+		}
+		// The reason is the payload. Losing it would leave `late recover` able
+		// to say only that something stopped, not why.
+		if last.Err != reason {
+			t.Errorf("Err = %q, want the reason %q unchanged", last.Err, reason)
+		}
+		if last.ChildID != "child-2" || last.AgentType != "coder" {
+			t.Errorf("child identity = %q/%q, want child-2/coder", last.ChildID, last.AgentType)
+		}
+		// A stall is not a finish and must not smuggle an output or a goal in.
+		if last.Output != "" || last.Goal != "" || last.Result != "" {
+			t.Errorf("a stalled record carries Output/Goal/Result = %q/%q/%q, want all empty",
+				last.Output, last.Goal, last.Result)
+		}
+		if last.Seq != 3 {
+			t.Errorf("Seq = %d, want 3", last.Seq)
+		}
+
+		// And the line on disk is exactly the re-encoding of what was parsed, so
+		// no field was dropped or invented between the two.
+		raw := jrnlReadRaw(t, jrnlPathForTest(t, id))
+		lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+		if len(lines) != len(written) {
+			t.Fatalf("journal has %d lines, want %d\n%s", len(lines), len(written), raw)
+		}
+		re, err := json.Marshal(got[len(got)-1])
+		if err != nil {
+			t.Fatalf("re-marshal: %v", err)
+		}
+		if lines[len(lines)-1] != string(re) {
+			t.Errorf("the stalled line is not the exact encoding of the parsed record:\n on disk: %s\n re-made : %s",
+				lines[len(lines)-1], re)
+		}
+		if !strings.Contains(lines[len(lines)-1], `"kind":"`+RunKindSubagentStalled+`"`) {
+			t.Errorf("the stalled line does not name the kind verbatim: %s", lines[len(lines)-1])
+		}
+
+		// No key on that line is new: the format is additive at the KIND level
+		// only, so an older reader can still parse the file it never expected.
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &keys); err != nil {
+			t.Fatalf("unmarshal the stalled line: %v", err)
+		}
+		for key := range keys {
+			if !preExistingRecordKeys[key] {
+				t.Errorf("the stalled line introduces a new on-disk key %q; the reason must ride in %q (all keys: %v)",
+					key, "err", sortedKeys(keys))
+			}
+		}
+	})
+
+	t.Run("a journal written without the new kind still parses", func(t *testing.T) {
+		jrnlDir(t)
+		const id = "session-20260101-prestall"
+		path := jrnlPathForTest(t, id)
+
+		// Laid down by hand, in the exact shape a binary from before the kind
+		// wrote: old kinds only, no subagent_stalled line, and no field that did
+		// not already exist.
+		jrnlWriteRaw(t, path,
+			`{"seq":1,"kind":"run_started","ts":"2026-01-01T10:00:00Z","session_id":"`+id+`","working_dir":"/work","history_len":2}`+"\n"+
+				`{"seq":2,"kind":"subagent_started","ts":"2026-01-01T10:01:00Z","session_id":"`+id+`","child_id":"child-1","agent_type":"scout","goal":"read it"}`+"\n"+
+				`{"seq":3,"kind":"subagent_finished","ts":"2026-01-01T10:02:00Z","session_id":"`+id+`","child_id":"child-1","agent_type":"scout","output":"done"}`+"\n")
+
+		got, err := Read(id)
+		if err != nil {
+			t.Fatalf("Read(%q): %v", id, err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("Read returned %d records, want 3: %+v", len(got), got)
+		}
+		wantKinds := []string{RunKindStarted, RunKindSubagentStarted, RunKindSubagentFinished}
+		for i, want := range wantKinds {
+			if got[i].Kind != want {
+				t.Errorf("record %d: Kind = %q, want %q", i+1, got[i].Kind, want)
+			}
+			if got[i].Seq != int64(i+1) {
+				t.Errorf("record %d: Seq = %d, want %d", i+1, got[i].Seq, i+1)
+			}
+		}
+		if got[1].ChildID != "child-1" || got[1].Goal != "read it" {
+			t.Errorf("the started record lost fields: %+v", got[1])
+		}
+		if got[2].Output != "done" {
+			t.Errorf("the finished record lost its output: %+v", got[2])
+		}
+		// And it analyzes as a fully-accounted-for child: the new counters stay
+		// at zero rather than reading an absent stall as an unfinished child.
+		rep := Analyze(got)
+		if rep.SubagentsFinished != 1 || rep.SubagentsStalled != 0 || rep.SubagentsUnfinished != 0 {
+			t.Errorf("a pre-stall journal analyzed as finished=%d stalled=%d unfinished=%d, want 1/0/0",
+				rep.SubagentsFinished, rep.SubagentsStalled, rep.SubagentsUnfinished)
+		}
+	})
+
+	t.Run("an unknown kind does not poison the records around it", func(t *testing.T) {
+		// The mirror of the case above: a journal whose writer knows kinds this
+		// binary does not. Read skips nothing and errors on nothing; Analyze
+		// simply has nothing to say about the stranger.
+		jrnlDir(t)
+		const id = "session-20260101-unknown"
+		jrnlWriteRaw(t, jrnlPathForTest(t, id),
+			`{"seq":1,"kind":"subagent_started","session_id":"`+id+`","child_id":"c1"}`+"\n"+
+				`{"seq":2,"kind":"subagent_restarted_in_a_fork","session_id":"`+id+`","child_id":"c1"}`+"\n")
+		got, err := Read(id)
+		if err != nil {
+			t.Fatalf("Read(%q): %v", id, err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("Read returned %d records, want 2 (an unknown kind is data, not damage)", len(got))
+		}
+		rep := Analyze(got)
+		if rep.SubagentsUnfinished != 1 || rep.SubagentsStalled != 0 {
+			t.Errorf("unfinished=%d stalled=%d, want 1/0: an unrecognised record resolves nothing",
+				rep.SubagentsUnfinished, rep.SubagentsStalled)
+		}
+	})
+}
+
+// sortedKeys returns the keys of m in order, for a failure message that must
+// show the whole line's vocabulary rather than a map's random one.
+func sortedKeys(m map[string]json.RawMessage) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // TestJournalOpenContinuesSeqAfterClose pins the crash-resume guarantee that
@@ -474,18 +671,19 @@ func TestJournalPathValidation(t *testing.T) {
 }
 
 // TestFsyncKindTruthTable pins the durability policy, which IS the asymmetry:
-// of the nine kinds, exactly the six nothing else in the system holds are
-// Sync()ed, and the two reconstructible ones (plus any unknown kind, which
-// falls to the default arm) are not.
+// of the ten kinds, exactly the six nothing else in the system holds are
+// Sync()ed, and the four reconstructible or merely-informational ones (plus any
+// unknown kind, which falls to the default arm) are not.
 func TestFsyncKindTruthTable(t *testing.T) {
 	cases := []struct {
 		kind string
 		want bool
 	}{
-		// The nine constants, exhaustively — the closed vocabulary.
+		// The ten constants, exhaustively — the closed vocabulary.
 		{RunKindStarted, false},         // reconstructible from the sidecar
 		{RunKindTurnCommitted, false},   // the history file already fsynced it
 		{RunKindSubagentStarted, false}, // nothing unrecoverable happened yet
+		{RunKindSubagentStalled, false}, // the process is alive; the tool result it triggers is fsynced
 		{RunKindToolResult, true},       // its absence makes the next request 400
 		{RunKindSubagentFinished, true}, // the output lives only in a closure
 		{RunKindTodos, true},            // the list is purely in memory
@@ -508,8 +706,8 @@ func TestFsyncKindTruthTable(t *testing.T) {
 			fsynced++
 		}
 	}
-	if len(kinds) != 9 {
-		t.Fatalf("the table covers %d of the nine RunKind* constants, want all 9: %v", len(kinds), kinds)
+	if len(kinds) != 10 {
+		t.Fatalf("the table covers %d of the ten RunKind* constants, want all 10: %v", len(kinds), kinds)
 	}
 	if fsynced != 6 {
 		t.Errorf("the table marks %d kinds fsynced, want 6", fsynced)

@@ -8,6 +8,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/executor"
+	"late/internal/liveness"
 	"late/internal/session"
 	"net/http"
 	"os"
@@ -96,6 +97,17 @@ type BaseOrchestrator struct {
 	// too (cmd/late/main.go propagates it in the spawn runner).
 	diagnosticsFn func(msg string)
 	diagMu        sync.RWMutex
+
+	// liveness records this agent's last sign of life and the phase it was in
+	// (thinking, streaming, a tool call, an approval wait). It exists because a
+	// child orchestrator that stops making progress is otherwise
+	// indistinguishable from one that is busy: every symptom lives below the
+	// TUI, in a stream loop or a tool call, and nothing there carries a
+	// per-agent activity timestamp. Written from the turn-start, stream-chunk,
+	// compaction, retrieval and tool paths, read by Liveness(). Never guarded by
+	// mu — the tracker is internally atomic, so a touch must never be made
+	// while holding mu (it would put lock contention on the per-token path).
+	liveness *liveness.Tracker
 }
 
 func NewBaseOrchestrator(id string, sess *session.Session, middlewares []common.ToolMiddleware, maxTurns int) *BaseOrchestrator {
@@ -113,6 +125,10 @@ func NewBaseOrchestrator(id string, sess *session.Session, middlewares []common.
 		maxTurns:             maxTurns,
 		childSeq:             childSeq,
 		bootstrapGateTimeout: defaultBootstrapGateTimeout,
+		// Seeded at "thinking" so an agent has a sign of life from the moment
+		// it exists: a child that hangs before its first token is then
+		// measurable against its own start instead of reading as unmonitored.
+		liveness: liveness.New(time.Now(), "thinking"),
 	}
 }
 
@@ -259,7 +275,13 @@ func (o *BaseOrchestrator) SupportsVision() bool {
 	return o.sess.Client().SupportsVision()
 }
 
+// RefreshContextSize re-probes the backend's context window. It is a sign of
+// life in its own right — it round-trips to the backend — and it is the step
+// that runs at every turn boundary right before compaction is considered, so
+// it stamps the "compacting" phase rather than leaving the tracker on whatever
+// the previous turn ended with.
 func (o *BaseOrchestrator) RefreshContextSize(ctx context.Context) {
+	o.liveness.Touch("compacting")
 	o.sess.Client().RefreshContextSize(ctx)
 }
 
@@ -305,6 +327,25 @@ func (o *BaseOrchestrator) hasQueuedMessages() bool {
 }
 
 func (o *BaseOrchestrator) ID() string { return o.id }
+
+// Liveness returns this agent's last sign of life as of now: how long it has
+// been quiet, and the phase it was in when it last moved.
+//
+// An orchestrator built without a tracker (a hand-constructed
+// *BaseOrchestrator, as tests do) returns the zero Snapshot rather than
+// panicking, and the zero Snapshot means "no information" — not "quiet since
+// the epoch". Consumers must therefore treat an empty Phase as unmonitored,
+// never as a stall.
+func (o *BaseOrchestrator) Liveness() liveness.Snapshot {
+	return o.liveness.Snapshot(time.Now())
+}
+
+// LivenessTracker returns the tracker itself, for a caller that needs to hand
+// it down (a watchdog reading it on a tick, or a context injection) rather
+// than take a single sample. nil when the orchestrator was built without one.
+func (o *BaseOrchestrator) LivenessTracker() *liveness.Tracker {
+	return o.liveness
+}
 
 func (o *BaseOrchestrator) Submit(text string, images []string) error {
 	msg := client.ChatMessage{Role: "user", AttachedFiles: images}
@@ -406,6 +447,10 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 
 	// Inject orchestrator ID into context for tool interactions
 	ctx = context.WithValue(ctx, common.OrchestratorIDKey, o.id)
+	// Attach this agent's liveness tracker so everything downstream — the
+	// executor's tool loop, an approval middleware — can stamp it without any
+	// of the layers in between taking a new parameter.
+	ctx = liveness.WithTracker(ctx, o.liveness)
 
 	if strings.TrimSpace(text) != "" {
 		if err := o.sess.AddUserMessage(text); err != nil {
@@ -445,6 +490,10 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 		if ctx.Err() != nil {
 			return
 		}
+		// A new turn is a sign of life, and "thinking" is the phase a turn
+		// spends most of its silence in (waiting for the first token). Stamped
+		// before the mutex below, like every other touch site here.
+		o.liveness.Touch("thinking")
 		o.RefreshContextSize(ctx)
 		o.mu.Lock()
 		msgs := o.pendingMsgs
@@ -463,6 +512,7 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 		// history so the just-submitted task is what gets scored against.
 		// The hook owns its failures: it never aborts the turn.
 		if h := o.retrievalHook(); h != nil {
+			o.liveness.Touch("retrieving")
 			h(ctx)
 		}
 
@@ -490,6 +540,12 @@ func (o *BaseOrchestrator) Execute(text string) (string, error) {
 			o.acc.Append(res)
 			accCopy := o.acc
 			o.mu.Unlock()
+
+			// Every streamed delta is a sign of life. Outside the lock above on
+			// purpose: this is the per-token path, and the tracker is atomic so
+			// it needs no protection — taking mu here would serialise the
+			// stream against anything else reading run state.
+			o.liveness.Touch("streaming")
 
 			o.eventCh <- common.ContentEvent{
 				ID:               o.id,
@@ -642,6 +698,10 @@ func (o *BaseOrchestrator) run() {
 
 	// Inject orchestrator ID into context for tool interactions
 	ctx = context.WithValue(ctx, common.OrchestratorIDKey, o.id)
+	// Same tracker injection as Execute: the Submit/run() path is the other
+	// half of every agent's lifecycle, and an agent driven through Submit has to
+	// be observable too.
+	ctx = liveness.WithTracker(ctx, o.liveness)
 
 	for {
 		if ctx.Err() != nil {
@@ -653,6 +713,9 @@ func (o *BaseOrchestrator) run() {
 			if ctx.Err() != nil {
 				return
 			}
+			// Turn start is a sign of life; "thinking" is the phase most of a
+			// turn's silence is spent in. Outside the mu block below.
+			o.liveness.Touch("thinking")
 			o.RefreshContextSize(ctx)
 			o.mu.Lock()
 			msgs := o.pendingMsgs
@@ -667,6 +730,7 @@ func (o *BaseOrchestrator) run() {
 			// Retrieval read side (Step 17): same hook as Execute's turn
 			// start — this is the run()/Submit path's stream request.
 			if h := o.retrievalHook(); h != nil {
+				o.liveness.Touch("retrieving")
 				h(ctx)
 			}
 
@@ -697,6 +761,10 @@ func (o *BaseOrchestrator) run() {
 				o.acc.Append(res)
 				accCopy := o.acc // Copy for event
 				o.mu.Unlock()
+
+				// Streamed delta = sign of life, stamped after the unlock above:
+				// never hold mu across a touch, and this runs per token.
+				o.liveness.Touch("streaming")
 
 				o.eventCh <- common.ContentEvent{
 					ID:               o.id,

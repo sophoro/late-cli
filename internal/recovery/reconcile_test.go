@@ -148,6 +148,12 @@ func (c rcCase) check(t *testing.T, got Report, perm string) {
 	if got.SubagentsFinished != c.want.SubagentsFinished {
 		t.Errorf("SubagentsFinished = %d, want %d under %s", got.SubagentsFinished, c.want.SubagentsFinished, perm)
 	}
+	if got.SubagentsUnfinished != c.want.SubagentsUnfinished {
+		t.Errorf("SubagentsUnfinished = %d, want %d under %s", got.SubagentsUnfinished, c.want.SubagentsUnfinished, perm)
+	}
+	if got.SubagentsStalled != c.want.SubagentsStalled {
+		t.Errorf("SubagentsStalled = %d, want %d under %s", got.SubagentsStalled, c.want.SubagentsStalled, perm)
+	}
 	if got.LastSeq != c.want.LastSeq {
 		t.Errorf("LastSeq = %d, want %d under %s (the high-water mark is a maximum, not the last element)", got.LastSeq, c.want.LastSeq, perm)
 	}
@@ -489,6 +495,142 @@ func TestAnalyzeTodosFromHighestSeqRecord(t *testing.T) {
 			t.Errorf("Todos = %+v, want nil: the winning snapshot is empty", got)
 		}
 	})
+}
+
+// ---------- Child fates: started -> (stalled)? -> finished ----------
+
+// TestAnalyzeSubagentFates pins the pairing that makes a stalled child a
+// reportable fact rather than a silence: each child's LAST subagent record of
+// any kind decides which of the three buckets it lands in, and the buckets are
+// mutually exclusive by construction. Every case is checked under every
+// permutation, because "latest" is a property of Seq, not of slice position.
+func TestAnalyzeSubagentFates(t *testing.T) {
+	cases := []struct {
+		name                          string
+		recs                          []Record
+		finished, unfinished, stalled int
+	}{
+		{
+			// The child the watchdog stopped: it is KNOWN stopped, so it is
+			// stalled and not also "still running".
+			name: "started then stalled is stalled, not unfinished",
+			recs: rcWith("s-stall",
+				Record{Seq: 1, Kind: RunKindSubagentStarted, ChildID: "c1", AgentType: "scout", Goal: "map the repo"},
+				Record{Seq: 2, Kind: RunKindSubagentStalled, ChildID: "c1", AgentType: "scout",
+					Err: "no sign of life for 15m0s while streaming"},
+			),
+			stalled: 1,
+		},
+		{
+			// The crash case: nothing ever resolved the spawn, so the report says
+			// the work may be partially applied.
+			name: "started only is unfinished, not stalled",
+			recs: rcWith("s-lost",
+				Record{Seq: 1, Kind: RunKindStarted, Goal: "g"},
+				Record{Seq: 2, Kind: RunKindSubagentStarted, ChildID: "c1", AgentType: "scout"},
+			),
+			unfinished: 1,
+		},
+		{
+			// A stalled child that still unwound and reported: the finish is the
+			// last word, so neither of the two alarms may fire for it.
+			name: "started, stalled, then finished is finished only",
+			recs: rcWith("s-recovered",
+				Record{Seq: 1, Kind: RunKindSubagentStarted, ChildID: "c1", AgentType: "scout"},
+				Record{Seq: 2, Kind: RunKindSubagentStalled, ChildID: "c1", AgentType: "scout", Err: "quiet 900s"},
+				Record{Seq: 3, Kind: RunKindSubagentFinished, ChildID: "c1", AgentType: "scout", Output: "arrived late"},
+			),
+			finished: 1,
+		},
+		{
+			// Two children in one batch: each is judged on its own records, and
+			// the interleaving must not let one child's end answer the other.
+			name: "two children, one finished and one stalled",
+			recs: rcWith("s-two",
+				Record{Seq: 1, Kind: RunKindSubagentStarted, ChildID: "c1", AgentType: "scout"},
+				Record{Seq: 2, Kind: RunKindSubagentStarted, ChildID: "c2", AgentType: "coder"},
+				Record{Seq: 3, Kind: RunKindSubagentFinished, ChildID: "c1", AgentType: "scout", Output: "ok"},
+				Record{Seq: 4, Kind: RunKindSubagentStalled, ChildID: "c2", AgentType: "coder", Err: "quiet 20m while tool bash"},
+			),
+			finished: 1, stalled: 1,
+		},
+		{
+			// Child IDs are per-process counters, so a resumed run can re-issue
+			// "subagent-0". The re-spawn that never came back is unfinished even
+			// though the same ID finished once before.
+			name: "a re-spawn that never returned is unfinished",
+			recs: rcWith("s-respawn",
+				Record{Seq: 1, Kind: RunKindSubagentStarted, ChildID: "subagent-0"},
+				Record{Seq: 2, Kind: RunKindSubagentFinished, ChildID: "subagent-0", Output: "first run"},
+				Record{Seq: 3, Kind: RunKindSubagentStarted, ChildID: "subagent-0"},
+			),
+			finished: 1, unfinished: 1,
+		},
+		{
+			// subagent_started is NOT fsynced, so a kill -9 can lose it while the
+			// later records survive; a lone stall must still be reported.
+			name: "a stall with no started record is still a stall",
+			recs: rcWith("s-stall-alone",
+				Record{Seq: 4, Kind: RunKindSubagentStalled, ChildID: "c9", Err: "quiet 900s while thinking"},
+			),
+			stalled: 1,
+		},
+		{
+			// A record that names no child cannot be paired with a spawn, and
+			// folding all such records into one imaginary child would invent a
+			// finding the journal never made.
+			name: "records with an empty child id say nothing about any child",
+			recs: rcWith("s-blank",
+				Record{Seq: 1, Kind: RunKindSubagentStarted},
+				Record{Seq: 2, Kind: RunKindSubagentStalled, Err: "quiet"},
+				Record{Seq: 3, Kind: RunKindSubagentFinished},
+			),
+			finished: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			for label, perm := range rcAllPerms(tc.recs) {
+				got := Analyze(perm)
+				if got.SubagentsFinished != tc.finished {
+					t.Errorf("SubagentsFinished = %d, want %d under %s", got.SubagentsFinished, tc.finished, label)
+				}
+				if got.SubagentsUnfinished != tc.unfinished {
+					t.Errorf("SubagentsUnfinished = %d, want %d under %s", got.SubagentsUnfinished, tc.unfinished, label)
+				}
+				if got.SubagentsStalled != tc.stalled {
+					t.Errorf("SubagentsStalled = %d, want %d under %s", got.SubagentsStalled, tc.stalled, label)
+				}
+			}
+		})
+	}
+}
+
+// TestAnalyzeSubagentFatesTiesKeepAppendOrder pins the tie arm: a hand-built
+// fixture with one journal whose records all carry Seq 0 must fall back to the
+// append order, exactly like every other latest-of-a-kind in Analyze.
+func TestAnalyzeSubagentFatesTiesKeepAppendOrder(t *testing.T) {
+	stallThenFinish := rcWith("s-ties",
+		Record{Kind: RunKindSubagentStarted, ChildID: "c1"},
+		Record{Kind: RunKindSubagentStalled, ChildID: "c1", Err: "quiet"},
+		Record{Kind: RunKindSubagentFinished, ChildID: "c1", Output: "late"},
+	)
+	if got := Analyze(stallThenFinish); got.SubagentsStalled != 0 || got.SubagentsUnfinished != 0 {
+		t.Errorf("stall then finish (all Seq 0) = unfinished %d stalled %d, want 0/0: the appended finish is the last word",
+			got.SubagentsUnfinished, got.SubagentsStalled)
+	}
+
+	finishThenStall := rcWith("s-ties2",
+		Record{Kind: RunKindSubagentStarted, ChildID: "c1"},
+		Record{Kind: RunKindSubagentFinished, ChildID: "c1", Output: "late"},
+		Record{Kind: RunKindSubagentStalled, ChildID: "c1", Err: "quiet"},
+	)
+	if got := Analyze(finishThenStall); got.SubagentsStalled != 1 {
+		t.Errorf("finish then stall (all Seq 0) = stalled %d, want 1: the appended stall is the last word",
+			got.SubagentsStalled)
+	}
 }
 
 // ---------- Repair ----------

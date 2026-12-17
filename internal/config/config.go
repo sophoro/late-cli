@@ -287,6 +287,48 @@ type Config struct {
 	// var overrides it and the --max-async-subagents CLI flag wins over both.
 	MaxAsyncSubagents int `json:"max_async_subagents,omitempty"`
 
+	// SubagentStallNoticeSeconds is how long a subagent may go with no sign
+	// of life before Late reports it as quiet. It is a *int for the
+	// SubagentSummary reason: a plain int could not tell "the operator turned
+	// this off" from "the file never said anything", so an explicit 0 means
+	// OFF and only an ABSENT key falls back to
+	// DefaultSubagentStallNoticeSeconds. omitempty on a pointer omits nil
+	// only, so a pointer to 0 is written back out and the decision survives a
+	// SaveConfig round-trip. A negative value is a typo, not off, and falls
+	// back to the default. Read it through
+	// ResolveSubagentStallNoticeWithEnv, which states the nil case once; the
+	// LATE_SUBAGENT_STALL_NOTICE_SECONDS env var overrides the entry. There is
+	// deliberately no CLI flag.
+	SubagentStallNoticeSeconds *int `json:"subagent_stall_notice_seconds,omitempty"`
+
+	// SubagentStallTimeoutSeconds is how long a subagent may stay silent
+	// while it is waiting on the model before it is stopped and its partial
+	// work is returned to the parent. A *int, so that a 0 typed into
+	// config.json is a decision late can read (see
+	// SubagentStallNoticeSeconds for why the pointer is required): absent
+	// means DefaultSubagentStallTimeoutSeconds, explicit 0 means never stop,
+	// negative is a typo and falls back to the default. A control that stops
+	// a running agent on its own must be switchable off permanently, not only
+	// from the environment. Read it through
+	// ResolveSubagentStallTimeoutWithEnv; the
+	// LATE_SUBAGENT_STALL_TIMEOUT_SECONDS env var overrides the entry. There
+	// is deliberately no CLI flag.
+	SubagentStallTimeoutSeconds *int `json:"subagent_stall_timeout_seconds,omitempty"`
+
+	// SubagentToolStallTimeoutSeconds is the same ceiling for a subagent whose
+	// tool call is in flight and producing no output. Absent means
+	// DefaultSubagentToolStallTimeoutSeconds, which is 0 = off, because a
+	// silent long build (e.g. `make test`) is legitimate — so this knob is off
+	// both ways by default, and a positive value is an opt-in. The pointer is
+	// what lets an operator who opted in and then changed their mind write the
+	// 0 into config.json for good instead of exporting an env var on every
+	// launch (see SubagentStallNoticeSeconds). Negative is a typo and falls
+	// back to the default. Read it through
+	// ResolveSubagentToolStallTimeoutWithEnv; the
+	// LATE_SUBAGENT_TOOL_STALL_TIMEOUT_SECONDS env var overrides it. There is
+	// deliberately no CLI flag.
+	SubagentToolStallTimeoutSeconds *int `json:"subagent_tool_stall_timeout_seconds,omitempty"`
+
 	// PermissionMode selects how potentially dangerous commands are
 	// supervised. One of the PermissionMode* constants; empty means the
 	// default (ask-for-user-approval). Set via config file; the CLI flags
@@ -593,10 +635,34 @@ func (c *Config) Clone() *Config {
 		v := *c.ShowInfoBar
 		out.ShowInfoBar = &v
 	}
+	if c.SubagentStallNoticeSeconds != nil {
+		v := *c.SubagentStallNoticeSeconds
+		out.SubagentStallNoticeSeconds = &v
+	}
+	if c.SubagentStallTimeoutSeconds != nil {
+		v := *c.SubagentStallTimeoutSeconds
+		out.SubagentStallTimeoutSeconds = &v
+	}
+	if c.SubagentToolStallTimeoutSeconds != nil {
+		v := *c.SubagentToolStallTimeoutSeconds
+		out.SubagentToolStallTimeoutSeconds = &v
+	}
 	return &out
 }
 
 const DefaultMaxAsyncSubagents = 1
+
+// Subagent stall-control defaults. Each one is the value used when the env var
+// is unset or unusable AND the config key is absent or holds a negative value;
+// an explicit 0 in config.json is NOT the default, it means "off" (never act),
+// so DefaultSubagentToolStallTimeoutSeconds == 0 leaves a silent long-running
+// tool call alone unless the operator opts in — while a pointer to a positive
+// number opts in, and a pointer to 0 opts back out.
+const (
+	DefaultSubagentStallNoticeSeconds      = 120
+	DefaultSubagentStallTimeoutSeconds     = 900
+	DefaultSubagentToolStallTimeoutSeconds = 0
+)
 
 // InfoBarEnabled reports whether the info bar is shown. It is on unless the
 // user explicitly turned it off; a nil config also means on.
@@ -815,6 +881,107 @@ func ResolveMaxAsyncSubagentsWithEnv(cfg *Config, flagVal int, lookup EnvLookup)
 		return cfg.MaxAsyncSubagents
 	}
 	return DefaultMaxAsyncSubagents
+}
+
+// ResolveSubagentStallNotice returns how long a subagent may go with no sign of
+// life before Late reports it as quiet (a resolved 0 = never report). See
+// ResolveSubagentStallNoticeWithEnv for the precedence.
+func ResolveSubagentStallNotice(cfg *Config) int {
+	return ResolveSubagentStallNoticeWithEnv(cfg, os.LookupEnv)
+}
+
+// ResolveSubagentStallNoticeWithEnv resolves the stall notice threshold:
+// LATE_SUBAGENT_STALL_NOTICE_SECONDS > config > DefaultSubagentStallNoticeSeconds.
+// There is deliberately no CLI flag. A resolved 0 means "never report", and
+// BOTH sources can say so: the env var with "0", or config.json with
+// "subagent_stall_notice_seconds": 0 — the field is a *int precisely so an
+// explicit 0 is distinguishable from an absent key. The full table:
+//
+//   - env set, parseable and >= 0: the env value (env "0" = off).
+//   - env unset, empty, unparseable or negative: fall through to the config
+//     entry. A typo in an env var must not silently disable a guard the
+//     operator configured, and it must not silently turn one on either, so an
+//     unusable env value is ignored rather than read as 0.
+//   - config pointer nil (key absent): DefaultSubagentStallNoticeSeconds.
+//   - config pointer to 0: 0, honored = off.
+//   - config pointer to a negative value: DefaultSubagentStallNoticeSeconds.
+//     A negative wait is not "off", it is a hand-edit that went the wrong way
+//     past zero, so it lands on the default rather than on either extreme.
+func ResolveSubagentStallNoticeWithEnv(cfg *Config, lookup EnvLookup) int {
+	if value, ok := nonEmptyEnv(lookup, "LATE_SUBAGENT_STALL_NOTICE_SECONDS"); ok {
+		var parsed int
+		if _, err := fmt.Sscanf(value, "%d", &parsed); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	if cfg != nil && cfg.SubagentStallNoticeSeconds != nil && *cfg.SubagentStallNoticeSeconds >= 0 {
+		return *cfg.SubagentStallNoticeSeconds
+	}
+	return DefaultSubagentStallNoticeSeconds
+}
+
+// ResolveSubagentStallTimeout returns how long a subagent may stay silent while
+// it is waiting on the model before it is stopped and its partial work is
+// returned to the parent (0 = never stop). See
+// ResolveSubagentStallTimeoutWithEnv for the precedence.
+func ResolveSubagentStallTimeout(cfg *Config) int {
+	return ResolveSubagentStallTimeoutWithEnv(cfg, os.LookupEnv)
+}
+
+// ResolveSubagentStallTimeoutWithEnv resolves the model-silence ceiling:
+// LATE_SUBAGENT_STALL_TIMEOUT_SECONDS > config > DefaultSubagentStallTimeoutSeconds.
+// There is deliberately no CLI flag. A resolved 0 means "never stop", and this
+// is the control where that must be settable from the file: an automatic stop
+// that can only be disabled by exporting an env var is a control an operator
+// cannot actually decline. So the table is the one documented on
+// ResolveSubagentStallNoticeWithEnv — env set, parseable and >= 0 wins (env "0"
+// = off); env unset, empty, unparseable or negative falls through to the config
+// entry, never silently to 0; config pointer nil (key absent) means the default;
+// config pointer to 0 means off; config pointer to a negative value means the
+// default, because a negative wait is a typo rather than an instruction.
+func ResolveSubagentStallTimeoutWithEnv(cfg *Config, lookup EnvLookup) int {
+	if value, ok := nonEmptyEnv(lookup, "LATE_SUBAGENT_STALL_TIMEOUT_SECONDS"); ok {
+		var parsed int
+		if _, err := fmt.Sscanf(value, "%d", &parsed); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	if cfg != nil && cfg.SubagentStallTimeoutSeconds != nil && *cfg.SubagentStallTimeoutSeconds >= 0 {
+		return *cfg.SubagentStallTimeoutSeconds
+	}
+	return DefaultSubagentStallTimeoutSeconds
+}
+
+// ResolveSubagentToolStallTimeout returns how long a subagent may stay silent
+// while a tool call is in flight before it is stopped (0 = never stop, the
+// default: a silent long build such as `make test` is legitimate). See
+// ResolveSubagentToolStallTimeoutWithEnv for the precedence.
+func ResolveSubagentToolStallTimeout(cfg *Config) int {
+	return ResolveSubagentToolStallTimeoutWithEnv(cfg, os.LookupEnv)
+}
+
+// ResolveSubagentToolStallTimeoutWithEnv resolves the tool-in-flight ceiling:
+// LATE_SUBAGENT_TOOL_STALL_TIMEOUT_SECONDS > config >
+// DefaultSubagentToolStallTimeoutSeconds (0 = off). There is deliberately no CLI
+// flag, and the table is the one documented on
+// ResolveSubagentStallNoticeWithEnv: env set, parseable and >= 0 wins (env "0" =
+// off); env unset, empty, unparseable or negative falls through to the config
+// entry, never silently to 0; config pointer nil (key absent) means the default,
+// which here is 0 = off, because a silent long build is normal; config pointer to
+// 0 means off; config pointer to a negative value means the default. The pointer
+// matters for the way back: an operator who opted this in can undo it in
+// config.json for good, not just for the life of one exported env var.
+func ResolveSubagentToolStallTimeoutWithEnv(cfg *Config, lookup EnvLookup) int {
+	if value, ok := nonEmptyEnv(lookup, "LATE_SUBAGENT_TOOL_STALL_TIMEOUT_SECONDS"); ok {
+		var parsed int
+		if _, err := fmt.Sscanf(value, "%d", &parsed); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	if cfg != nil && cfg.SubagentToolStallTimeoutSeconds != nil && *cfg.SubagentToolStallTimeoutSeconds >= 0 {
+		return *cfg.SubagentToolStallTimeoutSeconds
+	}
+	return DefaultSubagentToolStallTimeoutSeconds
 }
 
 // ResolveSaveSubagentHistories determines whether subagent history

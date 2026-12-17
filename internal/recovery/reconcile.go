@@ -37,6 +37,18 @@ type Report struct {
 	ToolResultsRecorded int `json:"tool_results_recorded"`
 	// SubagentsFinished counts subagent_finished records.
 	SubagentsFinished int `json:"subagents_finished"`
+	// SubagentsUnfinished counts DISTINCT child IDs that were started and never
+	// resolved: their latest subagent record (by Seq) is a subagent_started, so
+	// nothing in the journal says the child ever came back. Its work may be
+	// partially applied — the files it wrote are on disk, its result never
+	// reached the parent. Zero when every started child was accounted for.
+	SubagentsUnfinished int `json:"subagents_unfinished,omitempty"`
+	// SubagentsStalled counts DISTINCT child IDs whose latest subagent record is
+	// a subagent_stalled: the watchdog stopped them for going quiet. They are NOT
+	// counted as unfinished — a stalled child is known-stopped, not
+	// unknown-living — and a child that stalled and then still reported its
+	// finish is counted here not at all, only in SubagentsFinished.
+	SubagentsStalled int `json:"subagents_stalled,omitempty"`
 	// DanglingToolCalls names the tool_calls of the LAST committed turn that no
 	// later tool_result answered — the exact gap that makes the next request
 	// 400. Nil when the journal holds no turn_committed record, and when the
@@ -72,10 +84,11 @@ type Report struct {
 // It is ORDER-INDEPENDENT: callers may hand it records in any order (a merged
 // or filtered slice, a replayed tail, a hand-built fixture), so every "last"
 // below — the last committed turn, the last tool result, the last todo
-// snapshot, the last run_started, the journal's high-water mark — is chosen by
-// the HIGHEST Seq and never by slice position. Seq is a monotonic total order
-// that Open reseeds on reopen, so it survives a restart; slice position stops
-// meaning anything as soon as a caller filters. Ties (a fixture whose records
+// snapshot, the last run_started, the last record of any child's lifecycle, the
+// journal's high-water mark — is chosen by the HIGHEST Seq and never by slice
+// position. Seq is a monotonic total order that Open reseeds on reopen, so it
+// survives a restart; slice position stops meaning anything as soon as a caller
+// filters. Ties (a fixture whose records
 // all carry Seq 0) fall back to the later slice position, which is the append
 // order of an intact journal.
 //
@@ -108,6 +121,14 @@ func Analyze(records []Record) Report {
 	// here as well would count the same gap twice.
 	abandoned := make(map[string]bool)
 
+	// tails is the subagent pairing: for each child ID, the subagent record of
+	// ANY kind that came last. One child's fate is decided by its latest word,
+	// not by a tally, because the three kinds describe one lifecycle —
+	// started, then optionally stalled, then finished — and a child ID reused by
+	// a re-spawn (the counter restarts after a crash) is judged by its most
+	// recent spawn like everything else here.
+	tails := make(map[string]subagentTail)
+
 	for _, r := range records {
 		if rep.SessionID == "" && r.SessionID != "" {
 			rep.SessionID = r.SessionID
@@ -136,6 +157,10 @@ func Analyze(records []Record) Report {
 
 		case RunKindSubagentFinished:
 			rep.SubagentsFinished++
+			noteSubagentTail(tails, r)
+
+		case RunKindSubagentStarted, RunKindSubagentStalled:
+			noteSubagentTail(tails, r)
 
 		case RunKindStarted:
 			if !startSeen || r.Seq >= startSeq {
@@ -179,6 +204,28 @@ func Analyze(records []Record) Report {
 		}
 	}
 
+	// The children's fate, from the per-child tails. Whichever subagent record
+	// came last IS the answer for that child:
+	//
+	//   - a started tail means nothing ever resolved it: no finished record and
+	//     no stall, so the run died while the child was in flight. Its effects
+	//     are already on disk and its result never reached the parent, which is
+	//     the finding worth printing.
+	//   - a stalled tail means the watchdog stopped it on purpose. That is a
+	//     different fact from "still running" — it is known-stopped, with a
+	//     reason in Err — so it is counted here and NOT as unfinished.
+	//   - a finished tail needs no counter: SubagentsFinished already counts the
+	//     records, and a child that stalled and then still unwound to report is
+	//     exactly the case the tail rule exists to get right.
+	for _, tail := range tails {
+		switch tail.kind {
+		case RunKindSubagentStarted:
+			rep.SubagentsUnfinished++
+		case RunKindSubagentStalled:
+			rep.SubagentsStalled++
+		}
+	}
+
 	// Copied, not aliased: a Report is handed to renderers and encoders that
 	// must not be able to edit the records they were derived from.
 	if todosSeen && len(lastTodos) > 0 {
@@ -219,6 +266,34 @@ func markAbandoned(set map[string]bool, r Record) {
 		if id != "" {
 			set[id] = true
 		}
+	}
+}
+
+// subagentTail is what became of one child ID: the kind of the latest subagent
+// record that named it, and the Seq that record carried.
+type subagentTail struct {
+	seq  int64
+	kind string
+}
+
+// noteSubagentTail folds one subagent record into the per-child tails.
+//
+// "Latest" means the highest Seq, with ties broken by slice position (>=), the
+// same rule Analyze applies to every other last-of-a-kind — so the answer is
+// unchanged when a caller hands it a filtered, merged or shuffled slice, and an
+// intact journal still answers "the record appended last wins".
+//
+// A record with an empty ChildID is dropped rather than filed under "": a record
+// that names no child cannot be paired with a spawn, and merging every such
+// record into one imaginary child would invent a finding the journal does not
+// make.
+func noteSubagentTail(tails map[string]subagentTail, r Record) {
+	if r.ChildID == "" {
+		return
+	}
+	prev, ok := tails[r.ChildID]
+	if !ok || r.Seq >= prev.seq {
+		tails[r.ChildID] = subagentTail{seq: r.Seq, kind: r.Kind}
 	}
 }
 

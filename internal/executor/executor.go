@@ -15,6 +15,7 @@ import (
 	"late/internal/client"
 	"late/internal/common"
 	"late/internal/compaction"
+	"late/internal/liveness"
 	"late/internal/pathutil"
 	"late/internal/session"
 	"late/internal/skill"
@@ -315,11 +316,23 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 					if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 						return err
 					}
+					// The refused call still ends a loop iteration, so stamp it
+					// like any other: the agent demonstrably moved. Only the
+					// completion phase is stamped, never "tool <name>", because
+					// nothing is in flight — a policy reading that prefix would
+					// be told a build is running when no tool was ever started.
+					liveness.Touch(ctx, "tool done "+tc.Function.Name)
 					continue
 				}
 			}
 		}
 
+		// "tool <name>" is the vocabulary the stall policy matches on: it says
+		// work is in flight under a name, which is what separates "a long build
+		// is running" from "the provider went silent". Stamped before the call
+		// so the wait itself is attributed to the tool, not to the model. A no-op
+		// when the caller attached no tracker (direct tool calls, tests).
+		liveness.Touch(ctx, "tool "+tc.Function.Name)
 		result, err := runToolCall(runner, ctx, tc)
 		// keep the panic-derived failure typed before the save below shadows err
 		toolErr := err
@@ -348,6 +361,12 @@ func ExecuteToolCalls(ctx context.Context, sess *session.Session, toolCalls []cl
 		if err := sess.AddToolResultMessage(tc.ID, result); err != nil {
 			return err
 		}
+		// The result is in history: this agent is alive and no longer inside
+		// that tool. The "tool done " form keeps the "tool " prefix (still a
+		// tool-loop phase, not model silence) while naming the call that just
+		// finished, and it is immediately superseded by the next iteration's
+		// "tool <name>" stamp.
+		liveness.Touch(ctx, "tool done "+tc.Function.Name)
 		// recovery: journalled only AFTER the result is durable, so a crash
 		// before the save leaves the call dangling (and repairable) instead of
 		// falsely answered. toolErr keeps a panic/failure recorded as a failure.

@@ -28,12 +28,14 @@ import (
 	appconfig "late/internal/config"
 	"late/internal/configenv"
 	"late/internal/helptext"
+	"late/internal/liveness"
 	"late/internal/mcp"
 	"late/internal/pathutil"
 	"late/internal/plugin"
 	"late/internal/projectmem"
 	"late/internal/recovery"
 	"late/internal/session"
+	"late/internal/stall"
 	"late/internal/subagent"
 	"late/internal/tool"
 	"late/internal/trust"
@@ -705,6 +707,16 @@ func main() {
 	vteCompat, vteErr := appconfig.ResolveVTECompat(appConfig, *vteCompatReq, os.LookupEnv)
 	if vteErr != nil {
 		fmt.Fprintf(os.Stderr, "Warning: %v\n", vteErr)
+	}
+	// Stall control for spawned subagents. A child is a synchronous call inside
+	// the parent's own turn, so without this a child whose provider connection
+	// goes quiet (open socket, no bytes, therefore no error and no retry) parks
+	// the whole run. 0 disables the corresponding control.
+	stallPolicy := stall.Policy{
+		Notice:    time.Duration(appconfig.ResolveSubagentStallNotice(appConfig)) * time.Second,
+		ModelStop: time.Duration(appconfig.ResolveSubagentStallTimeout(appConfig)) * time.Second,
+		ToolStop:  time.Duration(appconfig.ResolveSubagentToolStallTimeout(appConfig)) * time.Second,
+		Now:       time.Now,
 	}
 	maxAsyncSubagents := appconfig.ResolveMaxAsyncSubagents(appConfig, *maxAsyncSubagentsReq)
 	// spawn_subagents replaces spawn_subagent when more than one subagent may run at once.
@@ -2672,6 +2684,10 @@ func main() {
 	// choice and the enable/limit gating.
 	runner := func(ctx context.Context, goal string, ctxFiles []string, agentType string) (result string, runErr error) {
 		var childID string
+		// journalDone is set on the paths that write their own durable record
+		// (a contained child panic), so the deferred finish below cannot log the
+		// same child twice with two different stories about how it ended.
+		var journalDone bool
 		// recovery: pairs with the subagent_started record written in
 		// internal/agent/agent.go, matched by child ID. Deferred so the durable
 		// record survives every exit path, including a panicking child, which
@@ -2680,12 +2696,12 @@ func main() {
 		// would fabricate an orphan.
 		defer func() {
 			if rec := recover(); rec != nil {
-				if childID != "" {
+				if childID != "" && !journalDone {
 					sess.RecoverySink().SubagentFinished(childID, agentType, "", fmt.Errorf("panic: %v", rec))
 				}
 				panic(rec) // re-panic unwrapped: preserve existing behaviour exactly
 			}
-			if childID != "" {
+			if childID != "" && !journalDone {
 				sess.RecoverySink().SubagentFinished(childID, agentType, result, runErr)
 			}
 		}()
@@ -2788,8 +2804,75 @@ func main() {
 			bo.SetDiagnostics(diag)
 		}
 
-		res, err := child.Execute("")
+		// The guarded run: `err` keeps its meaning (the child's own failure) and
+		// `res` keeps holding the child's text, so the three branches below read
+		// exactly as they did before. The type assertion is the guard — a child
+		// that cannot report liveness or be cancelled is run unguarded, because
+		// there is nothing a watchdog could do about it.
+		var res string
+		var guarded stall.Result
+		if handle, ok := child.(childHandle); ok {
+			guarded = runChildGuarded(ctx, handle, stallPolicy, func(snap liveness.Snapshot) {
+				// p.Send targets an unbuffered Bubble Tea channel whose only reader is
+				// the Update goroutine; a notice that blocks would delay the next tick
+				// and therefore the stop itself.
+				go p.Send(tui.OrchestratorEventMsg{Event: common.StallEvent{
+					ID: childID, Quiet: snap.Quiet, Phase: snap.Phase,
+				}})
+			})
+			res, err = guarded.Output, guarded.Err
+		} else {
+			res, err = child.Execute("")
+		}
+
+		if guarded.Panicked {
+			// Deliberately NOT re-panicked. In the batch path this closure
+			// already runs on its own goroutine (internal/tool/subagent.go:374),
+			// and this closure's own defer re-panics with nothing above it to
+			// recover, so a panicking child there currently takes the whole
+			// process down. Containing it here turns one dead child into a tool
+			// result the parent can read and decide about. The durable record is
+			// written now, with the panic as its error, and journalDone stops the
+			// deferred finish from logging the same child a second time.
+			sess.RecoverySink().SubagentFinished(childID, agentType, "", guarded.Err)
+			journalDone = true
+			return fmt.Sprintf("The subagent panicked and did not finish. Child id: %s\n\nPanic: %v\n\nPartial output, if any, was lost. Decide whether to re-spawn it with a narrower goal or continue without it.", childID, guarded.Err), nil
+		}
+
+		if guarded.Stopped {
+			// MUST stay above the child.IsStopRequested() branch below: the
+			// watchdog cancels through the child's own stop token, so that branch
+			// would report an automatic stop as a user cancellation, and the
+			// parent would then refuse to re-spawn work it believes a human
+			// called off. Reported as a tool result with a NIL error on purpose --
+			// an error here would end the parent's turn, which is exactly the
+			// outcome the watchdog exists to prevent.
+			out := stripStoppedByUser(guarded.Output)
+			// The reason is re-derived from the policy rather than carried on the
+			// result, so the wording the parent sees and the thresholds that
+			// fired cannot drift apart.
+			_, reason := stallPolicy.Decide(liveness.Snapshot{Quiet: guarded.Quiet, Phase: guarded.Phase})
+			sess.RecoverySink().SubagentStalled(childID, agentType, reason)
+			middle := "It was interrupted automatically so this run could continue."
+			if guarded.Abandoned {
+				middle = "The tool ignored cancellation, so the run continued without it; a trace was written to the error log."
+			}
+			body := "Partial output follows:\n\n" + out
+			if out == "" {
+				body = "It had not produced any output yet."
+			}
+			return fmt.Sprintf("Subagent %s stopped: no sign of life for %s while %s. %s\n\n%s\n\nDecide whether to re-spawn it with a narrower goal, continue without it, or ask the user.",
+				childID, guarded.Quiet, guarded.Phase, middle, body), nil
+		}
+
 		if err != nil {
+			// A child that failed after reporting something is not a child with
+			// nothing to show: the partial work is the useful half, so it goes to
+			// the parent as a result instead of being discarded by an error. Only
+			// a child that produced nothing at all keeps the plain error return.
+			if strings.TrimSpace(res) != "" {
+				return fmt.Sprintf("The subagent ended with an error: %v\n\nWork it had already reported:\n\n%s", err, res), nil
+			}
 			return "", err
 		}
 

@@ -68,9 +68,16 @@ func (s infoBarSegment) width(cw cellWidth) int {
 	return cw.of(s.text)
 }
 
-// runningSubagents counts non-root agents that are working, and those that
-// are blocked waiting for the user to approve something.
-func (m *Model) runningSubagents() (running, awaiting int) {
+// runningSubagents counts non-root agents that are working, those that are
+// blocked waiting for the user to approve something, and those the liveness
+// watchdog had to intervene on.
+//
+// stalled is read from AppState.Stalled rather than from State: a quiet child
+// keeps whatever state it had (the watchdog does not change it), so the same
+// agent is normally counted in running AND in stalled. That is the point — the
+// row's job is to say which of the busy-looking children have actually gone
+// silent, not to reclassify them.
+func (m *Model) runningSubagents() (running, awaiting, stalled int) {
 	rootID := ""
 	if m.Root != nil {
 		rootID = m.Root.ID()
@@ -79,6 +86,9 @@ func (m *Model) runningSubagents() (running, awaiting int) {
 		if id == rootID || id == common.MainAgentID {
 			continue
 		}
+		if s.Stalled {
+			stalled++
+		}
 		switch s.State {
 		case StateThinking, StateStreaming, StateStopping:
 			running++
@@ -86,7 +96,7 @@ func (m *Model) runningSubagents() (running, awaiting int) {
 			awaiting++
 		}
 	}
-	return running, awaiting
+	return running, awaiting, stalled
 }
 
 // todoProgress returns how many todos are done out of how many exist.
@@ -151,15 +161,20 @@ func (m *Model) infoBarView() string {
 		todos = label.Render("todos ") + style.Render(fmt.Sprintf("%d/%d", done, total))
 	}
 
-	// Subagents: only while some are working or waiting on the user.
+	// Subagents: only while some are working, waiting on the user, or gone
+	// quiet. The stalled tail never prints at zero, so a session with no stall
+	// renders this segment byte for byte as it always has.
 	var subagents string
-	if running, awaiting := m.runningSubagents(); running > 0 || awaiting > 0 {
+	if running, awaiting, stalled := m.runningSubagents(); running > 0 || awaiting > 0 || stalled > 0 {
 		var parts []string
 		if running > 0 {
 			parts = append(parts, value.Render(fmt.Sprintf("%d running", running)))
 		}
 		if awaiting > 0 {
 			parts = append(parts, statusWarningStyle.Render(fmt.Sprintf("%d awaiting approval", awaiting)))
+		}
+		if stalled > 0 {
+			parts = append(parts, statusWarningStyle.Render(fmt.Sprintf("%d stalled", stalled)))
 		}
 		subagents = label.Render("subagents ") + strings.Join(parts, label.Render(", "))
 	}

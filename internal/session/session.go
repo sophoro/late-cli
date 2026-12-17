@@ -32,6 +32,10 @@ type RecoverySink interface {
 	SubagentStarted(childID, agentType, goal string)
 	// SubagentFinished records a child's death and its final output.
 	SubagentFinished(childID, agentType, output string, runErr error)
+	// SubagentStalled records that a child was stopped as stalled (it went
+	// quiet for too long and was cancelled so its parent could continue). The
+	// reason is free text and is journalled as the record's error.
+	SubagentStalled(childID, agentType, reason string)
 	// Todos snapshots the whole todo list; the last record wins.
 	Todos(items []common.TodoItem)
 }
@@ -47,6 +51,7 @@ func (noopRecoverySink) TurnCommitted([]string, int)                    {}
 func (noopRecoverySink) ToolResult(string, string, string, error)       {}
 func (noopRecoverySink) SubagentStarted(string, string, string)         {}
 func (noopRecoverySink) SubagentFinished(string, string, string, error) {}
+func (noopRecoverySink) SubagentStalled(string, string, string)         {}
 func (noopRecoverySink) Todos([]common.TodoItem)                        {}
 
 // Session manages the chat state and interacts with the LLM client.

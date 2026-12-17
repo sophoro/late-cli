@@ -110,6 +110,20 @@ type RetryEvent struct {
 
 func (e RetryEvent) OrchestratorID() string { return e.ID }
 
+// StallEvent reports that a subagent has gone quiet — and, when Stopped is
+// true, that it was cancelled automatically so the parent's turn could
+// continue. Emitted by the liveness watchdog; Quiet and Phase say how long the
+// silence was and what the agent was stuck on, which is what tells a quiet
+// agent apart from one merely waiting on an approval prompt.
+type StallEvent struct {
+	ID      string
+	Quiet   time.Duration // silence at the deciding moment
+	Phase   string        // phase at the deciding moment, e.g. "streaming"
+	Stopped bool          // the watchdog escalated to Cancel()
+}
+
+func (e StallEvent) OrchestratorID() string { return e.ID }
+
 // RecoveryEvent is sent when a stream attempt that previously failed and was
 // being retried finally succeeds — i.e. the retry actually produced a
 // response. Emitted by the executor's retry loop exactly once per recovery.

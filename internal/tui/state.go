@@ -244,6 +244,27 @@ type AppState struct {
 	// the dedicated RecoveryEvent. Empty means the agent is not retrying.
 	RetryVerb string
 
+	// Stalled marks a child the liveness watchdog had to intervene on: it
+	// showed no sign of life — no token, no tool call, no approval prompt — for
+	// longer than the configured notice window, and the watchdog either said so
+	// out loud or cancelled it so the parent's turn could continue.
+	//
+	// It is deliberately NOT a ValidationState. A quiet child is still a live
+	// child: it holds its slot, its tab and its spinner, and pretending
+	// otherwise would tell the footer the turn ended. Only these three fields
+	// and the agent's status text change, which is what lets row 2 count
+	// "N stalled" and row 1 name the agent without disturbing the busy
+	// animation. StalledQuiet and StalledPhase are the numbers read at the
+	// deciding moment — how long the silence was and what the agent was stuck
+	// on — and they are what separates "quiet" from "waiting on your approval"
+	// (the latter is StateConfirmTool/StateConfirmSubagent, and is never
+	// auto-stopped). Set by common.StallEvent; cleared by the next real content
+	// from this agent or by a terminal status (idle / closed / error), so a
+	// recovered child stops advertising a stall it already grew out of.
+	Stalled      bool
+	StalledQuiet time.Duration
+	StalledPhase string
+
 	// AutocompactDisarmed records that the JEV auto-compaction trigger
 	// already fired for the root agent's current crossing of the threshold
 	// (the trigger watches the ROOT agent's state only — the compaction it
@@ -293,6 +314,25 @@ type AppState struct {
 	// about a pass from an hour ago — with numbers the following turns already
 	// made stale — is noise rather than an answer.
 	CompactionNotices []CompactionNoticeEntry
+}
+
+// clearStall drops the watchdog's stall markers once the agent shows a sign of
+// life again or its turn ends. It also drops the status text, but only the
+// stall's own wording — status text written by anything else (a retry line, a
+// pinned error) is not this call's business.
+//
+// Called on the Update goroutine only, from the event branches that observe the
+// agent doing something again or finishing.
+func (s *AppState) clearStall() {
+	if !s.Stalled {
+		return
+	}
+	s.Stalled = false
+	s.StalledQuiet = 0
+	s.StalledPhase = ""
+	if strings.HasPrefix(s.StatusText, "quiet ") {
+		s.StatusText = ""
+	}
 }
 
 // maxCompactionNotices is how many compaction lines one agent's transcript

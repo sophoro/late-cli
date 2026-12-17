@@ -59,3 +59,32 @@ func turnDuration(d time.Duration) string {
 		return fmt.Sprintf("%dh%02dm", secs/3600, secs%3600/60)
 	}
 }
+
+// stallDuration renders how long an agent has been quiet, compactly: 45s, 4m,
+// 2h05m.
+//
+// Unlike turnDuration this is not a clock anyone is watching tick — it is the
+// silence measured at the moment the watchdog made its call, and it is only as
+// fresh as that tick. Trailing zero units are therefore dropped ("4m", not
+// "4m00s"): padding a threshold crossing to the second advertises a precision
+// the number does not have, and the row has to stay readable.
+func stallDuration(d time.Duration) string {
+	secs := int(d.Round(time.Second) / time.Second)
+	if secs < 0 {
+		secs = 0
+	}
+	switch {
+	case secs < 60:
+		return fmt.Sprintf("%ds", secs)
+	case secs < 3600:
+		if secs%60 == 0 {
+			return fmt.Sprintf("%dm", secs/60)
+		}
+		return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
+	default:
+		if secs%3600 == 0 {
+			return fmt.Sprintf("%dh", secs/3600)
+		}
+		return fmt.Sprintf("%dh%02dm", secs/3600, secs%3600/60)
+	}
+}

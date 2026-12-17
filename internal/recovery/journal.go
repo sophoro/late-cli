@@ -61,6 +61,15 @@ const (
 	// RunKindSubagentFinished marks a child's death, carrying its final
 	// output — the string that otherwise lives only in a runner closure.
 	RunKindSubagentFinished = "subagent_finished"
+	// RunKindSubagentStalled marks a child that was stopped as stalled — it
+	// went quiet for too long and was cancelled so its parent's turn could
+	// continue. The reason (which threshold tripped, and doing what) travels in
+	// the existing Err field rather than in a new on-disk field: the record
+	// format stays additive, and a journal written before this kind existed
+	// still decodes byte-for-byte. A stalled record RESOLVES its child — the
+	// child is reported as stalled, not as still running — unless a later
+	// subagent_finished shows it came back.
+	RunKindSubagentStalled = "subagent_stalled"
 	// RunKindTodos snapshots the whole todo list; the last record wins.
 	RunKindTodos = "todos"
 	// RunKindInterrupted marks an orderly shutdown (SIGTERM/SIGHUP or the
@@ -425,13 +434,23 @@ func (j *Journal) Close() error {
 //     crashed are by definition written at the moment of death and would die
 //     with it; run_finished is what lets `late recover` tell a session that
 //     ended cleanly from one that was killed.
-//   - not fsynced: run_started and turn_committed. Both are reconstructible
-//     from what is already durable — run_started's content (working dir,
-//     resumed history length) is in the session sidecar, and a committed turn
-//     is by definition an assistant message that reached the history file,
-//     which the executor's own save path fsyncs. Paying an fsync for them would
-//     buy no fact that is not already on disk somewhere else, and
-//     turn_committed fires once per turn on the hot path.
+//   - not fsynced: run_started, turn_committed, subagent_started and
+//     subagent_stalled. The first two are reconstructible from what is already
+//     durable — run_started's content (working dir, resumed history length) is
+//     in the session sidecar, and a committed turn is by definition an assistant
+//     message that reached the history file, which the executor's own save path
+//     fsyncs. Paying an fsync for them would buy no fact that is not already on
+//     disk somewhere else, and turn_committed fires once per turn on the hot
+//     path. subagent_started joins them because nothing has gone wrong yet when
+//     it is written — losing it costs `late recover` one "still running" line,
+//     not a fact anything depends on. subagent_stalled behaves exactly like it
+//     on purpose: a stall is an intervention, not a death, so the process is by
+//     definition still alive and its own next fsynced record (the tool result
+//     carrying the stall notice to the parent, the child's eventual
+//     subagent_finished) lands alongside it. A stall that is followed by a
+//     SIGKILL inside the page-cache window is reported as unfinished instead of
+//     stalled — the weaker but true reading, and strictly better than the
+//     silence this record replaces.
 //
 // What the guarantee is NOT: SIGKILL cannot be handled by definition, and
 // neither can a power loss before a Sync. The journal therefore promises

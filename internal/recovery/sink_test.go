@@ -360,6 +360,33 @@ func TestCheckpointerWritesOneRecordPerMethod(t *testing.T) {
 		})
 	})
 
+	t.Run("SubagentStalled", func(t *testing.T) {
+		// The reason rides in Err — there is no dedicated on-disk field for it,
+		// so that the format stays what it was for journals written before this
+		// kind existed.
+		j, id := ckSink(t)
+		NewCheckpointer(j).SubagentStalled("child-5", "scout", "no sign of life for 15m0s while streaming")
+		ckCheck(t, id, RunKindSubagentStalled, map[string]ckField{
+			"ChildID":   ckStr("ChildID", "child-5"),
+			"AgentType": ckStr("AgentType", "scout"),
+			"Err":       ckStr("Err", "no sign of life for 15m0s while streaming"),
+		})
+	})
+
+	t.Run("SubagentStalled with no reason", func(t *testing.T) {
+		// An empty reason must not fabricate an error string: `late recover`
+		// prints Err verbatim when it is set.
+		j, id := ckSink(t)
+		NewCheckpointer(j).SubagentStalled("child-6", "scout", "")
+		rec := ckCheck(t, id, RunKindSubagentStalled, map[string]ckField{
+			"ChildID":   ckStr("ChildID", "child-6"),
+			"AgentType": ckStr("AgentType", "scout"),
+		})
+		if rec.Err != "" {
+			t.Errorf("Err = %q, want empty", rec.Err)
+		}
+	})
+
 	t.Run("Todos", func(t *testing.T) {
 		j, id := ckSink(t)
 		NewCheckpointer(j).Todos([]common.TodoItem{
@@ -460,6 +487,8 @@ func callAllSinkMethods(t *testing.T, name string, c *Checkpointer) {
 	call("SubagentStarted", func() { c.SubagentStarted("c1", "scout", "goal") })
 	call("SubagentFinished", func() { c.SubagentFinished("c1", "scout", "out", nil) })
 	call("SubagentFinished-with-error", func() { c.SubagentFinished("c1", "scout", "out", fmt.Errorf("boom")) })
+	call("SubagentStalled", func() { c.SubagentStalled("c1", "scout", "quiet 15m while streaming") })
+	call("SubagentStalled-empty-reason", func() { c.SubagentStalled("c1", "scout", "") })
 	call("Todos", func() { c.Todos([]common.TodoItem{{Text: "t"}}) })
 	call("Todos-nil", func() { c.Todos(nil) })
 	call("Interrupted", func() { c.Interrupted("reason") })
@@ -501,6 +530,9 @@ func TestSinkTruncationRuneSafe(t *testing.T) {
 			func(r Record) string { return r.Result }},
 		{"tool error", RecordErrBudget,
 			func(c *Checkpointer) { c.ToolResult("id", "bash", "", fmt.Errorf("%s", long)) },
+			func(r Record) string { return r.Err }},
+		{"stall reason", RecordErrBudget,
+			func(c *Checkpointer) { c.SubagentStalled("c1", "scout", long) },
 			func(r Record) string { return r.Err }},
 		{"interrupt reason", RecordOutputBudget,
 			func(c *Checkpointer) { c.Interrupted(long) },
@@ -733,7 +765,7 @@ func TestTurnCommittedEmptyBatch(t *testing.T) {
 }
 
 // TestCheckpointerAppendsInSequence is "one record per call" from the other
-// side: nine events on one journal produce nine lines, Seq 1..9 in call order,
+// side: ten events on one journal produce ten lines, Seq 1..10 in call order,
 // and LastSeq reports the journal's position for cmd/late to persist.
 func TestCheckpointerAppendsInSequence(t *testing.T) {
 	j, id := ckSink(t)
@@ -743,17 +775,18 @@ func TestCheckpointerAppendsInSequence(t *testing.T) {
 	c.TurnCommitted([]string{"a"}, 1)
 	c.ToolResult("a", "bash", "ok", nil)
 	c.SubagentStarted("c1", "scout", "g")
+	c.SubagentStalled("c1", "scout", "quiet 900s while streaming")
 	c.SubagentFinished("c1", "scout", "o", nil)
 	c.Todos([]common.TodoItem{{Text: "t"}})
 	c.Interrupted("reason")
 	c.Crashed("boom")
-	c.RunFinished(9)
+	c.RunFinished(10)
 
 	want := []string{RunKindStarted, RunKindTurnCommitted, RunKindToolResult,
-		RunKindSubagentStarted, RunKindSubagentFinished, RunKindTodos,
+		RunKindSubagentStarted, RunKindSubagentStalled, RunKindSubagentFinished, RunKindTodos,
 		RunKindInterrupted, RunKindCrashed, RunKindFinished}
 
-	got := ckRead(t, id, 9)
+	got := ckRead(t, id, 10)
 	for i, r := range got {
 		if r.Kind != want[i] {
 			t.Errorf("record %d: Kind = %q, want %q", i, r.Kind, want[i])
@@ -765,7 +798,15 @@ func TestCheckpointerAppendsInSequence(t *testing.T) {
 			t.Errorf("record %d: SessionID = %q, want %q", i, r.SessionID, id)
 		}
 	}
-	if seq := c.LastSeq(); seq != 9 {
-		t.Errorf("LastSeq() = %d, want 9", seq)
+	if seq := c.LastSeq(); seq != 10 {
+		t.Errorf("LastSeq() = %d, want 10", seq)
+	}
+	// The full lifecycle of one child is what Analyze pairs: started, stalled,
+	// then finished, and the finished record is the last word (neither unfinished
+	// nor stalled).
+	rep := Analyze(got)
+	if rep.SubagentsFinished != 1 || rep.SubagentsStalled != 0 || rep.SubagentsUnfinished != 0 {
+		t.Errorf("the started -> stalled -> finished sequence analyzed as finished=%d stalled=%d unfinished=%d, want 1/0/0",
+			rep.SubagentsFinished, rep.SubagentsStalled, rep.SubagentsUnfinished)
 	}
 }

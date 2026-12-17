@@ -60,6 +60,7 @@ type sessionRecoverySink interface {
 	ToolResult(toolCallID, toolName, result string, toolErr error)
 	SubagentStarted(childID, agentType, goal string)
 	SubagentFinished(childID, agentType, output string, runErr error)
+	SubagentStalled(childID, agentType, reason string)
 	Todos(items []common.TodoItem)
 }
 
@@ -196,9 +197,12 @@ func (c *Checkpointer) ToolResult(toolCallID, toolName, result string, toolErr e
 	c.append(r)
 }
 
-// SubagentStarted records a spawned child: ID, agent type and goal. A started
-// record with no matching finished record is what makes `late recover` say
-// "this child was still running; its work may be partially applied".
+// SubagentStarted records a spawned child: ID, agent type and goal. It is one
+// half of the pairing Analyze does (see reconcile.go): a child whose LAST
+// subagent record is a started one — no later subagent_finished and no later
+// subagent_stalled — is counted in Report.SubagentsUnfinished, which is what
+// makes `late recover` report the child as still running with its work possibly
+// partially applied.
 func (c *Checkpointer) SubagentStarted(childID, agentType, goal string) {
 	c.append(Record{
 		Kind:      RunKindSubagentStarted,
@@ -206,6 +210,35 @@ func (c *Checkpointer) SubagentStarted(childID, agentType, goal string) {
 		AgentType: agentType,
 		Goal:      truncBytes(goal, RecordGoalBudget),
 	})
+}
+
+// SubagentStalled records that a child was stopped as stalled: it went quiet for
+// longer than the operator's ceiling and was cancelled so its parent's turn
+// could continue. The reason — which threshold tripped and what the child was
+// doing — goes in Err, the field every other failure-ish kind already uses, so
+// no new on-disk field is needed and journals written before this kind existed
+// still parse unchanged.
+//
+// Like subagent_started it is NOT fsynced (see fsyncKind): the process is alive
+// to write it, and the fsynced record of the same event — the tool result that
+// hands the stall notice to the parent — follows it in the same turn. It resolves
+// its child for Analyze: counted in Report.SubagentsStalled rather than
+// Report.SubagentsUnfinished, because the child is known-stopped, not
+// unknown-living. A later SubagentFinished for the same ID (a child that unwound
+// and still reported) supersedes it.
+func (c *Checkpointer) SubagentStalled(childID, agentType, reason string) {
+	if c == nil || c.j == nil {
+		return
+	}
+	r := Record{
+		Kind:      RunKindSubagentStalled,
+		ChildID:   childID,
+		AgentType: agentType,
+	}
+	if reason != "" {
+		r.Err = truncBytes(reason, RecordErrBudget)
+	}
+	c.append(r)
 }
 
 // SubagentFinished records a child's death and its final output — the string
