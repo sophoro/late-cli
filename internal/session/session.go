@@ -137,7 +137,28 @@ type Session struct {
 	// serialize behind history disk I/O, nor run under historyMu at all).
 	recoveryMu sync.RWMutex
 	recovery   RecoverySink
+
+	// requestTag labels every stream request this session issues so the
+	// client's inference-sample ring can attribute a completed request to the
+	// role that made it (client.Sample.Tag). It never reaches the wire —
+	// ChatCompletionRequest.Tag is json:"-" — so setting it cannot change a
+	// request body. It has its own requestTagMu rather than reusing clientMu
+	// (which guards the client pointer and is taken on every request) or
+	// historyMu (held across history disk I/O).
+	requestTagMu sync.RWMutex
+	requestTag   string
 }
+
+// Request tags stamped by the constructors. They are exported because
+// call sites outside this package build a ChatCompletionRequest directly (the
+// continuation-summary request in cmd/late) and want the same vocabulary.
+const (
+	// RequestTagOrchestrator is the default tag of a root session's requests.
+	RequestTagOrchestrator = "orchestrator"
+	// RequestTagSubagent is the tag of a child session's requests, before the
+	// agent type is appended to it (see SetRequestTag).
+	RequestTagSubagent = "subagent"
+)
 
 func New(c *client.Client, historyPath string, history []client.ChatMessage, systemPrompt string, useTools bool) *Session {
 	s := &Session{
@@ -147,6 +168,7 @@ func New(c *client.Client, historyPath string, history []client.ChatMessage, sys
 		systemPrompt: systemPrompt,
 		useTools:     useTools,
 		Registry:     tool.NewRegistry(),
+		requestTag:   RequestTagOrchestrator,
 	}
 	// Best-effort capture of the project folder; never fail construction.
 	if wd, err := os.Getwd(); err == nil {
@@ -163,12 +185,45 @@ func NewSubagentSession(c *client.Client, historyPath string, history []client.C
 	s := New(c, historyPath, history, systemPrompt, true)
 	s.skipMetadata = true
 	s.isSubagent = true
+	// A child's requests must be distinguishable from the orchestrator's on a
+	// shared client; internal/agent refines this to "subagent:<agentType>"
+	// once the agent type is known.
+	s.requestTag = RequestTagSubagent
 	return s
 }
 
 // IsSubagent reports whether this Session was constructed as a child subagent.
 func (s *Session) IsSubagent() bool {
 	return s != nil && s.isSubagent
+}
+
+// SetRequestTag relabels the stream requests this session issues, so the
+// client's inference-sample ring can tell the orchestrator's traffic from a
+// child's. It is a local label only: ChatCompletionRequest.Tag is json:"-",
+// so no server ever sees it. Passing "" clears the tag (the request then
+// carries no label); it does not restore the constructor default.
+//
+// Safe on a nil receiver, because callers reach it from optional-interface
+// paths where a missing session must degrade to "unlabelled", never panic.
+func (s *Session) SetRequestTag(tag string) {
+	if s == nil {
+		return
+	}
+	s.requestTagMu.Lock()
+	defer s.requestTagMu.Unlock()
+	s.requestTag = tag
+}
+
+// RequestTag returns the label stamped on this session's requests —
+// "orchestrator" for a root session, "subagent" or "subagent:<agentType>" for
+// a child. It returns "" for a nil session or one explicitly cleared.
+func (s *Session) RequestTag() string {
+	if s == nil {
+		return ""
+	}
+	s.requestTagMu.RLock()
+	defer s.requestTagMu.RUnlock()
+	return s.requestTag
 }
 
 // MarkContextHandedOff records that this subagent terminated early via a
@@ -848,6 +903,8 @@ func (s *Session) startStreamWithTools(ctx context.Context, extraBody map[string
 		Messages:  messages,
 		ExtraBody: extraBody,
 		OnConnect: onConn,
+		// Local attribution only (json:"-"): see Session.RequestTag.
+		Tag: s.RequestTag(),
 	}
 
 	if includeTools {

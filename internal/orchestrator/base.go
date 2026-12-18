@@ -961,6 +961,28 @@ func (o *BaseOrchestrator) Session() *session.Session {
 	return o.sess
 }
 
+// InferenceSamples returns the prompt-cache/traffic samples recorded by the
+// client behind this agent's session — every request that endpoint answered,
+// from this agent and from every other agent sharing the client, each labelled
+// with the requester's tag. nil means "no data": no session, no client, or a
+// client that has not completed a request yet.
+//
+// It is a plain accessor with no interface declared here on purpose: consumers
+// (the TUI) type-assert for it, following the existing optional-interface
+// pattern (historyGenFor), so a mock orchestrator that lacks it degrades to "no
+// data" and this package gains no new dependency.
+func (o *BaseOrchestrator) InferenceSamples() []client.Sample {
+	sess := o.Session()
+	if sess == nil {
+		return nil
+	}
+	cl := sess.Client()
+	if cl == nil {
+		return nil
+	}
+	return cl.InferenceSamples()
+}
+
 func (o *BaseOrchestrator) SystemPrompt() string {
 	return o.sess.SystemPrompt()
 }

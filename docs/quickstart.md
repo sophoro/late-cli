@@ -33,6 +33,40 @@ late
 
 That's it. If `llama-server` is already running on `:9931` (its default port) Late will connect with no configuration required.
 
+### Giving subagents room on the server
+
+By default the orchestrator and every subagent share one HTTP client, so they share the same endpoint, the same model, and the same KV-cache pool. Size the server's slots for the workers you actually run: **one slot per concurrent subagent, plus one left over for the orchestrator.**
+
+```bash
+llama-server -m your-model.gguf --parallel 3   # 2 slots for workers, 1 left for the orchestrator
+late --max-async-subagents 2
+```
+
+Filling every slot is what can cost the orchestrator its cached prompt prefix. With two slots and two concurrent children, a full batch occupies both, so the orchestrator's next request — the same prefix plus the child's result — has to land on a slot a child just used, and the server may have evicted that prefix by then. Late keeps the request bytes append-only, but it is the server that decides how much of the prefix it still holds, and Late sends it no slot or cache identity that could influence that choice.
+
+Tell Late how many slots the server has and it will warn you at startup:
+
+```json
+{
+  "inference-slots": 3,
+  "max_async_subagents": 2
+}
+```
+
+When `inference-slots` is known and `max_async_subagents >= inference-slots`, Late prints one `Note:` line at startup saying children and the orchestrator share that server's cache pool and suggesting you leave one slot free (`max_async_subagents <= inference-slots - 1`). `0` or absent means unknown: nothing is checked and nothing is printed. The setting changes nothing else.
+
+Run `/cache` to see the measured result rather than a guess. It prints the traffic mix on the endpoint per tag, then one row per orchestrator request — `reused`, `evaluated`, `reuse`, `idle`, `others`, `prefill` — with a `warm` / `thin` / `COLD` verdict. `idle` is the gap since the orchestrator's previous request and `others` counts how many other requests completed in that gap: a `COLD` row beside `others 0` is a timing problem on the server side, a `COLD` row beside `others 3` is your children. The status bar also shows the last finished call as `reuse <NN>%`, or `re-prefill <duration>` when a large prompt came back nearly cold. A server that reports no cache numbers shows nothing there instead of a fake `0%` (llama.cpp does report them).
+
+**Deterministic isolation, no server change needed:** give the workers their own endpoint or model, and Late builds them a separate client, so the orchestrator's cached prefix is nobody else's business:
+
+```bash
+export LATE_SUBAGENT_BASE_URL="http://localhost:9932"   # a second llama-server, or a cheap API
+export LATE_SUBAGENT_MODEL="qwen3.5-4b"
+export LATE_SUBAGENT_API_KEY="sk-..."                   # only needed for a keyed provider
+```
+
+The same values live in `config.json` as `late_subagent_base_url`, `late_subagent_model` and `late_subagent_api_key`; the environment overrides them, and any difference from the orchestrator's endpoint, model or key is enough to split the client. Routing children through their own `agent_models` entry (or a spec's `model:` ref) does the same thing per agent type. `/cache` then reports the orchestrator as the only traffic on its endpoint. Neither lever promises the cache is kept — they change what the server has to hold, and `/cache` tells you whether it worked.
+
 ---
 
 ## Cloud Models

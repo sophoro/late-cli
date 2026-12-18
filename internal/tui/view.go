@@ -1147,6 +1147,7 @@ func (m *Model) updateViewport() {
   **ctrl+g** / **esc** Interrupt / stop active agent
 
 ### Slash Commands
+  **/cache**          Show measured prompt-cache reuse per request, with the idle gap and how many requests ran between
   **/compaction**     Edit JEV compaction settings and apply them live
   **/config**         Show which config file is in force (read-only)
   **/help**           Show help and shortcuts

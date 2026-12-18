@@ -93,6 +93,23 @@ const (
 	// never moves a value an existing switch statement or test already relies
 	// on.
 	ViewSubagents
+	// ViewCache is the read-only /cache report: prompt-cache reuse per
+	// orchestrator request, read off the numbers the endpoint itself sent. It
+	// is a report in the /status sense rather than an editor in the /compaction
+	// sense — it reads the client's request ring and changes nothing, so a
+	// keypress on this page cannot touch the record store, the config file or
+	// the compaction pipeline — and it owns its whole key set like the other
+	// full-screen reports do, because a keystroke that leaked out of here could
+	// submit a prompt or answer a pending tool approval while the user was
+	// reading a table.
+	//
+	// Unlike those it is DYNAMIC: its content is painted by the /cache dispatch
+	// arm (SetContent(renderCacheView(m))) rather than by an updateViewport
+	// branch, so this mode has no render branch in view.go on purpose.
+	//
+	// Appended last for the same reason as every block above: this iota's
+	// values are positional and existing ones must not move.
+	ViewCache
 )
 
 // Fixed layout heights
@@ -123,6 +140,7 @@ type CommandDef struct {
 // alphabetical, config_view_test.go requires /config to sit directly after
 // /compose. Inserting anywhere else breaks one of the two.
 var AvailableCommands = []CommandDef{
+	{Name: "/cache", Description: "Show prompt-cache reuse per request"},
 	{Name: "/compaction", Description: "Edit JEV compaction settings and apply them live"},
 	{Name: "/compose", Description: "Compose a message with an editor"},
 	{Name: "/config", Description: "Show which config file is in force"},

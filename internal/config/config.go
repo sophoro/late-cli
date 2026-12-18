@@ -287,6 +287,17 @@ type Config struct {
 	// var overrides it and the --max-async-subagents CLI flag wins over both.
 	MaxAsyncSubagents int `json:"max_async_subagents,omitempty"`
 
+	// InferenceSlots is how many concurrent slots the inference server
+	// exposes — the slot pool children and the orchestrator share (e.g.
+	// `llama-server --parallel N`). No `/props` field publishes it, so only
+	// the operator can state it. cmd/late prints one startup notice when
+	// MaxAsyncSubagents leaves the orchestrator no slot of its own; that
+	// notice is the whole behavior. 0 or absent = unknown, and then nothing
+	// is checked and nothing changes — which is also why there is no
+	// Default* constant here: 0 is the zero value and the intended default.
+	// No env var and no CLI flag: one surface only.
+	InferenceSlots int `json:"inference-slots,omitempty"`
+
 	// SubagentStallNoticeSeconds is how long a subagent may go with no sign
 	// of life before Late reports it as quiet. It is a *int for the
 	// SubagentSummary reason: a plain int could not tell "the operator turned

@@ -333,6 +333,12 @@ func newSubagentOrchestrator(
 		subagentHistoryPath = path
 	}
 	sess := session.NewSubagentSession(c, subagentHistoryPath, []client.ChatMessage{}, systemPrompt)
+	// Refine the child's request label from the plain "subagent" default to the
+	// agent type, so client.Sample.Tag can name WHICH child shared the
+	// endpoint with the orchestrator. agentType is validated ASCII
+	// (^[a-z0-9][a-z0-9_-]{0,47}$), so it is safe inside a tag, and the label
+	// never reaches the wire (ChatCompletionRequest.Tag is json:"-").
+	sess.SetRequestTag(session.RequestTagSubagent + ":" + agentType)
 
 	// Register strictly capability-scoped built-in tools (global cap AND spec allowlist)
 	builtinNames := []string{"read_file", "write_file", "target_edit", "bash", "search_content", "find_files"}

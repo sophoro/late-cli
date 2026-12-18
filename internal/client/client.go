@@ -50,6 +50,13 @@ type Client struct {
 	explicitlySetContextSize bool
 	supportsVision           bool
 	userAgent                string
+	// samplesMu guards the inference-sample ring below (sampleSeq and
+	// samples). It is separate from mu on purpose: mu guards backend/config
+	// state read on the per-token path, and samplesMu is never held while
+	// mu is. See inference_stats.go for the Sample type and the ring rules.
+	samplesMu sync.Mutex
+	samples   []Sample
+	sampleSeq int64
 }
 
 func NewClient(cfg Config) *Client {
@@ -140,6 +147,17 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatCompletionRequest) 
 		return nil, c.formatError(resp)
 	}
 
+	// Same recording rule as ChatCompletionStream: a request the endpoint
+	// answered with 200 is one inference sample, every earlier failure is
+	// none. Eval/Cached/PrefillMS stay 0 because llama telemetry is
+	// streaming-only (see withLlamaTelemetry) — 0 means "not reported", not
+	// "no reuse" — while the request still counts, which is what keeps the
+	// traffic mix honest.
+	var promptUsage int
+	defer func() {
+		c.recordSample(Sample{Tag: req.Tag, PromptUsage: promptUsage})
+	}()
+
 	var chatResp ChatCompletionResponse
 	// Read one byte past the cap: a body of exactly maxCompletionBodyBytes
 	// is legal, but the presence of a (max+1)-th byte proves the response
@@ -158,6 +176,7 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatCompletionRequest) 
 	if err := json.Unmarshal(body, &chatResp); err != nil {
 		return nil, err
 	}
+	promptUsage = chatResp.Usage.PromptTokens
 	return &chatResp, nil
 }
 
@@ -217,6 +236,31 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatCompletionReq
 			return
 		}
 
+		// One inference sample per request this endpoint ANSWERED with 200.
+		// Registered here — after the status check, before any chunk is read —
+		// so a non-2xx, a marshal/NewRequest failure and a conn-refused record
+		// nothing (no inference ran), while EVERY path out of the body loop
+		// records: clean end, [DONE], scanner error, and the ctx-cancel return
+		// below. A child cancelled by the stall watchdog touched the endpoint
+		// and evicted whatever was in its slot; not recording it would
+		// under-count exactly the long-child case the sample ring exists for.
+		//
+		// Defer order matters: defers run LIFO, so this one runs BEFORE the
+		// close(errCh)/close(out) registered at the top of the goroutine, and a
+		// consumer that returns as soon as the stream closes always sees the
+		// sample.
+		var lastTimings Timings
+		var promptUsage int
+		defer func() {
+			c.recordSample(Sample{
+				Tag:         req.Tag,
+				Eval:        lastTimings.PromptN,
+				Cached:      lastTimings.CacheN,
+				PrefillMS:   lastTimings.PromptMS,
+				PromptUsage: promptUsage,
+			})
+		}()
+
 		if req.OnConnect != nil {
 			req.OnConnect()
 		}
@@ -260,6 +304,18 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatCompletionReq
 			var chunk ChatCompletionChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
+			}
+			// Capture the telemetry BEFORE handing the chunk to the consumer:
+			// the consumer may return (ctx cancel) without ever letting this
+			// goroutine run again, and the sample recorded on the way out must
+			// describe everything the server has told us so far. Timings is all
+			// int/float64, so the zero-value comparison is a valid "did this
+			// chunk carry timings" test — servers send it on the last chunk only.
+			if chunk.Timings != (Timings{}) {
+				lastTimings = chunk.Timings
+			}
+			if chunk.Usage.PromptTokens > 0 {
+				promptUsage = chunk.Usage.PromptTokens
 			}
 			select {
 			case out <- chunk:

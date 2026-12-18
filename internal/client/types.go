@@ -169,6 +169,13 @@ type ChatCompletionRequest struct {
 	LogitBias     map[string]int   `json:"logit_bias,omitempty"`
 	ExtraBody     map[string]any   `json:"extra_body,omitempty"`
 	OnConnect     func()           `json:"-"`
+	// Tag is a LOCAL label for the request — which role of late's own stack
+	// issued it ("orchestrator", "subagent:coder", ...). It is never
+	// marshalled: like OnConnect it is stripped from the JSON, so the wire
+	// format is byte-identical whether it is set or not. It exists so the
+	// client's inference-sample ring (see inference_stats.go) can attribute a
+	// completed request to the role that made it.
+	Tag string `json:"-"`
 }
 
 type ChatCompletionResponse struct {

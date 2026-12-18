@@ -1110,7 +1110,11 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
-	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand || m.Mode == ViewStatus || m.Mode == ViewSubagents {
+	// Every mode listed here is a full-screen surface that owns its whole key
+	// set, so a keystroke on it must never reach the shared m.Input textarea:
+	// a character typed while reading the /cache table or the /status glossary
+	// would otherwise sit in the prompt and go out with the next enter.
+	if m.Mode == ViewModelPicker || m.Mode == ViewRewind || m.Mode == ViewCommitLog || m.Mode == ViewHelp || m.Mode == ViewConfig || m.Mode == ViewExpand || m.Mode == ViewStatus || m.Mode == ViewSubagents || m.Mode == ViewCache {
 		forwardToInput = false
 	}
 
@@ -1805,7 +1809,14 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 		// pending tool approval (forwardToInput is already off for this mode).
 		// Dismissing restores ViewChat and drops the transcript cache, like every
 		// other full-screen view, so input works again from the next keystroke.
-		if m.Mode == ViewStatus {
+		//
+		// The /cache report shares the block because it is the same kind of
+		// surface and needs the same key set: esc / q back, everything else
+		// swallowed. Nothing else is shared — /status repaints from a static
+		// []string through updateViewport, while /cache holds measured rows that
+		// were painted once when the command ran, so dismissing must NOT
+		// re-render it and the mode's own render branch does not exist.
+		if m.Mode == ViewStatus || m.Mode == ViewCache {
 			switch msg.String() {
 			case "esc", "q":
 				m.Mode = ViewChat
@@ -1990,6 +2001,34 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.updateViewport()
 				return m, nil
 			}
+			// /cache — the read-only prompt-cache report. Like /status it opens a
+			// view and writes NOTHING: the rows come from the endpoint's own
+			// numbers, read through the optional inferenceSampler seam in
+			// cache_report.go, so a keypress here cannot touch the record store,
+			// the config file or the compaction pipeline. The arm is load-bearing
+			// for the same reason /status's is: an unrecognised slash command does
+			// not error here, it falls through to submitMessage and becomes a
+			// prompt to the model, so /cache without this arm would be sent to the
+			// agent as a message.
+			//
+			// Unlike /status the page is MEASURED rather than static, so it is
+			// painted here: renderCacheView returns its content instead of setting
+			// it (the renderer deliberately never touches the viewport) and
+			// ViewCache has no render branch in updateViewport, so SetContent must
+			// come first — the updateViewport below only marks the transcript
+			// dirty, which cannot paint over a page already on screen.
+			if cmd == "/cache" {
+				m.Input.Reset()
+				m.Input.SetValue("")
+				m.ShowAutocomplete = false
+				m.AutocompleteItems = nil
+				m.AutocompleteIndex = 0
+				m.Mode = ViewCache
+				focusedState.RenderedHistory = nil
+				m.Viewport.SetContent(renderCacheView(m))
+				m.updateViewport()
+				return m, nil
+			}
 			// /status — the read-only footer glossary. Like /config it opens a
 			// view and reads NOTHING: the text is a static []string in
 			// status_view.go, so a keypress here cannot touch the record store,
@@ -2089,6 +2128,16 @@ func (m Model) updateChat(msg tea.Msg) (Model, tea.Cmd) {
 				m.ShowAutocomplete = false
 				m.AutocompleteItems = nil
 				m.AutocompleteIndex = 0
+				// A compaction REWRITES history, so it invalidates the frozen
+				// prompt-cache prefix: the next request is a full re-prefill.
+				// While an agent runs — including the orchestrator parked inline
+				// inside a subagent, whose own request is already in flight — the
+				// walk races that turn and guarantees the miss the moment the
+				// child returns. Same refusal shape as the /model picker's busy
+				// gate (see the "enter" case above) and the rewind pickers.
+				if m.hasActiveAgent() {
+					return m, m.toast("cannot compact the conversation while an agent is running — wait for it to finish, or stop it first", true)
+				}
 				// Compaction needs the pipeline's scorer and store; without
 				// them (compaction-mode off / no backend) there is nothing
 				// to run.

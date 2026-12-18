@@ -17,11 +17,18 @@ import (
 //	waiting 2.3s               a slow start without progress information
 //	42.3 t/s · ttft 0.8s       while generating
 //	42.3 t/s · ttft 0.8s       after the call, dimmed, until the next one starts
+//	42.3 t/s · ttft 0.8s · reuse 99%
+//	42.3 t/s · ttft 0.8s · re-prefill 14s
+//
+// The last two are a finished call whose server reported cache numbers: the
+// share of the prompt it reused from its KV cache, or, when under 5% of a large
+// prompt survived, the time it spent evaluating the whole thing again.
 //
 // Prompt progress and live speed come from llama.cpp's own numbers, so they only
 // exist there. Any other backend still gets time-to-first-token (measured here)
 // and, once the call is complete, an average speed worked out from the token
-// count the server reports at the end.
+// count the server reports at the end. The reuse figure needs the server's cache
+// numbers too, so a backend that does not send them says nothing rather than 0%.
 
 const (
 	// perfWaitingAfter is how long a call may run without any sign of life
@@ -48,6 +55,13 @@ type perfState struct {
 
 	final    bool    // the call has ended
 	finalTPS float64 // average generation speed once final, 0 when unknown
+
+	// Prompt-cache evidence, settled when the call finishes. Both are 0 when
+	// the server reported no timings, which means "not measured", never
+	// "nothing was reused".
+	cachedN   int     // timings.cache_n: tokens reused from the server's KV cache
+	evalN     int     // timings.prompt_n: tokens the server had to evaluate now
+	prefillMS float64 // timings.prompt_ms: time spent evaluating them
 }
 
 // begin starts tracking a new model call.
@@ -85,10 +99,14 @@ func (p *perfState) observe(ev common.ContentEvent, now time.Time) {
 	}
 }
 
-// finish closes the call and settles its average generation speed: the
-// server's own figure when it gave one, otherwise tokens over generation time.
+// finish closes the call and settles its average generation speed and its
+// prompt-cache numbers: the server's own figure when it gave one, otherwise
+// tokens over generation time.
 func (p *perfState) finish(usage client.Usage) {
 	p.final = true
+	p.cachedN = p.timings.CacheN
+	p.evalN = p.timings.PromptN
+	p.prefillMS = p.timings.PromptMS
 	switch {
 	case p.timings.PredictedPerSecond > 0:
 		p.finalTPS = p.timings.PredictedPerSecond
@@ -198,6 +216,14 @@ func perfChip(p *perfState, now time.Time) string {
 	if d, ok := p.ttft(); ok {
 		parts = append(parts, label.Render("ttft ")+value.Render(fmtDuration(d)))
 	}
+	// Measured prompt-cache reuse, once the call is over and only when the
+	// server actually said anything: cache_n+prompt_n of 0 means "not
+	// reported", and inventing "reuse 0%" would blame a silent backend.
+	if p.final {
+		if lead, val := reuseParts(p.cachedN, p.evalN, p.prefillMS); lead != "" {
+			parts = append(parts, label.Render(lead)+value.Render(val))
+		}
+	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -206,6 +232,27 @@ func perfChip(p *perfState, now time.Time) string {
 		out += sep + part
 	}
 	return out
+}
+
+// reuseParts splits the prompt-cache segment of the chip into the dimmed lead
+// and its value, "" when there is nothing to report. cachedN+evalN are what the
+// server said about this request; 0/0 means it sent no timings at all, which is
+// deliberately indistinguishable from silence rather than a loud 0%.
+//
+// A nearly-cold large prompt is the expensive case, so it drops the percent and
+// names the cost instead: "re-prefill 14s" is worth reading, "reuse 0%" is not.
+// A server that reports token counts but no prompt_ms gets the percent anyway,
+// because there is no cost to name.
+func reuseParts(cachedN, evalN int, prefillMS float64) (lead, val string) {
+	total := cachedN + evalN
+	if total <= 0 {
+		return "", ""
+	}
+	reuse := 100 * cachedN / total
+	if reuse < 5 && evalN > 1000 && prefillMS > 0 {
+		return "re-prefill ", fmtDuration(time.Duration(prefillMS * float64(time.Millisecond)))
+	}
+	return "reuse ", fmt.Sprintf("%d%%", reuse)
 }
 
 // fmtRate formats a tokens-per-second figure: one decimal below 100, none above.

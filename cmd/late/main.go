@@ -719,6 +719,15 @@ func main() {
 		Now:       time.Now,
 	}
 	maxAsyncSubagents := appconfig.ResolveMaxAsyncSubagents(appConfig, *maxAsyncSubagentsReq)
+	// Slot headroom: children and the orchestrator share the inference
+	// server's KV-cache pool, so a batch that can fill every slot puts the
+	// orchestrator's cached prefix at risk. inference-slots is 0 (unknown)
+	// unless the operator stated it, and then nothing is said.
+	if appConfig != nil && appConfig.InferenceSlots > 0 {
+		if notice := slotHeadroomNotice(appConfig.InferenceSlots, maxAsyncSubagents); notice != "" {
+			fmt.Fprintf(os.Stderr, "Note: %s\n", notice)
+		}
+	}
 	// spawn_subagents replaces spawn_subagent when more than one subagent may run at once.
 	enableSubagents := *enableSubagentsReq || *limitPlannerReq
 	batchSpawnEnabled := enableSubagents && maxAsyncSubagents > 1 &&
@@ -2240,6 +2249,11 @@ func main() {
 						// summariser's system text is folded into the user turn.
 						Messages:  []client.ChatMessage{{Role: "user", Content: client.TextContent(system + "\n\n" + user)}},
 						ExtraBody: map[string]any{"max_tokens": continuationSummaryMaxOutputTokens},
+						// Local attribution only (json:"-"). This digest runs
+						// inside a process-wide summariser closure, where no
+						// child session is in scope, so it gets the plain
+						// subagent tag rather than a per-agent one.
+						Tag: session.RequestTagSubagent,
 					})
 					if err != nil {
 						return "", err
