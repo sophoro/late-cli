@@ -64,7 +64,7 @@ import (
 // initial draft is built from) and the user's edits after that; range checks
 // happen at entry (the parse* helpers below), not by silent clamping.
 //
-// The four read-only fields at the bottom are not editable and are not part of a
+// The five read-only fields at the bottom are not editable and are not part of a
 // commit: they exist so a row can tell the truth about the run it is editing.
 type CompactionDraft struct {
 	// Mode is compaction-mode: appconfig.CompactionModeOff, Shadow or Enabled.
@@ -156,6 +156,14 @@ type CompactionDraft struct {
 	// scorer are constructed once, so the row is marked "restart" and the editor
 	// refuses to pretend otherwise.
 	Backend string
+	// Model is the decisions model id in force for this run — what
+	// pipeline.Status().Model reports, pinned by config.json compaction-model
+	// or JEV_MODEL. "" is not "unresolved": it means this run has NO scorer
+	// model to name, because it scores offline or the pipeline is stale, which
+	// the row renders as "n/a" rather than as the unset sentinel. Read-only for
+	// the same reason as Backend — the scorer is constructed once — so the row
+	// says "restart" and points at the verb that prints the same id.
+	Model string
 	// FlagOverrides lists the startup flags that override a row for the rest of
 	// the process, by the key name they share with the row ("compaction-threshold",
 	// "compaction-mode", ...). It is what the "[flag]" marker reads: a saved
@@ -342,11 +350,13 @@ const (
 	// key is real, editable and, with compaction-profile off, does nothing.
 	// This is the row most likely to generate "I set it and nothing happened".
 	compactionNoteGateOn = "honoured only while compaction-profile is on"
-	// compactionNoteBackend and compactionNoteThresholdPercent are the two
-	// read-only rows' reasons — one frozen for the process, one read by nobody
-	// at runtime. Both say WHY, because "read-only" without a reason reads as
-	// an unfinished screen.
+	// The three read-only rows' reasons — two frozen for the process (which
+	// scorer, and therefore which model id), one read by nobody at runtime.
+	// Each says WHY, because "read-only" without a reason reads as an unfinished
+	// screen. The model row's note also names where the SAME id is printed
+	// outside the TUI, so a user vetting a pin offline lands on one answer.
 	compactionNoteBackend          = "the scorer is fixed for the life of the process"
+	compactionNoteModel            = "pinned by config.json compaction-model or JEV_MODEL; needs a restart — -check-compaction prints the same id"
 	compactionNoteThresholdPercent = "not consumed at runtime — only a startup warning reads it"
 
 	// compactionNone is how the roles row renders an empty selection. "none"
@@ -404,7 +414,7 @@ func (r compactionEditRow) steppable() bool { return r.step != nil }
 // whether everything below it can do anything at all), then the score knobs
 // grouped as the pipeline consults them, then the profile group with the note
 // that ties them to compaction-profile, then the two history-side switches, then
-// where a write goes, and finally the two read-only rows at the bottom — so the
+// where a write goes, and finally the three read-only rows at the bottom — so the
 // last thing on screen is the list of things this run cannot change, which is
 // where a reader looks for "why did nothing happen".
 //
@@ -419,7 +429,7 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 		return nil
 	}
 
-	rows := make([]compactionEditRow, 0, 17)
+	rows := make([]compactionEditRow, 0, 18)
 
 	// 1. compaction-mode — the switch everything else hangs off. (!live) here
 	// is the commonest case of all: a -compaction-mode flag, or startup's
@@ -625,7 +635,7 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 		},
 	})
 
-	// 15-16. The read-only rows, last, and each with its reason.
+	// 15-17. The read-only rows, last, and each with its reason.
 	rows = append(rows,
 		compactionEditRow{
 			key:   "compaction-backend",
@@ -634,6 +644,20 @@ func compactionEditRows(d *CompactionDraft) []compactionEditRow {
 			value: compactionBackendValue(d.Backend),
 			scope: compactionScopeRestart,
 			note:  compactionNoteBackend,
+		},
+		compactionEditRow{
+			// compaction-model goes directly under the backend it belongs to,
+			// because naming the scorer is half an answer: "gateway" says nothing
+			// about which decisions model the run actually sends. Read-only for
+			// the same structural reason — the decisions client is built once at
+			// startup from config.json compaction-model or JEV_MODEL — so this
+			// screen can report the pin and must not pretend to change it.
+			key:   "compaction-model",
+			label: "scorer model",
+			kind:  editReadOnly,
+			value: compactionModelValue(d.Model),
+			scope: compactionScopeRestart,
+			note:  compactionNoteModel,
 		},
 		compactionEditRow{
 			// compaction-threshold-percent is read-only for a different and
@@ -1096,6 +1120,24 @@ func compactionBackendValue(backend string) string {
 		return compactionNoneResolved
 	}
 	return backend
+}
+
+// compactionModelValue renders the read-only scorer-model row: the decisions
+// model id verbatim, because an id is exactly the kind of string that must not
+// be paraphrased (a row reading "jev-lts" where config.json says
+// "~typesafe/jev-lts" is a row nobody can grep for).
+//
+// Empty prints "n/a" and NOT compactionUnset. "unset" would say "no pin, so set
+// one", and that is the wrong truth here: an empty Model means this run has no
+// scorer model to name at all — it scores with the scripted offline scorer, or
+// the pipeline is stale and keeps its last decision — which is a state with no
+// value to type into any field, and one the backend row beside it already
+// spells out as "offline" or "stale".
+func compactionModelValue(model string) string {
+	if model == "" {
+		return "n/a"
+	}
+	return model
 }
 
 // compactionRowFlagged reports whether a startup flag overrides this row's key

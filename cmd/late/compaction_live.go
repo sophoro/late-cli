@@ -122,6 +122,11 @@ type liveCompaction struct {
 	// scripted path — "none resolved" on the row next to "offline" in the bar.
 	// "" therefore means exactly one thing: nothing resolved.
 	backend string
+	// model is the decisions model id the footer and the editor show, taken
+	// from pipeline.Status().Model by attach for the same reason the name is:
+	// one run must not be able to show two scorer models. "" means this run has
+	// no scorer model at all (offline or stale), which the row renders as n/a.
+	model   string
 	offline bool
 
 	// env is main()'s ONE already-measured configenv.Detect() result, handed in
@@ -568,12 +573,13 @@ func (l *liveCompaction) set(mode string, threshold float64, gate compaction.Gat
 // (compactionDestination, syncDestinationFate, notDurableRefusal, syncGitGuard,
 // applyScopeFooter all take it as an argument and measure nothing), and reads no
 // config file at all: it holds the decoded one.
-func (l *liveCompaction) attach(p *compaction.Pipeline, st *compaction.Store, s *session.Session, reg *common.ToolRegistry, backendName string, offline bool, shadowLog *compaction.ShadowLog) {
+func (l *liveCompaction) attach(p *compaction.Pipeline, st *compaction.Store, s *session.Session, reg *common.ToolRegistry, backendName string, offline bool, modelName string, shadowLog *compaction.ShadowLog) {
 	l.pipeline = p
 	l.store = st
 	l.sess = s
 	l.registry = reg
 	l.backend = backendName
+	l.model = modelName
 	l.offline = offline
 	l.shadowLog = shadowLog
 }
@@ -717,7 +723,12 @@ func compactionGateFrom(r resolvedCompactionKnobs) compaction.GateConfig {
 // deliberate:
 //
 //   - the order is main.go's startup order for the warning-producing knobs, kept
-//     so that reading the two side by side is the check that neither drifted;
+//     so that reading the two side by side is the check that neither drifted.
+//     THE ORDER IS THE CONTRACT, and main.go is the only thing it is measured
+//     against — not alphabetical, not grouped by subsystem. So the pair main.go
+//     resolves back to back appears back to back here too: compaction-backend
+//     immediately followed by the compaction-model pin that qualifies it,
+//     because main.go resolves the model right after the backend it qualifies;
 //   - ResolveCompactionScoreThreshold is asked with 0, i.e. "no flag value was
 //     passed". A warning here is about config.json, which is what an editor is
 //     about; the flag-aware threshold belongs to the caller that parsed flags.
@@ -753,6 +764,8 @@ func compactionKnobWarnings(cfg *appconfig.Config) []string {
 	_, warning = appconfig.ResolveCompactionThresholds(cfg)
 	add(warning)
 	_, warning = appconfig.ResolveCompactionBackend(cfg)
+	add(warning)
+	_, warning = appconfig.ResolveCompactionModel(cfg)
 	add(warning)
 	_, warning = appconfig.ResolveCompactionScoreThreshold(cfg, 0)
 	add(warning)

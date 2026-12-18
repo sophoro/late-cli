@@ -283,7 +283,12 @@ func countElidedTokens(runs []ElidedSegment) int {
 }
 
 // backendDetail renders the report's opening line: which backend, which
-// endpoint, which model, and where the API key came from.
+// endpoint, which model, and where the API key came from. When the model id
+// was pinned (config.json compaction-model or JEV_MODEL) the line also names
+// WHICH knob supplied it: this is the vet-before-you-commit surface, so an
+// operator who pinned an LTS id needs the report to prove the pin is live in
+// the very request being tested — and when a pin is NOT shown, the compiled-in
+// registry id is what ran, which is itself the answer they need.
 func backendDetail(backend ResolvedBackend, apiKey string) string {
 	key := "none"
 	if backend.APIKey != "" || apiKey != "" {
@@ -292,8 +297,12 @@ func backendDetail(backend ResolvedBackend, apiKey string) string {
 			key = "provided"
 		}
 	}
-	return fmt.Sprintf("backend %q url %s model %q (api key: %s)",
+	line := fmt.Sprintf("backend %q url %s model %q (api key: %s)",
 		backend.Backend.Name, backend.Backend.URL, backend.Backend.Model, key)
+	if backend.ModelSource != "" {
+		line += fmt.Sprintf(" (pinned by %s)", backend.ModelSource)
+	}
+	return line
 }
 
 // failureDetail renders a stage failure: the taxonomy class first — the

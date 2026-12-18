@@ -1428,6 +1428,96 @@ func TestConfig_CompactionModeJSONRoundTrip(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_CompactionModel covers the config-file path: a pinned id
+// parses through to the field and ResolveCompactionModel answers it verbatim,
+// while a value carrying an interior space survives loading untouched (the
+// loader never rewrites an id) so the resolver can warn and fall back to the
+// empty answer, which means "send the resolved backend's built-in id".
+func TestLoadConfig_CompactionModel(t *testing.T) {
+	t.Run("valid id parses and resolves", func(t *testing.T) {
+		configRoot := t.TempDir()
+		setUserConfigEnv(t, configRoot)
+		configPath := lateConfigPath(t)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, []byte(`{"enabled_tools": {"bash": true}, "compaction-model": "~typesafe/jev-lts"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		if cfg.CompactionModel != "~typesafe/jev-lts" {
+			t.Fatalf("CompactionModel = %q, want %q", cfg.CompactionModel, "~typesafe/jev-lts")
+		}
+		model, warning := ResolveCompactionModel(cfg)
+		if model != "~typesafe/jev-lts" || warning != "" {
+			t.Fatalf("ResolveCompactionModel() = (%q, %q), want (\"~typesafe/jev-lts\", \"\")", model, warning)
+		}
+	})
+
+	t.Run("invalid id warns via resolver", func(t *testing.T) {
+		configRoot := t.TempDir()
+		setUserConfigEnv(t, configRoot)
+		configPath := lateConfigPath(t)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, []byte(`{"enabled_tools": {"bash": true}, "compaction-model": "bad id"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() error = %v", err)
+		}
+		model, warning := ResolveCompactionModel(cfg)
+		if model != "" {
+			t.Fatalf("resolved model = %q, want %q (the built-in id of the resolved backend)", model, "")
+		}
+		if !strings.Contains(warning, "bad id") || !strings.Contains(warning, "compaction-model") {
+			t.Fatalf("warning = %q, want it to name the invalid value and the config key", warning)
+		}
+	})
+}
+
+// TestConfig_CompactionModelJSONRoundTrip: the field marshals under its config
+// key and decodes back untouched — case and the provider prefix included,
+// because the id goes on the wire exactly as typed — and stays omitted when
+// unset, so a config that never pinned a model cannot persist a key that
+// would pin one.
+func TestConfig_CompactionModelJSONRoundTrip(t *testing.T) {
+	original := Config{CompactionModel: "~typesafe/jev-lts"}
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	var decoded Config
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if decoded.CompactionModel != "~typesafe/jev-lts" {
+		t.Fatalf("CompactionModel after round trip = %q, want %q", decoded.CompactionModel, "~typesafe/jev-lts")
+	}
+	if model, warning := ResolveCompactionModel(&decoded); model != "~typesafe/jev-lts" || warning != "" {
+		t.Fatalf("ResolveCompactionModel() after round trip = (%q, %q), want (\"~typesafe/jev-lts\", \"\")", model, warning)
+	}
+
+	emptyData, err := json.Marshal(Config{})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(emptyData, &raw); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if _, ok := raw["compaction-model"]; ok {
+		t.Fatalf("empty config should not marshal a compaction-model key, got %s", emptyData)
+	}
+}
+
 func TestLoadConfig_ParsesCompactionThresholdPercent(t *testing.T) {
 	configRoot := t.TempDir()
 	setUserConfigEnv(t, configRoot)

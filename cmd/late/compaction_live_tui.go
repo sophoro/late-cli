@@ -243,6 +243,7 @@ func (l *liveCompaction) draft() tui.CompactionDraft {
 	// resolved" (compactionNoneResolved) and that refusal 1 later names. Blanking
 	// or guessing it here would break the one thing the row exists to say.
 	d.Backend = l.backend
+	d.Model = l.model
 	d.Autocompact, d.AutocompactPercent, _ = appconfig.ResolveAutocompact(l.appConfig)
 	d.HandoffPercent = l.handoffPercentValue()
 	if l.appConfig != nil {

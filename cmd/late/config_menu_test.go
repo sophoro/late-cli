@@ -1958,7 +1958,8 @@ type preflightReply struct {
 }
 
 // preflightStub stands in for main.go's compactionPreflight seam, and records what
-// it was asked: how many runs, against which scorer, under which bound.
+// it was asked: how many runs, against which scorer, at which model pin, under
+// which bound.
 //
 // Like the diff/sync runner stub it exists for two reasons. The obvious one is that
 // the alternative is sending real requests at whatever backend the test machine's
@@ -1970,20 +1971,22 @@ type preflightStub struct {
 	replies  []preflightReply
 	calls    int
 	offline  []bool
+	models   []string
 	timeouts []time.Duration
 	reports  []string
 }
 
-func (s *preflightStub) run(offline bool, timeout time.Duration) (string, bool) {
+func (s *preflightStub) run(offline bool, model string, timeout time.Duration) (string, bool) {
 	s.calls++
 	s.offline = append(s.offline, offline)
+	s.models = append(s.models, model)
 	s.timeouts = append(s.timeouts, timeout)
 	if len(s.replies) == 0 {
 		// Forward: the real report function, ONE run, so a caller can compare what a
 		// surface printed against what that call returned (the stage latencies in a
 		// real report are not reproducible across two runs, so a test that wants
 		// byte equality has to be looking at one).
-		report, ok := compactionPreflightReport(offline, timeout)
+		report, ok := compactionPreflightReport(offline, model, timeout)
 		s.reports = append(s.reports, report)
 		return report, ok
 	}
@@ -2132,7 +2135,7 @@ func TestConfigMenuPreflightRowRunsUnderTheBusyGuard(t *testing.T) {
 // and its own verdict — and it is read-only in the strict, checkable sense: the
 // config root is byte-identical afterwards and not one path appeared.
 func TestConfigMenuPreflightReportIsVerbatimAndWritesNothing(t *testing.T) {
-	const fixture = `{"compaction-mode":"shadow","compaction-backend":"offline"}`
+	const fixture = `{"compaction-mode":"shadow","compaction-backend":"offline","compaction-model":"~typesafe/jev-lts"}`
 	failReport := failPreflightReport()
 
 	f := newPlanWriteFixture(t, fixture)
@@ -2149,6 +2152,14 @@ func TestConfigMenuPreflightReportIsVerbatimAndWritesNothing(t *testing.T) {
 	// plan above it used.
 	if !stub.offline[0] {
 		t.Error("the destination selects the offline backend, so the step must not send real requests")
+	}
+	// WHICH MODEL: the destination pins compaction-model, so the step must hand the
+	// preflight THAT id and not the backend's compiled-in one — the pin is resolved
+	// from the same knobs the plan above it used, which is the only reason vetting
+	// here says anything about the run the plan would configure. A NON-empty pin is
+	// in the fixture for this: "" would mean the step dropped it.
+	if stub.models[0] != "~typesafe/jev-lts" {
+		t.Errorf(`the destination pins compaction-model "~typesafe/jev-lts", but the step asked the preflight for %q`, stub.models[0])
 	}
 	if stub.timeouts[0] != compactionCheckTimeout {
 		t.Errorf("the step bounded its run by %v, want the flag's own %v: two bounds would be two different checks", stub.timeouts[0], compactionCheckTimeout)

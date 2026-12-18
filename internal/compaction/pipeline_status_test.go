@@ -236,6 +236,43 @@ func TestPipelineStatus_BackendNameAndShadowPath(t *testing.T) {
 	})
 }
 
+// TestPipelineStatus_ModelReportsTheResolvedId pins the Model row: it is the
+// decisions model id in force, which is the id the request bytes carry
+// (client.go sends backend.Backend.Model). The footer and the /compaction row
+// render this value, so they cannot drift from what is actually sent — a pin
+// from config.json compaction-model / JEV_MODEL is already folded in by
+// ResolveBackend before NewPipeline sees it. A pipeline with no scorer model
+// answers "" rather than guessing at a registry default it never calls.
+func TestPipelineStatus_ModelReportsTheResolvedId(t *testing.T) {
+	t.Run("resolved backend reports the id it will send", func(t *testing.T) {
+		// Never called: the server only supplies a URL, as ResolveBackend
+		// would. The id here is a pinned alias, not the registry default, so
+		// the assertion cannot pass by reading a compiled-in constant.
+		d := newDecisionsServer(t, echoHandler)
+		backend := ResolvedBackend{Backend: Backend{Name: "test", URL: d.srv.URL, Model: "~typesafe/jev-lts"}, APIKey: "k"}
+		p := NewPipeline(backend, "k", nil, PipelineOptions{})
+		if got := p.Status().Model; got != "~typesafe/jev-lts" {
+			t.Errorf("Model = %q, want the resolved backend's id %q", got, "~typesafe/jev-lts")
+		}
+	})
+
+	t.Run("a pipeline with no scorer model reports \"\"", func(t *testing.T) {
+		// Offline and stale runs resolve no backend at all, so there is no
+		// model in force — and a pipeline built straight from a scorer is the
+		// same story. Reporting the registry default here would make the
+		// footer claim an id that can never be sent.
+		if got := NewOfflinePipeline(PipelineOptions{}).Status().Model; got != "" {
+			t.Errorf("offline Model = %q, want \"\" (the scripted scorer has no model id)", got)
+		}
+		if got := NewStalePipeline(PipelineOptions{}).Status().Model; got != "" {
+			t.Errorf("stale Model = %q, want \"\" (judge-free mode has no model id)", got)
+		}
+		if got := newPipelineWithScorer(ScriptedScorer{}, nil, 0).Status().Model; got != "" {
+			t.Errorf("Model = %q for a pipeline built straight from a scorer, want \"\"", got)
+		}
+	})
+}
+
 // TestPipelineStatus_DisableAuthPoisonsSnapshot pins the auth-poison half of
 // the surface — the state the whole feature exists to make visible after its
 // one-shot toast expires — including the rule that only the TRANSITION is

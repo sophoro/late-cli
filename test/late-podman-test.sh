@@ -527,13 +527,15 @@ assert_arg 'SHARED_VAR=from_local' "$TEST_ROOT/args-local-override"
 assert_arg 'LOCAL_VAR=local_val' "$TEST_ROOT/args-local-override"
 assert_arg 'LATE_VAR=late_val' "$TEST_ROOT/args-local-override"
 
-# Test 14: Compaction-gateway env pass-through (the jev-gateway shim trio).
+# Test 14: Compaction-gateway env pass-through (the jev-gateway shim trio,
+# plus the JEV_MODEL decisions-model pin that travels with it).
 # Local mode keeps the capture clean (podman run is the only call).
 (
     cd "$TEST_ROOT/env-project"
     JEV_API=gateway \
     JEV_GATEWAY_URL='http://127.0.0.1:8788/v1/systemone' \
     JEV_GATEWAY_API_KEY='shim-key' \
+    JEV_MODEL='~typesafe/jev-lts' \
     PATH="$TEST_ROOT/bin:$PATH" \
         TEST_ROOT="$TEST_ROOT" \
         XDG_CONFIG_HOME="$TEST_ROOT/config" \
@@ -546,6 +548,7 @@ tr '\0' '\n' < "$TEST_ROOT/capture-gateway" > "$TEST_ROOT/args-gateway"
 assert_arg 'JEV_API=gateway' "$TEST_ROOT/args-gateway"
 assert_arg 'JEV_GATEWAY_URL=http://127.0.0.1:8788/v1/systemone' "$TEST_ROOT/args-gateway"
 assert_arg 'JEV_GATEWAY_API_KEY=shim-key' "$TEST_ROOT/args-gateway"
+assert_arg 'JEV_MODEL=~typesafe/jev-lts' "$TEST_ROOT/args-gateway"
 
 # Remote mode: the shim lives on THIS machine, but 127.0.0.1 inside the
 # container is the Podman service host — the gateway URL must earn the same
@@ -576,7 +579,7 @@ grep -F -- 'JEV_GATEWAY_URL points at localhost' "$TEST_ROOT/gateway-stderr" >/d
 # host never configured a gateway.
 (
     cd "$TEST_ROOT/env-project"
-    env -u JEV_API -u JEV_GATEWAY_URL -u JEV_GATEWAY_API_KEY \
+    env -u JEV_API -u JEV_GATEWAY_URL -u JEV_GATEWAY_API_KEY -u JEV_MODEL \
         PATH="$TEST_ROOT/bin:$PATH" \
         TEST_ROOT="$TEST_ROOT" \
         XDG_CONFIG_HOME="$TEST_ROOT/config" \
@@ -1255,6 +1258,38 @@ grep -Fx -- '  --nvidia         Expose NVIDIA GPUs (requires the NVIDIA Containe
 )
 tr '\0' '\n' < "$TEST_ROOT/capture-vte" > "$TEST_ROOT/args-vte"
 assert_arg 'VTE_VERSION=0.78.0' "$TEST_ROOT/args-vte"
+
+# 17f: JEV_MODEL is forwarded on its own, without the gateway trio: it pins the
+# JEV decisions model id, and config.json (which outranks it) already reaches
+# the container through the config mount, so only the env knob needs shipping.
+(
+    cd "$TEST_ROOT/env-project"
+    JEV_MODEL='~typesafe/jev-lts' \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-jev-model" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-jev-model" > "$TEST_ROOT/args-jev-model"
+assert_arg 'JEV_MODEL=~typesafe/jev-lts' "$TEST_ROOT/args-jev-model"
+
+(
+    cd "$TEST_ROOT/env-project"
+    env -u JEV_MODEL \
+        PATH="$TEST_ROOT/bin:$PATH" \
+        TEST_ROOT="$TEST_ROOT" \
+        XDG_CONFIG_HOME="$TEST_ROOT/config" \
+        PODMAN_CAPTURE="$TEST_ROOT/capture-jev-model-off" \
+        PODMAN_BUILD_CAPTURE="$TEST_ROOT/capture-build" \
+        late-podman
+)
+tr '\0' '\n' < "$TEST_ROOT/capture-jev-model-off" > "$TEST_ROOT/args-jev-model-off"
+if grep -F -- 'JEV_MODEL' "$TEST_ROOT/args-jev-model-off" >/dev/null; then
+    echo "JEV_MODEL forwarded although unset on the host" >&2
+    exit 1
+fi
 
 # Test 18: Report of paths the run deleted inside the container but left here.
 

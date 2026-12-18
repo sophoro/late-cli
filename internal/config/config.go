@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 const DefaultOpenAIBaseURL = "http://localhost:9931"
@@ -511,6 +512,21 @@ type Config struct {
 	// is absent. Invalid values warn and fall back to the env-based resolution
 	// (see ResolveCompactionBackend).
 	CompactionBackend string `json:"compaction-backend,omitempty"`
+
+	// CompactionModel pins the JEV decisions model id. It is a free-form id
+	// sent VERBATIM to whichever backend resolves: this repo cannot know
+	// upstream's naming, so no grammar is invented, no prefix is composed
+	// and nothing is lowercased. Empty (unset) sends that backend's
+	// compiled-in id ("jev-latest" for typesafe/gateway,
+	// "~typesafe/jev-latest" for openrouter). A set value WINS over the
+	// JEV_MODEL env var — this entry is the explicit statement, the env var
+	// the transient one. The value is baked in at startup next to the
+	// backend and needs a restart: the scorer is chosen once for the life
+	// of the process. A wrong id is caught by the fail-open contract rather
+	// than mis-scoring: the provider rejects it, nothing is elided and the
+	// footer reports the reason, so vet a pin with -check-compaction before
+	// relying on it (see ResolveCompactionModel).
+	CompactionModel string `json:"compaction-model,omitempty"`
 
 	// CompactionRetrieval enables the retrieve() read side of the compaction
 	// record store (Step 17): before every stream request the store's digest
@@ -1348,6 +1364,40 @@ func IsValidCompactionBackend(backend string) bool {
 	return backend == CompactionBackendOffline || backend == CompactionBackendStale
 }
 
+// IsValidCompactionModel reports whether id is usable as a compaction-model
+// pin. WHY the check is this shallow: the id goes on the wire untouched, so
+// only structural junk is refused here and the provider keeps the authority
+// over real names. Rejected: an empty or whitespace-only value, more than 128
+// characters (no provider names a model that long — an over-long value is a
+// paste accident), any rune that is a space or a control character, and a
+// value carrying no letter or digit at all. The space/control scan runs over
+// the RAW string, before any trimming, because a model id is one token: the
+// space in the middle of "a b" is invalid even though surrounding whitespace
+// is trimmed by the resolver. Deliberately accepted: "/", "~", ".", "-" and
+// "_" plus upper case — all legal in real model ids ("~typesafe/jev-latest",
+// "jev-2.5", "MyModel-1") — and the value is never lowercased, because
+// rewriting an id would send the request to a model nobody named. Anything a
+// check this shallow cannot see is the provider's call, and the resolver
+// warns rather than guessing.
+func IsValidCompactionModel(id string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	if len(id) > 128 {
+		return false
+	}
+	hasAlnum := false
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlnum = true
+		}
+	}
+	return hasAlnum
+}
+
 // ResolveCompactionBackend returns the effective compaction-backend value
 // from config.json plus a warning, mirroring ResolveCompactionMode's
 // invalid-value pattern. Precedence: a set config value WINS — scoring goes
@@ -1376,6 +1426,37 @@ func ResolveCompactionBackend(cfg *Config) (backend string, warning string) {
 	}
 	return "", fmt.Sprintf("ignoring invalid config.json compaction-backend %q (known values: %s, %s); resolving the backend from the environment",
 		cfg.CompactionBackend, CompactionBackendOffline, CompactionBackendStale)
+}
+
+// ResolveCompactionModel returns the effective compaction-model value from
+// config.json plus a warning, mirroring ResolveCompactionBackend's shape.
+// Precedence: a set config value WINS over the JEV_MODEL env var, which the
+// caller layers over the registry default only when this entry is ABSENT. So:
+//
+//   - ("", "") — unset (or a nil config): the caller sends the resolved
+//     backend's compiled-in id, and JEV_MODEL still applies if it is set.
+//   - ("~typesafe/jev-lts", "") — a valid pin, TRIMMED of surrounding
+//     whitespace and otherwise sent verbatim to whatever backend resolves.
+//   - ("", warning) — a value that is not one whitespace-free token of at
+//     most 128 characters: the config entry is ignored with the warning.
+//
+// The invalid value falls back to the EMPTY return rather than to a default
+// string: empty already means "send the resolved backend's built-in id", so
+// there is no DefaultCompactionModel const to invent and no chance of pinning
+// every run to a model the user never chose.
+func ResolveCompactionModel(cfg *Config) (model string, warning string) {
+	if cfg == nil {
+		return "", ""
+	}
+	trimmed := strings.TrimSpace(cfg.CompactionModel)
+	if trimmed == "" {
+		return "", ""
+	}
+	if IsValidCompactionModel(trimmed) {
+		return trimmed, ""
+	}
+	return "", fmt.Sprintf("ignoring invalid config.json compaction-model %q (a model id is one whitespace-free token of at most 128 characters); sending the resolved backend's built-in id",
+		cfg.CompactionModel)
 }
 
 // IsValidCompactionDegrade reports whether degrade is one of the accepted

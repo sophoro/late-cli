@@ -991,7 +991,7 @@ func (m configMenuModel) compactionPreflightCmd() (tea.Cmd, string, bool) {
 				code: 0,
 			}
 		}
-		report, ok := compactionPreflight(resolved.backend == appconfig.CompactionBackendOffline, compactionCheckTimeout)
+		report, ok := compactionPreflight(resolved.backend == appconfig.CompactionBackendOffline, resolved.model, compactionCheckTimeout)
 		code := 0
 		if !ok {
 			code = 1

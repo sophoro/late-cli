@@ -230,6 +230,59 @@ func TestFailureDetailClasses(t *testing.T) {
 	}
 }
 
+// TestBackendDetailPinnedModel: stage 0 names the model id being tested and,
+// ONLY when a pin is live, the knob that supplied it — with no pin the line's
+// bytes stay exactly what every report written before the pin printed.
+func TestBackendDetailPinnedModel(t *testing.T) {
+	// No ModelSource means the compiled-in registry id ran: nothing is pinned,
+	// and the line must not grow a pin group (backward compatibility).
+	unpinned := backendDetail(checkBackend("https://api.example/decisions"), "")
+	for _, want := range []string{`"jev-latest"`, "(api key: env)"} {
+		if !strings.Contains(unpinned, want) {
+			t.Errorf("backend detail = %q, want it to contain %q", unpinned, want)
+		}
+	}
+	if strings.Contains(unpinned, "pinned by") {
+		t.Errorf("backend detail = %q, want no pin group when ModelSource is empty", unpinned)
+	}
+	if want := `backend "test" url https://api.example/decisions model "jev-latest" (api key: env)`; unpinned != want {
+		t.Errorf("backend detail = %q, want the unpinned line to stay %q", unpinned, want)
+	}
+
+	for _, tc := range []struct {
+		source string
+		want   string
+	}{
+		{ModelSourceConfig, "(pinned by config.json compaction-model)"},
+		{ModelSourceEnv, "(pinned by JEV_MODEL)"},
+	} {
+		pinned := checkBackend("https://api.example/decisions")
+		pinned.Backend.Model = "~typesafe/jev-lts"
+		pinned.ModelSource = tc.source
+		line := backendDetail(pinned, "")
+		for _, want := range []string{`"~typesafe/jev-lts"`, tc.want} {
+			if !strings.Contains(line, want) {
+				t.Errorf("backend detail (source %q) = %q, want it to contain %q", tc.source, line, want)
+			}
+		}
+		// The pin group follows the quoted id: the operator reads the id
+		// first and the knob that supplied it second, left to right.
+		if modelAt, pinAt := strings.Index(line, `"~typesafe/jev-lts"`), strings.Index(line, tc.want); modelAt < 0 || pinAt < modelAt {
+			t.Errorf("backend detail (source %q) = %q, want the pin group after the model id", tc.source, line)
+		}
+		// Group order is fixed: model, then api key, then pinned — the report
+		// is line-oriented, so the reading order is the byte order.
+		modelAt, keyAt, pinAt := strings.Index(line, `model "`), strings.Index(line, "(api key: "), strings.Index(line, tc.want)
+		if modelAt < 0 || keyAt <= modelAt || pinAt <= keyAt {
+			t.Errorf("backend detail (source %q) = %q, want the groups in order model, api key, pinned", tc.source, line)
+		}
+		// Still one line: FormatCheckReport gives every stage exactly one row.
+		if strings.Contains(line, "\n") {
+			t.Errorf("backend detail (source %q) = %q, want a single line", tc.source, line)
+		}
+	}
+}
+
 // TestFormatCheckReportPass: the report names every stage, the verdict, and
 // the honest cost line.
 func TestFormatCheckReportPass(t *testing.T) {

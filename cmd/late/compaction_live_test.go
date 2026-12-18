@@ -596,10 +596,11 @@ func TestCompactionKnobWarnings(t *testing.T) {
 		}
 	})
 
-	t.Run("an invalid mode and backend yield the resolvers' own two lines", func(t *testing.T) {
+	t.Run("an invalid mode, backend and model yield the resolvers' own three lines", func(t *testing.T) {
 		cfg := &appconfig.Config{
 			CompactionMode:    "shadoww",  // one character off, and the mode is not this run's
 			CompactionBackend: "gatewayy", // not a scorer late knows
+			CompactionModel:   "bad id",   // a space, so not the one token a model id is
 		}
 		got := compactionKnobWarnings(cfg)
 		_, modeWarning := appconfig.ResolveCompactionMode(cfg)
@@ -610,19 +611,28 @@ func TestCompactionKnobWarnings(t *testing.T) {
 		if backendWarning == "" {
 			t.Fatal("ResolveCompactionBackend did not warn about the invalid backend; the case proves nothing")
 		}
+		_, modelWarning := appconfig.ResolveCompactionModel(cfg)
+		if modelWarning == "" {
+			t.Fatal("ResolveCompactionModel did not warn about the invalid model; the case proves nothing")
+		}
 
-		if len(got) != 2 {
-			t.Fatalf("compactionKnobWarnings() = %q, want exactly the two lines this config deserves", got)
+		if len(got) != 3 {
+			t.Fatalf("compactionKnobWarnings() = %q, want exactly the three lines this config deserves", got)
 		}
 		// BYTE-IDENTICAL, and in startup's order (mode is the first resolver
-		// asked, backend the eighth): `!=` is the whole assertion, because a
-		// softer sentence about the same rejected value is what this test exists
-		// to catch.
+		// asked, backend the eighth, and model the NINTH — main.go resolves the
+		// model immediately after the backend it qualifies, so a reordered pair
+		// here is a drift this test is the only thing that would catch): `!=` is
+		// the whole assertion, because a softer sentence about the same rejected
+		// value is what this test exists to catch.
 		if got[0] != modeWarning {
 			t.Errorf("the mode advisory drifted from the resolver's:\n got  %q\nwant  %q", got[0], modeWarning)
 		}
 		if got[1] != backendWarning {
 			t.Errorf("the backend advisory drifted from the resolver's:\n got  %q\nwant  %q", got[1], backendWarning)
+		}
+		if got[2] != modelWarning {
+			t.Errorf("the model advisory drifted from the resolver's:\n got  %q\nwant  %q", got[2], modelWarning)
 		}
 	})
 }
@@ -656,7 +666,7 @@ func TestDraftBackendNamesTheOfflineScorer(t *testing.T) {
 
 	l := newLiveCompaction(cfg, f.durableHost(), r.mode, r.threshold)
 	l.attach(pipeline, compaction.NewStore(), nil, nil, pipeline.Status().Backend,
-		true, nil)
+		true, pipeline.Status().Model, nil)
 	if got := l.draft().Backend; got != compaction.OfflineBackendName {
 		t.Errorf("draft().Backend = %q, want %q: the editor's compaction-backend row would print %q while the footer prints %q",
 			got, compaction.OfflineBackendName, "none resolved", compaction.OfflineBackendName)
@@ -665,9 +675,18 @@ func TestDraftBackendNamesTheOfflineScorer(t *testing.T) {
 	// The other side of the same cell: "" is reserved for a run that resolved
 	// nothing, so it must not become the offline run's value OR disappear.
 	blank := newLiveCompaction(cfg, f.durableHost(), r.mode, r.threshold)
-	blank.attach(nil, compaction.NewStore(), nil, nil, "", false, nil)
+	blank.attach(nil, compaction.NewStore(), nil, nil, "", false, "", nil)
 	if got := blank.draft().Backend; got != "" {
 		t.Errorf("an unattached holder's draft().Backend = %q, want \"\" (the row's \"none resolved\")", got)
+	}
+
+	// The pinned id rides the same path: the scripted scorer has no model, so
+	// the row must fall back to its n/a rendering rather than show a stale id.
+	if got := l.draft().Model; got != "" {
+		t.Errorf("draft().Model = %q, want the empty string for the scripted scorer", got)
+	}
+	if got := blank.draft().Model; got != "" {
+		t.Errorf("an unattached holder drafts Model %q, want the empty string", got)
 	}
 
 	// And the attach site itself: reading the name off the resolution again is
@@ -722,7 +741,7 @@ func liveOn(t *testing.T, env configenv.Environment, cfg *appconfig.Config, wire
 	// lazily on an enabled apply, and that path resolves a real
 	// ~/.local/share/late path — a test that wanted an offline pipeline wanted
 	// none of that.
-	l.attach(pipeline, compaction.NewStore(), nil, nil, "typesafe", false, nil)
+	l.attach(pipeline, compaction.NewStore(), nil, nil, "typesafe", false, "", nil)
 	return l
 }
 
@@ -1336,7 +1355,7 @@ func (f *liveWriteFixture) holder(t *testing.T) *liveCompaction {
 	// The store is the in-memory one on purpose: an enabled apply would
 	// otherwise open (and create) the persistent record store under HOME, which
 	// is a different test's subject.
-	l.attach(pipeline, compaction.NewStore(), nil, nil, "typesafe", false, nil)
+	l.attach(pipeline, compaction.NewStore(), nil, nil, "typesafe", false, "", nil)
 	return l
 }
 
@@ -1536,7 +1555,7 @@ func TestCommitDefersTheLiveConfigMutationToUpdate(t *testing.T) {
 		}
 		r := resolveCompactionKnobsFrom(f.cfg)
 		l := newLiveCompaction(f.cfg, env, r.mode, r.threshold)
-		l.attach(compaction.NewOfflinePipeline(compaction.PipelineOptions{}), compaction.NewStore(), nil, nil, "typesafe", false, nil)
+		l.attach(compaction.NewOfflinePipeline(compaction.PipelineOptions{}), compaction.NewStore(), nil, nil, "typesafe", false, "", nil)
 
 		d := l.draft()
 		d.Threshold = 0.33
@@ -1830,7 +1849,7 @@ func TestCommitArmsAndDisarmsRelocationKeepingTheTools(t *testing.T) {
 	sess := newLiveTestSession(t)
 	r := resolveCompactionKnobsFrom(f.cfg)
 	l := newLiveCompaction(f.cfg, f.env, r.mode, r.threshold)
-	l.attach(pipeline, compaction.NewStore(), sess, registry, "typesafe", false, nil)
+	l.attach(pipeline, compaction.NewStore(), sess, registry, "typesafe", false, "", nil)
 
 	armed := func() bool { return pipeline.Status().RelocationArmed }
 	registered := func(name string) bool { return registry.Get(name) != nil }
@@ -1906,7 +1925,7 @@ func TestCommitOutcomeCarriesTheAppliedModeOnARefusedSave(t *testing.T) {
 		env.Layers[i].Writable = false
 	}
 	l := newLiveCompaction(f.cfg, env, r.mode, r.threshold)
-	l.attach(pipeline, compaction.NewStore(), newLiveTestSession(t), registry, "typesafe", false, nil)
+	l.attach(pipeline, compaction.NewStore(), newLiveTestSession(t), registry, "typesafe", false, "", nil)
 
 	var pushed []string
 	l.setPush(func(mut func(*tui.CompactionFacts)) {
@@ -2221,5 +2240,28 @@ func TestSubagentSummaryStartupLine(t *testing.T) {
 	}
 	if strings.Contains(line, "70") {
 		t.Errorf("the startup line %q still advertises the default 70 to a config that says 85", line)
+	}
+}
+
+// TestDraftModelCarriesThePinnedId pins the /compaction scorer model cell to
+// pipeline.Status().Model: the id the editor shows has to be the id the request
+// bytes carry, which is the whole point of pinning one.
+func TestDraftModelCarriesThePinnedId(t *testing.T) {
+	f := newPlanWriteFixture(t, liveSeedJSON)
+	cfg := mustLiveSeedConfig(t, f.configPath)
+	r := resolveCompactionKnobsFrom(cfg)
+
+	pipeline := compaction.NewPipeline(compaction.ResolvedBackend{
+		Backend: compaction.Backend{Name: "openrouter", URL: "http://127.0.0.1:1/decisions", Model: "~typesafe/jev-lts"},
+	}, "", nil, compaction.PipelineOptions{})
+	if got := pipeline.Status().Model; got != "~typesafe/jev-lts" {
+		t.Fatalf("fixture bug: the pipeline reports Status().Model %q", got)
+	}
+
+	l := newLiveCompaction(cfg, f.durableHost(), r.mode, r.threshold)
+	l.attach(pipeline, compaction.NewStore(), nil, nil, pipeline.Status().Backend,
+		false, pipeline.Status().Model, nil)
+	if got := l.draft().Model; got != "~typesafe/jev-lts" {
+		t.Errorf("draft().Model = %q, want the pinned id the pipeline reports", got)
 	}
 }

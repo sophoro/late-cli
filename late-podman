@@ -1227,9 +1227,12 @@ fi
 # compaction-gateway trio (JEV_API=gateway + JEV_GATEWAY_URL + key, see the
 # quickstart's jev-gateway section — the run uses --network=host, so a
 # loopback shim on this machine is reachable; warn_localhost covers the
-# remote case), and terminal/locale (VTE_VERSION tells a VTE terminal's
-# extensions to match the terminal Late thinks it is talking to).
-for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY COLORTERM LANG LC_ALL VTE_VERSION; do
+# remote case) plus JEV_MODEL, which pins the JEV decisions model id
+# (config.json compaction-model wins over it inside late, and config.json
+# already reaches the container through the config mount above, so only this
+# env knob has to be forwarded), and terminal/locale (VTE_VERSION tells a VTE
+# terminal's extensions to match the terminal Late thinks it is talking to).
+for variable in OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL LATE_SUBAGENT_BASE_URL LATE_SUBAGENT_API_KEY LATE_SUBAGENT_MODEL JEV_API JEV_GATEWAY_URL JEV_GATEWAY_API_KEY JEV_MODEL COLORTERM LANG LC_ALL VTE_VERSION; do
     if [[ -v "$variable" ]]; then
         run_args+=(-e "$variable=${!variable}")
         warn_localhost "$variable" "${!variable}"

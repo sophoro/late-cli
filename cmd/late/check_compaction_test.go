@@ -125,12 +125,15 @@ func TestCheckCompactionPrintsTheFactoredReport(t *testing.T) {
 	// report differ between them.
 	forwarding := stubCompactionPreflight(t)
 	var code int
-	out := captureStdout(t, func() { code = runCompactionCheck(true) })
+	out := captureStdout(t, func() { code = runCompactionCheck(true, "") })
 	if forwarding.calls != 1 {
 		t.Fatalf("the flag ran the preflight %d time(s), want 1", forwarding.calls)
 	}
 	if !forwarding.offline[0] {
 		t.Error(`runCompactionCheck(true) must ask for the offline scripted scorer`)
+	}
+	if forwarding.models[0] != "" {
+		t.Errorf(`runCompactionCheck(true, "") asked the seam for model %q, want "": no pin was passed, so the backend's built-in id must be left to the backend`, forwarding.models[0])
 	}
 	if forwarding.timeouts[0] != compactionCheckTimeout {
 		t.Errorf("the flag bounded the run by %v, want compactionCheckTimeout (%v)", forwarding.timeouts[0], compactionCheckTimeout)
@@ -159,7 +162,7 @@ func TestCheckCompactionPrintsTheFactoredReport(t *testing.T) {
 	// --- (b) the fail half, which no offline run can produce ----------------
 	const failReport = "late compaction preflight\n  [FAIL] backend     0.00ms  no compaction backend configured\nresult: FAIL (stage \"backend\" failed)\n"
 	stub := stubCompactionPreflight(t, preflightReply{report: failReport, ok: false})
-	out = captureStdout(t, func() { code = runCompactionCheck(false) })
+	out = captureStdout(t, func() { code = runCompactionCheck(false, "") })
 	if out != failReport {
 		t.Errorf("a failing preflight must be printed unedited, got %q", out)
 	}
@@ -168,5 +171,28 @@ func TestCheckCompactionPrintsTheFactoredReport(t *testing.T) {
 	}
 	if stub.offline[0] {
 		t.Error(`runCompactionCheck(false) must run the backend preflight, not the offline one`)
+	}
+	if stub.models[0] != "" {
+		t.Errorf(`runCompactionCheck(false, "") asked the seam for model %q, want "": with no pin the backend's built-in id is what gets vetted`, stub.models[0])
+	}
+
+	// --- (c) the pin is forwarded, not the compiled-in default --------------
+	// -check-compaction exists to vet a pinned model before trusting it, so the id
+	// the caller resolved has to reach the seam verbatim: a wrapper that dropped it
+	// would report PASS about a model the run would never send.
+	const pinnedModel = "~typesafe/jev-lts"
+	pinned := stubCompactionPreflight(t, preflightReply{report: "late compaction preflight\nresult: PASS (4/4 stages ok)\n", ok: true})
+	out = captureStdout(t, func() { code = runCompactionCheck(false, pinnedModel) })
+	if pinned.calls != 1 {
+		t.Fatalf("the flag ran the preflight %d time(s), want 1", pinned.calls)
+	}
+	if pinned.models[0] != pinnedModel {
+		t.Errorf("runCompactionCheck(false, %q) asked the seam for model %q, want the pinned id verbatim", pinnedModel, pinned.models[0])
+	}
+	if pinned.offline[0] {
+		t.Error(`runCompactionCheck(false, pinnedModel) asked for the offline scripted scorer, so the pin was never vetted against the backend`)
+	}
+	if code != 0 {
+		t.Errorf("runCompactionCheck on a passing preflight = %d, want 0", code)
 	}
 }

@@ -83,6 +83,13 @@ type resolvedCompactionKnobs struct {
 	// scorer selection, or "" when config.json is silent and the env path
 	// decides.
 	backend string
+	// model is appconfig.ResolveCompactionModel, the pinned decisions model id
+	// (`config.json compaction-model`, falling back to `JEV_MODEL`), or "" when
+	// config.json is silent and the resolved backend's compiled-in id is sent.
+	// Carried so the setup probe and the preflight resolve exactly the id the
+	// run will use — and, like quarantineRejected below, it is a carrier for the
+	// runtime: buildPlan must never propose a compaction-model edit.
+	model string
 	// gateOn is appconfig.ResolveCompactionGateOn, assigned to compactionGateOn
 	// in main.go's compaction knob block: the free-form gate switch value,
 	// validated by the resolver.
@@ -201,11 +208,13 @@ type resolvedCompactionKnobs struct {
 // yet.
 func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
 	// The order below is main.go's order (mode, retrieval, profile, injection,
-	// gate, protected-roles, thresholds, backend, threshold, max-elide,
+	// gate, protected-roles, thresholds, backend, model, threshold, max-elide,
 	// protected-floor), kept so that reading the two side by side is the check
-	// that neither drifted. quarantineRejected is the exception and sits last:
-	// main.go resolves it at its gate-assembly site rather than in its knob
-	// block, so there is no earlier line to mirror (see the field's doc).
+	// that neither drifted — model sits exactly where main.go resolves it,
+	// immediately after the backend selection it qualifies. quarantineRejected
+	// is the exception and sits last: main.go resolves it at its gate-assembly
+	// site rather than in its knob block, so there is no earlier line to mirror
+	// (see the field's doc).
 	mode, _ := appconfig.ResolveCompactionMode(cfg)
 	retrieval, _ := appconfig.ResolveCompactionRetrieval(cfg)
 	profile, _ := appconfig.ResolveCompactionProfile(cfg)
@@ -214,6 +223,7 @@ func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
 	roles, _ := appconfig.ResolveCompactionProtectedRoles(cfg)
 	thresholds, _ := appconfig.ResolveCompactionThresholds(cfg)
 	backend, _ := appconfig.ResolveCompactionBackend(cfg)
+	model, _ := appconfig.ResolveCompactionModel(cfg)
 	// 0 is "no flag value was passed", the spelling ResolveCompactionScore-
 	// Threshold documents for letting config.json win over the flag's built-in
 	// default. main.go replaces this field with the flag-aware value.
@@ -227,6 +237,7 @@ func resolveCompactionKnobsFrom(cfg *appconfig.Config) resolvedCompactionKnobs {
 	return resolvedCompactionKnobs{
 		mode:               mode,
 		backend:            backend,
+		model:              model,
 		gateOn:             gateOn,
 		threshold:          threshold,
 		thresholds:         thresholds,

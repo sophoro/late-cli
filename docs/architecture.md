@@ -98,6 +98,8 @@ Oversized tool outputs are segmented, scored, and low-scoring runs replaced by `
 
 Selection order: a set `compaction-backend: "offline"` in `config.json` wins outright; otherwise `JEV_API` names a backend explicitly; otherwise auto-detection takes the first fully configured of `typesafe → openrouter → gateway`. Nothing resolving degrades `enabled` to `shadow` with a warning — compaction never blocks a turn. This fork's live configuration (default backend, keys, fallbacks, shadow-log operations) is documented in [jev-compaction.md](jev-compaction.md).
 
+The model id is a knob as well: `compaction-model` in `config.json` overrides `JEV_MODEL`, and the pin is applied inside backend resolution rather than at each caller, so all four resolution sites — the pipeline, the setup probe, the preflight, and `-check-compaction` — send and report one and the same id.
+
 ### typesafe and openrouter — hosted decisions service
 
 Both speak the identical protocol and differ only in endpoint, model id, and where the key lives:
@@ -105,7 +107,7 @@ Both speak the identical protocol and differ only in endpoint, model id, and whe
 | | `typesafe` | `openrouter` |
 | --- | --- | --- |
 | URL | `https://api.typesafe.ai/v1/systemone` | `https://openrouter.ai/api/alpha/decisions` |
-| `model` sent | `jev-latest` | `~typesafe/jev-latest` |
+| `model` sent | `jev-latest` (overridable: `compaction-model` / `JEV_MODEL`) | `~typesafe/jev-latest` (overridable: `compaction-model` / `JEV_MODEL`) |
 | Key (env wins) | `TYPESAFE_API_KEY` / `~/.config/late/compaction-typesafe.key` | `OPENROUTER_API_KEY` / `compaction-openrouter.key` |
 
 **The wire contract.** `POST {"model", "state":{"task","items":[{ref,text},…]}, "questions":{key:{"type","instructions","criteria"}}}` → `200 {"answers":{key:…},"usage":{…}}` with bearer auth and an `X-Title: jev-compaction` header. One tool output fans out into several requests under the protocol ceilings: at most 32 questions per request; token estimates keep state + questions under 64k; a profiled run packs ≤6 items per request (30 questions) with 90% headroom on both the 64k state+all-questions and 32k state+longest-question budgets; items ride in lexicographic ref order so the split is deterministic. A single item that cannot fit a budget alone is skipped per-item (kept). A process-local rate limiter paces requests at 16/s with burst 16.

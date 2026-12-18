@@ -47,6 +47,12 @@ type Pipeline struct {
 	// it needs no lock; pipelines built straight from a scorer (tests, the
 	// preflight) have no name and report "".
 	backendName string
+	// backendModel is the resolved backend's decisions model id — the exact
+	// string the request bytes carry — set by NewPipeline only.
+	// NewOfflinePipeline and NewStalePipeline leave it "" because neither has
+	// a scorer model to report. Like backendName it is written once at
+	// construction and read only by Status, so it needs no lock.
+	backendModel string
 
 	// Relocation state (stage 2). relocMu guards the armed store, the
 	// elision threshold, and the gate configuration: one pipeline is shared
@@ -136,6 +142,10 @@ func NewPipeline(backend ResolvedBackend, apiKey string, shadow *ShadowLog, opts
 	// "openrouter", "gateway"); ResolveBackend always fills it in, and the
 	// chip treats "" as "no named backend" rather than guessing.
 	p.backendName = backend.Backend.Name
+	// The model id is retained alongside the name so the footer and the
+	// editor can show WHICH model is live; ResolveBackend already applied any
+	// compaction-model / JEV_MODEL pin here, so this is the pinned value.
+	p.backendModel = backend.Backend.Model
 	return p
 }
 
@@ -298,14 +308,20 @@ type PipelineStatus struct {
 	// ShadowPath is the shadow log's path; "" when shadow logging is
 	// disabled.
 	ShadowPath string
+	// Model is the decisions model id in force for this pipeline; "" when
+	// the pipeline has no scorer model (offline or stale mode, or a pipeline
+	// built straight from a scorer, e.g. in tests). It exists so the footer
+	// and the editor report the id the request bytes actually send instead
+	// of disagreeing with them.
+	Model string
 }
 
 // Status snapshots the pipeline's live compaction state. It reads only
 // through the accessors that already own the state's locks (authDisabled,
-// relocationArmed), plus the immutable backendName, the shadow log's path,
-// and the decision client's atomic unavailable flag — so it is safe to call
-// concurrently with scoring, and never blocks on the network. A nil pipeline
-// reports the zero status.
+// relocationArmed), plus the immutable backendName and backendModel, the
+// shadow log's path, and the decision client's atomic unavailable flag — so
+// it is safe to call concurrently with scoring, and never blocks on the
+// network. A nil pipeline reports the zero status.
 func (p *Pipeline) Status() PipelineStatus {
 	if p == nil {
 		return PipelineStatus{}
@@ -318,6 +334,7 @@ func (p *Pipeline) Status() PipelineStatus {
 		Threshold:       threshold,
 		AuthDisabled:    dead,
 		AuthReason:      reason,
+		Model:           p.backendModel,
 	}
 	if dc, ok := p.client.(*DecisionClient); ok {
 		st.BackendDown = dc.Unavailable()

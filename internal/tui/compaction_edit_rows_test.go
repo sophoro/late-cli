@@ -43,6 +43,7 @@ func compactionFixtureDraft() CompactionDraft {
 		AppliedMode:        appconfig.CompactionModeShadow,
 		AppliedThreshold:   0.35,
 		Backend:            "openai",
+		Model:              "~typesafe/jev-lts",
 	}
 }
 
@@ -61,7 +62,7 @@ func compactionRowFor(t *testing.T, d *CompactionDraft, key string) compactionEd
 	return compactionEditRow{}
 }
 
-// TestCompactionEditRowTable pins the row table itself: 16 rows, in the exact
+// TestCompactionEditRowTable pins the row table itself: 18 rows, in the exact
 // order compaction_edit.go documents, each with the kind and scope that decide
 // what a keypress on it is worth.
 func TestCompactionEditRowTable(t *testing.T) {
@@ -93,6 +94,7 @@ func TestCompactionEditRowTable(t *testing.T) {
 		{"compaction-handoff-percent", "handoff at", editPercent, compactionScopeLive, true},
 		{"", "write to", editEnum, compactionScopeSave, true},
 		{"compaction-backend", "scorer backend", editReadOnly, compactionScopeRestart, false},
+		{"compaction-model", "scorer model", editReadOnly, compactionScopeRestart, false},
 		{"compaction-threshold-percent", "context-usage level", editReadOnly, compactionScopeRestart, false},
 	}
 
@@ -133,15 +135,15 @@ func TestCompactionEditRowTable(t *testing.T) {
 				unsteppable = append(unsteppable, row.key)
 			}
 		}
-		if !slices.Equal(restart, []string{"compaction-backend", "compaction-threshold-percent"}) {
-			t.Errorf(`scope "restart" rows = %v, want the backend + context-usage pair`, restart)
+		if !slices.Equal(restart, []string{"compaction-backend", "compaction-model", "compaction-threshold-percent"}) {
+			t.Errorf(`scope "restart" rows = %v, want the backend + model + context-usage trio`, restart)
 		}
-		if !slices.Equal(unsteppable, []string{"compaction-backend", "compaction-threshold-percent"}) {
-			t.Errorf("unsteppable rows = %v, want exactly the restart pair (scope and step must agree)", unsteppable)
+		if !slices.Equal(unsteppable, []string{"compaction-backend", "compaction-model", "compaction-threshold-percent"}) {
+			t.Errorf("unsteppable rows = %v, want exactly the restart trio (scope and step must agree)", unsteppable)
 		}
 		// And each says WHY, because "read-only" without a reason reads as an
 		// unfinished screen.
-		for _, key := range []string{"compaction-backend", "compaction-threshold-percent"} {
+		for _, key := range []string{"compaction-backend", "compaction-model", "compaction-threshold-percent"} {
 			note := compactionRowFor(t, &d, key).note
 			if strings.TrimSpace(note) == "" {
 				t.Errorf("%s is read-only with no note explaining why", key)
@@ -203,6 +205,7 @@ func TestCompactionEditValueCells(t *testing.T) {
 		{"compaction-handoff-percent", "80%"},
 		{"", "user"},
 		{"compaction-backend", "openai"},
+		{"compaction-model", "~typesafe/jev-lts"},
 		{"compaction-threshold-percent", "unchanged"},
 	} {
 		if got := compactionRowFor(t, &d, want.key).value; got != want.value {
@@ -220,6 +223,7 @@ func TestCompactionEditValueCells(t *testing.T) {
 		{"compaction-protected-roles", compactionNone},
 		{"compaction-thresholds", "0 overrides"},
 		{"compaction-backend", compactionNoneResolved},
+		{"compaction-model", "n/a"},
 	} {
 		got := compactionRowFor(t, &empty, want.key).value
 		if got != want.value {

@@ -81,7 +81,7 @@ func TestCheckCompactionOfflinePassPath(t *testing.T) {
 	}
 
 	// The flag wrapper: exit code 0 (it prints the report to stdout).
-	if code := runCompactionCheck(true); code != 0 {
+	if code := runCompactionCheck(true, ""); code != 0 {
 		t.Errorf("runCompactionCheck(offline) = %d, want 0", code)
 	}
 }

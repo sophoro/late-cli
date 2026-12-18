@@ -133,7 +133,10 @@ func NewOfflinePipeline(opts PipelineOptions) *Pipeline {
 
 // offlineBackendDetail is stage 0's opening line in the offline preflight
 // report: there is no endpoint, no model, and no key — the scorer is the
-// compiled-in scripted one.
+// compiled-in scripted one. It therefore never carries backendDetail's
+// "(pinned by …)" group: no resolution happens on this path, so a
+// compaction-model / JEV_MODEL pin is inert here by construction (main.go
+// warns about it at startup rather than letting the report imply a pin).
 func offlineBackendDetail() string {
 	return fmt.Sprintf("backend %q url none model %q (api key: none — deterministic offline scorer; no network)",
 		OfflineBackendName, "scripted-scorer")

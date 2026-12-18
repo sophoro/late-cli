@@ -312,6 +312,34 @@ func compactionTier(degrade, mode string, scoringOK bool, backendErr string) (ti
 	return compactionTierRulesOnly, notice
 }
 
+// compactionModelPinningWarning answers the two questions a pinned decisions
+// model id raises that ResolveCompactionModel cannot see, because both depend
+// on WHICH scorer this run resolved. It returns "" when there is nothing to
+// say, and takes the two backend names separately because startup learns them
+// at different points: configuredBackend is config.json compaction-backend
+// ("" on the env path), resolvedBackend is the backend actually resolved ("
+// until a resolution succeeds).
+func compactionModelPinningWarning(model, configuredBackend, resolvedBackend string) string {
+	if model == "" {
+		return ""
+	}
+	switch configuredBackend {
+	case appconfig.CompactionBackendOffline, appconfig.CompactionBackendStale:
+		// No scorer means no request, so the pin cannot matter — but the
+		// operator who just typed it needs to hear that now, not infer it from
+		// a footer that says "offline".
+		return fmt.Sprintf("config.json compaction-model %q is unused this run: compaction-backend %q resolves no remote scorer, so no model id is ever sent", model, configuredBackend)
+	}
+	if resolvedBackend != "" && resolvedBackend != compaction.BackendOpenRouter && strings.Contains(model, "/") {
+		// An ~owner/name-style id is one gateway's namespace. Sending it to a
+		// different scorer is almost always a mistake, and it fails open: loud
+		// in the footer, silent in everything that stops being compacted.
+		return fmt.Sprintf("pinned compaction-model %q looks provider-scoped (an ~owner/name-style id belongs to one gateway) while this run resolved the %q scorer: the request will likely be rejected and compaction will fail open. Pin the %q scorer's own model id, or select openrouter", model, resolvedBackend, resolvedBackend)
+	}
+	return ""
+}
+
+
 func main() {
 	// Parse flags
 	helpReq := flag.Bool("help", false, "Show this help and exit.")
@@ -1406,6 +1434,27 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionBackendWarning)
 	}
 
+	// Model pinning: config.json compaction-model / JEV_MODEL pin the decisions
+	// model id. It is resolved here, next to the backend selection it qualifies,
+	// and BEFORE any backend is resolved, because four separate sites resolve a
+	// backend this run (the pipeline, the setup probe, the preflight seam and
+	// -check-compaction) and all four must send — and report — one identical id.
+	// Folding the pin in at the top is what keeps -check-compaction from vetting
+	// a model the session would never have used. Empty means the resolved
+	// backend's compiled-in id, so the default path is untouched.
+	compactionModel, compactionModelWarning := appconfig.ResolveCompactionModel(appConfig)
+	if compactionModelWarning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", compactionModelWarning)
+	}
+
+	// Two questions a pin raises that the resolver cannot see, because they
+	// depend on WHICH scorer this run resolved. The configured-backend case is
+	// knowable right here, before anything resolves.
+	if w := compactionModelPinningWarning(compactionModel, compactionBackendName, ""); w != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
+
+
 	// Degrade ladder: what compaction does if the scoring backend turns out to
 	// be unreachable. Resolved here, next to the backend selection it
 	// qualifies, and consumed below at the point the resolution actually
@@ -1431,7 +1480,7 @@ func main() {
 			fmt.Println(`compaction preflight: backend "stale" requires no remote scorer — judge-free supersession/staleness compaction OK`)
 			os.Exit(0)
 		}
-		os.Exit(runCompactionCheck(compactionBackendName == appconfig.CompactionBackendOffline))
+		os.Exit(runCompactionCheck(compactionBackendName == appconfig.CompactionBackendOffline, compactionModel))
 	}
 
 	// Elision threshold: segments scoring strictly below it are relocated
@@ -1562,7 +1611,7 @@ func main() {
 		setupResolved.mode = compactionMode           // includes the -compaction-mode flag override above
 		setupResolved.threshold = compactionThreshold // includes the -compaction-threshold flag value above
 		setupResolved.flagOverrides = compactionFlagOverrides()
-		setupResolved.backendErr = compactionSetupBackendErr(setupResolved.backend)
+		setupResolved.backendErr = compactionSetupBackendErr(setupResolved.backend, setupResolved.model)
 
 		// The fit's two inputs are the SAME flags -calibrate-compaction uses,
 		// and they are taken from the command line ONLY when explicitly passed:
@@ -1632,7 +1681,7 @@ func main() {
 		if compactionOffline || compactionStale {
 			scoringOK = true
 		} else {
-			resolved, backendErr := compaction.ResolveBackendEnv("")
+			resolved, backendErr := compaction.ResolveBackendEnvWithModel("", compactionModel)
 			compactionBackendErr = backendErr
 			if backendErr != nil {
 				// The scorer is unreachable. ONE tier decides this for both
@@ -1669,6 +1718,13 @@ func main() {
 			} else {
 				backend = resolved
 				scoringOK = true
+
+				// The pin is live and the scorer resolved for it; say so only when
+				// the id looks like another gateway's namespace.
+				if w := compactionModelPinningWarning(compactionModel, "", resolved.Backend.Name); w != "" {
+					fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+				}
+
 			}
 		}
 		// An inherited child mode follows the root's FINAL mode (it may have just
@@ -1798,8 +1854,10 @@ func main() {
 			// what makes the holder's unlocked field writes safe: every reader
 			// of these fields (the TUI loop, the bootstrap goroutine, the
 			// startup probe, a history walk) starts after that point.
+			// The model comes off the pipeline for the same reason the name
+			// does: the scorer model row and the request bytes are one fact.
 			live.attach(pipeline, compactionStore, sess, sess.Registry, pipeline.Status().Backend,
-				compactionOffline, compactionShadowLog)
+				compactionOffline, pipeline.Status().Model, compactionShadowLog)
 			// expand/recall are registered only in enabled mode, and they are
 			// NEVER unregistered afterwards (switching a live session to shadow
 			// must not orphan the [[elided …]] pointers already written into its
@@ -2955,11 +3013,11 @@ func compactionFlagOverrides() []string {
 // thrown away on purpose — resolving reads env vars and a key file and dials
 // nothing, and an assessment names the backend the caller resolved, not a
 // provider it inferred.
-func compactionSetupBackendErr(backendName string) error {
+func compactionSetupBackendErr(backendName, model string) error {
 	if backendName == appconfig.CompactionBackendOffline || backendName == appconfig.CompactionBackendStale {
 		return nil
 	}
-	if _, err := compaction.ResolveBackendEnv(""); err != nil {
+	if _, err := compaction.ResolveBackendEnvWithModel("", model); err != nil {
 		return err
 	}
 	return nil
@@ -3001,14 +3059,14 @@ const (
 // its own OS-level TCP patience. -check-compaction passes
 // compactionCheckTimeout, and so does the menu, because a preflight that gave up
 // earlier on one surface would answer a different question there.
-func compactionPreflightReport(offline bool, timeout time.Duration) (string, bool) {
+func compactionPreflightReport(offline bool, model string, timeout time.Duration) (string, bool) {
 	if offline {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		results, usage, ok := compaction.RunPreflightOffline(ctx)
 		return compaction.FormatCheckReport(results, ok) + compaction.FormatUsageLine(usage), ok
 	}
-	backend, backendErr := compaction.ResolveBackendEnv("")
+	backend, backendErr := compaction.ResolveBackendEnvWithModel("", model)
 	if backendErr != nil {
 		return compaction.FormatCheckReport(noBackendCheckResults(backendErr), false), false
 	}
@@ -3030,8 +3088,8 @@ var compactionPreflight = compactionPreflightReport
 // when every stage passed and 1 otherwise. It adds nothing to the text — not a
 // header, not a re-format — because the report is the product and its tests pin
 // its bytes.
-func runCompactionCheck(offline bool) int {
-	report, ok := compactionPreflight(offline, compactionCheckTimeout)
+func runCompactionCheck(offline bool, model string) int {
+	report, ok := compactionPreflight(offline, model, compactionCheckTimeout)
 	fmt.Print(report)
 	if !ok {
 		return 1

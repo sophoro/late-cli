@@ -52,6 +52,10 @@ const (
 	EnvJevGatewayURL = "JEV_GATEWAY_URL"
 	// EnvJevGatewayKey is the gateway backend's API key variable.
 	EnvJevGatewayKey = "JEV_GATEWAY_API_KEY"
+	// EnvJevModel pins the decisions model id, overriding the compiled-in
+	// registry default for whichever backend is selected. config.json's
+	// compaction-model beats it.
+	EnvJevModel = "JEV_MODEL"
 )
 
 // Backend is one System One decisions provider. The three known backends
@@ -80,6 +84,13 @@ const (
 	KeySourceFile KeySource = "file"
 )
 
+// Where a resolved model id came from. "" means the backend's compiled-in
+// registry default was sent.
+const (
+	ModelSourceConfig = "config.json compaction-model"
+	ModelSourceEnv    = "JEV_MODEL"
+)
+
 // ResolvedBackend is a Backend ready to call: URL resolved (the gateway's
 // comes from JEV_GATEWAY_URL) and API key found.
 type ResolvedBackend struct {
@@ -88,6 +99,11 @@ type ResolvedBackend struct {
 	KeySource KeySource
 	// KeyPath is the key file consulted, "" when the key came from the env.
 	KeyPath string
+	// ModelSource says where Backend.Model came from: "" when the compiled-in
+	// registry id was sent, otherwise one of the ModelSource* consts. It
+	// exists so -check-compaction and the /compaction row can say whether a
+	// pin is actually live.
+	ModelSource string
 }
 
 // backendSpec is the internal registry entry: a Backend plus the env variable
@@ -102,7 +118,9 @@ var backendOrder = []string{BackendTypesafe, BackendOpenRouter, BackendGateway}
 
 // backendSpecs returns the registry of known System One backends. The URLs,
 // model ids, and key variables are pinned by the port and asserted in
-// providers_test.go — change them there and here together.
+// providers_test.go — change them there and here together. The listed model
+// ids are the DEFAULTS: config.json compaction-model or JEV_MODEL overrides
+// the id actually sent (see resolveKey's pin and ResolvedBackend.ModelSource).
 func backendSpecs() map[string]backendSpec {
 	return map[string]backendSpec{
 		BackendTypesafe: {
@@ -201,22 +219,40 @@ func (e *NoBackendError) Error() string {
 // An explicitly selected backend never falls through to another one: a
 // missing key or URL for the named backend is a typed error enumerating the
 // options, not a silent switch.
+//
+// The decisions model id sent is the backend's compiled-in default unless a
+// pin is live: see ResolveBackendWithModel (config.json compaction-model) and
+// EnvJevModel (JEV_MODEL).
 func ResolveBackend(name string, env func(string) string) (ResolvedBackend, error) {
-	return resolveBackend(defaultKeyDir(), name, env)
+	return ResolveBackendWithModel(name, "", env)
+}
+
+// ResolveBackendWithModel is ResolveBackend with a pinned decisions model id
+// layered over JEV_MODEL and the backend's compiled-in id — the config.json
+// compaction-model path.
+func ResolveBackendWithModel(name, model string, env func(string) string) (ResolvedBackend, error) {
+	return resolveBackend(defaultKeyDir(), name, model, env)
 }
 
 // ResolveBackendEnv is ResolveBackend against the process environment.
 func ResolveBackendEnv(name string) (ResolvedBackend, error) {
-	return ResolveBackend(name, os.Getenv)
+	return ResolveBackendWithModel(name, "", os.Getenv)
+}
+
+// ResolveBackendEnvWithModel is ResolveBackendEnv with a pinned decisions
+// model id (config.json compaction-model) layered over JEV_MODEL and the
+// registry default.
+func ResolveBackendEnvWithModel(name, model string) (ResolvedBackend, error) {
+	return resolveBackend(defaultKeyDir(), name, model, os.Getenv)
 }
 
 // ResolveBackendIn is ResolveBackend with an explicit config dir holding the
 // compaction-<name>.key files (tests inject a temp dir).
 func ResolveBackendIn(keyDir, name string, env func(string) string) (ResolvedBackend, error) {
-	return resolveBackend(keyDir, name, env)
+	return resolveBackend(keyDir, name, "", env)
 }
 
-func resolveBackend(keyDir, name string, env func(string) string) (ResolvedBackend, error) {
+func resolveBackend(keyDir, name, model string, env func(string) string) (ResolvedBackend, error) {
 	if env == nil {
 		env = os.Getenv
 	}
@@ -231,7 +267,7 @@ func resolveBackend(keyDir, name string, env func(string) string) (ResolvedBacke
 		if !ok {
 			return ResolvedBackend{}, &UnknownBackendError{Name: pick}
 		}
-		return resolveKey(spec, env, keyDir)
+		return resolveKey(spec, env, keyDir, model)
 	}
 
 	// Auto-detect: the first fully usable backend in precedence order. A
@@ -239,7 +275,7 @@ func resolveBackend(keyDir, name string, env func(string) string) (ResolvedBacke
 	// no URL) is skipped and reported if nothing else pans out.
 	var attempts []string
 	for _, n := range backendOrder {
-		res, err := resolveKey(specs[n], env, keyDir)
+		res, err := resolveKey(specs[n], env, keyDir, model)
 		if err == nil {
 			return res, nil
 		}
@@ -249,9 +285,22 @@ func resolveBackend(keyDir, name string, env func(string) string) (ResolvedBacke
 }
 
 // resolveKey resolves a backend spec into a callable ResolvedBackend: URL
-// first (gateway only), then the API key from KeyEnv, then the key file.
-func resolveKey(spec backendSpec, env func(string) string, keyDir string) (ResolvedBackend, error) {
+// first (gateway only), then the API key from KeyEnv, then the key file. A
+// non-empty model pins the decisions id sent, beating JEV_MODEL, which beats
+// the registry default; ResolvedBackend.ModelSource records the winner.
+func resolveKey(spec backendSpec, env func(string) string, keyDir, model string) (ResolvedBackend, error) {
 	b := spec.backend
+
+	pinned, pinSource := strings.TrimSpace(model), ModelSourceConfig
+	if pinned == "" {
+		pinned, pinSource = strings.TrimSpace(env(EnvJevModel)), ModelSourceEnv
+	}
+	if pinned != "" {
+		b.Model = pinned
+	} else {
+		pinSource = ""
+	}
+
 	if b.URL == "" && spec.urlEnv != "" {
 		u := strings.TrimSpace(env(spec.urlEnv))
 		if u == "" {
@@ -265,14 +314,14 @@ func resolveKey(spec backendSpec, env func(string) string, keyDir string) (Resol
 		keyPath = filepath.Join(keyDir, b.KeyFile)
 	}
 	if k := strings.TrimSpace(env(b.KeyEnv)); k != "" {
-		return ResolvedBackend{Backend: b, APIKey: k, KeySource: KeySourceEnv}, nil
+		return ResolvedBackend{Backend: b, APIKey: k, KeySource: KeySourceEnv, ModelSource: pinSource}, nil
 	}
 	if keyPath != "" {
 		// The key file holds just the key; surrounding whitespace (a
 		// trailing newline from an editor) is tolerated.
 		if data, err := os.ReadFile(keyPath); err == nil {
 			if k := strings.TrimSpace(string(data)); k != "" {
-				return ResolvedBackend{Backend: b, APIKey: k, KeySource: KeySourceFile, KeyPath: keyPath}, nil
+				return ResolvedBackend{Backend: b, APIKey: k, KeySource: KeySourceFile, KeyPath: keyPath, ModelSource: pinSource}, nil
 			}
 		}
 	}
